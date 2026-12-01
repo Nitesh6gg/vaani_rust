@@ -124,6 +124,14 @@ company's `sip_trunks` table in Dograh's Postgres:
 - The table is read at most once a minute; a failed read keeps the last copy (`trunk.load_failed`). Before
   the first successful read nothing is dialed (the contact stays queued; a read is retried every 5 s), so
   a database hiccup at startup cannot send calls out on the wrong trunk. An edit applies within a minute.
+- A routed call is written the way its trunk takes it:
+  - the callee as `dial_prefix` + its last 10 digits (`0` for the FreeSWITCH trunks:
+    `SIP/08448805135@voice_agent_230`), however the contact was entered. A row with no `dial_prefix`
+    dials the number as the organization's settings make it;
+  - the caller ID with its 10 digits as the display name (`"7313744524" <+917313744524>`). The peers'
+    `fromuser=voice_agent` overwrites the From user, so without the name FreeSWITCH never sees the CLI and
+    answers 404. A caller ID already written with a name (quotes or `<`) is sent as it is.
+  Dograh's run keeps the numbers as configured. Calls on the organization's own trunk are unchanged.
 - `campaign.dialed` names the `trunk` used (`org` for the organization's own).
 - Campaign calls and `OUTBOUND_TEST_CALL` both route this way. Dograh's own dialer (the Python ARI
   provider) does not.

@@ -3,6 +3,11 @@
 //! peer that reaches it. A call goes out through the peer that owns its caller ID: the FreeSWITCH behind a
 //! peer refuses a CLI outside its own ranges (404, Q.850 cause 3). A caller ID no row owns goes out on the
 //! organization's `outbound_trunk`, as before. The table is read at most once a minute.
+//!
+//! A routed call is also written the way its trunk takes it: the callee as `dial_prefix` + its last ten
+//! digits (FreeSWITCH wants `0` + 10 digits), and the caller ID with its ten digits as the display name
+//! (`"7313744524" <+917313744524>`). The peer's `fromuser` overwrites the From user, so the name is the
+//! only place the CLI reaches FreeSWITCH, and FreeSWITCH routes on it.
 
 use super::{Store, outbound::DialSettings, store::Cached};
 use anyhow::{Context, Result};
@@ -26,6 +31,8 @@ pub struct Trunk {
     pub name: String,
     pub peer: String,
     pub disabled: bool,
+    /// Put before the callee's last ten digits (`0`); empty: the number as the organization dials it.
+    pub prefix: String,
     start: u64,
     end: u64,
 }
@@ -46,8 +53,8 @@ pub(crate) type TrunkCache = Arc<tokio::sync::Mutex<TrunkState>>;
 /// What to do with a call from a given caller ID.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
-    /// Dial this endpoint; `trunk` names the row (or `org` for the organization's own trunk).
-    Dial { endpoint: String, trunk: String },
+    /// Dial this endpoint with this caller ID; `trunk` names the row (or `org` for the organization's own trunk).
+    Dial { endpoint: String, caller_id: String, trunk: String },
     /// The row that owns this caller ID is disabled: do not dial from it.
     Blocked(String),
     /// The table has never been read (database trouble): dialing now could use the wrong trunk. Try later.
@@ -57,8 +64,19 @@ pub enum Route {
 /// A number as the table stores it: its digits, the last ten (so `07313744524`, `+917313744524` and a
 /// quoted `"7313744524"` are the same number).
 fn number(s: &str) -> Option<u64> {
+    last10(s).parse().ok()
+}
+
+/// The last ten digits of `s` (all of them when it has fewer).
+fn last10(s: &str) -> String {
     let d: String = s.chars().filter(char::is_ascii_digit).collect();
-    d[d.len().saturating_sub(10)..].parse().ok()
+    d[d.len().saturating_sub(10)..].to_string()
+}
+
+/// The caller ID with its ten digits as the display name. One already written with a name (quotes or `<`)
+/// is sent as it is.
+fn with_name(cli: &str) -> String {
+    if cli.contains('"') || cli.contains('<') { cli.to_string() } else { format!("\"{}\" <{cli}>", last10(cli)) }
 }
 
 /// `is_disabled` as text, whatever its column type: 1, true, t, or a bit string with a 1 in it.
@@ -68,14 +86,15 @@ fn is_on(s: &str) -> bool {
 }
 
 impl TrunkTable {
-    /// Rows of (service_group, asterisk_peer, callerid_start, callerid_end, is_disabled), as text. Rows
-    /// without a peer or a valid range are left out.
-    pub fn from_rows<I: IntoIterator<Item = [String; 5]>>(rows: I) -> Self {
+    /// Rows of (service_group, asterisk_peer, callerid_start, callerid_end, is_disabled, dial_prefix), as
+    /// text. Rows without a peer or a valid range are left out.
+    pub fn from_rows<I: IntoIterator<Item = [String; 6]>>(rows: I) -> Self {
         Self(
             rows.into_iter()
-                .filter_map(|[name, peer, start, end, disabled]| {
+                .filter_map(|[name, peer, start, end, disabled, prefix]| {
                     let (peer, start, end) = (peer.trim().to_string(), number(&start)?, number(&end)?);
-                    (!peer.is_empty() && start <= end).then_some(Trunk { name, peer, disabled: is_on(&disabled), start, end })
+                    let (disabled, prefix) = (is_on(&disabled), prefix.trim().to_string());
+                    (!peer.is_empty() && start <= end).then_some(Trunk { name, peer, disabled, prefix, start, end })
                 })
                 .collect(),
         )
@@ -138,13 +157,14 @@ impl Store {
         let rows = db
             .query(
                 "SELECT COALESCE(service_group::text, ''), COALESCE(asterisk_peer::text, ''), COALESCE(callerid_start::text, ''),
-                        COALESCE(callerid_end::text, ''), COALESCE(is_disabled::text, '0')
-                 FROM sip_trunks",
+                        COALESCE(callerid_end::text, ''), COALESCE(is_disabled::text, '0'),
+                        COALESCE(to_jsonb(s)->>'dial_prefix', '')
+                 FROM sip_trunks s",
                 &[],
             )
             .await
             .context("dograh: read sip_trunks")?;
-        Ok(TrunkTable::from_rows(rows.iter().map(|r| std::array::from_fn::<String, 5, _>(|i| r.get::<_, String>(i)))))
+        Ok(TrunkTable::from_rows(rows.iter().map(|r| std::array::from_fn::<String, 6, _>(|i| r.get::<_, String>(i)))))
     }
 
     /// How to dial `number` from `caller`: through the peer that owns `caller` in sip_trunks, else on the
@@ -163,14 +183,19 @@ impl Store {
             }
             Some(t) => {
                 tracing::debug!(component = "trunks", event = "trunk.routed", caller_id = %caller, trunk = %t.name, peer = %t.peer, "caller ID routed");
-                Route::Dial { endpoint: settings.endpoint_via(number, &t.peer), trunk: t.name.clone() }
+                let endpoint = if t.prefix.is_empty() || number.contains('/') {
+                    settings.endpoint_via(number, &t.peer)
+                } else {
+                    settings.endpoint_via(&format!("{}{}", t.prefix, last10(number)), &t.peer)
+                };
+                Route::Dial { endpoint, caller_id: with_name(caller), trunk: t.name.clone() }
             }
             None => {
                 if !table.is_empty() && self.trunks.lock().await.warn(&format!("no_route:{caller}"), WARN_EVERY) {
                     tracing::warn!(component = "trunks", event = "trunk.no_route", caller_id = %caller, fallback = %settings.trunk,
                         "no sip_trunks row owns this caller ID; dialing on the organization's trunk");
                 }
-                Route::Dial { endpoint: settings.endpoint(number), trunk: "org".into() }
+                Route::Dial { endpoint: settings.endpoint(number), caller_id: caller.to_string(), trunk: "org".into() }
             }
         }
     }
@@ -192,8 +217,8 @@ impl TrunkState {
 mod tests {
     use super::*;
 
-    fn row(name: &str, peer: &str, start: &str, end: &str, disabled: &str) -> [String; 5] {
-        [name, peer, start, end, disabled].map(String::from)
+    fn row(name: &str, peer: &str, start: &str, end: &str, disabled: &str) -> [String; 6] {
+        [name, peer, start, end, disabled, ""].map(String::from)
     }
 
     fn table() -> TrunkTable {
@@ -270,13 +295,14 @@ mod tests {
         assert_eq!(store.route(&s, "9876543210", "0731111").await, Route::Unavailable);
         // ... and read again once it has passed.
         store.trunks.lock().await.at = None;
-        let want = Route::Dial { endpoint: "PJSIP/9876543210@peer_a".into(), trunk: "A".into() };
+        let want =
+            Route::Dial { endpoint: "PJSIP/9876543210@peer_a".into(), caller_id: "\"0731111\" <0731111>".into(), trunk: "A".into() };
         assert_eq!(store.route(&s, "9876543210", "0731111").await, want);
         assert_eq!(store.route(&s, "9876543210", "0732222").await, Route::Blocked("B".into()), "a disabled row's number is refused");
         assert_eq!(
             store.route(&s, "9876543210", "0739999").await,
-            Route::Dial { endpoint: "PJSIP/9876543210@carrier".into(), trunk: "org".into() },
-            "no row: the organization's trunk"
+            Route::Dial { endpoint: "PJSIP/9876543210@carrier".into(), caller_id: "0739999".into(), trunk: "org".into() },
+            "no row: the organization's trunk and the caller ID as configured"
         );
         // A later failed read keeps the last copy.
         let db = store.db().await.unwrap();
@@ -292,7 +318,46 @@ mod tests {
             return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
         };
         let r = store.route(&settings(), "9876543210", "0731111").await;
-        assert_eq!(r, Route::Dial { endpoint: "PJSIP/9876543210@carrier".into(), trunk: "org".into() });
+        assert_eq!(r, Route::Dial { endpoint: "PJSIP/9876543210@carrier".into(), caller_id: "0731111".into(), trunk: "org".into() });
+    }
+
+    /// A row with a dial_prefix dials prefix + the callee's ten digits, whatever form the contact was entered in;
+    /// every routed call sends the caller ID's ten digits as the display name.
+    #[tokio::test]
+    async fn a_routed_call_is_written_the_way_its_trunk_takes_it() {
+        let sql = "CREATE TABLE sip_trunks (service_group text, asterisk_peer text, callerid_start bigint, callerid_end bigint,
+                is_disabled int, dial_prefix varchar(10));
+            INSERT INTO sip_trunks VALUES ('IND-V7', 'voice_agent_230', 7313744424, 7313745424, 0, '0'),
+                ('S225', 'server225', 7317185738, 7317185739, 0, NULL);";
+        let Some((store, _)) = Store::for_test("t_trunks_format", sql).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let s = DialSettings { technology: "SIP".into(), trunk: "carrier".into(), strip_prefix: "+91".into(), ..Default::default() };
+        for callee in ["+918448805135", "08448805135", "8448805135", "+9108448805135"] {
+            let want = Route::Dial {
+                endpoint: "SIP/08448805135@voice_agent_230".into(),
+                caller_id: "\"7313744524\" <+917313744524>".into(),
+                trunk: "IND-V7".into(),
+            };
+            assert_eq!(store.route(&s, callee, "+917313744524").await, want, "{callee}");
+        }
+        let want = Route::Dial {
+            endpoint: "SIP/8448805135@server225".into(),
+            caller_id: "\"7317185738\" <+917317185738>".into(),
+            trunk: "S225".into(),
+        };
+        assert_eq!(store.route(&s, "+918448805135", "+917317185738").await, want, "no dial_prefix: the number as before");
+        let quoted = store.route(&s, "+918448805135", "\"7313744524\"").await;
+        assert!(matches!(&quoted, Route::Dial { caller_id, .. } if caller_id == "\"7313744524\""), "already named: {quoted:?}");
+    }
+
+    #[test]
+    fn caller_ids_get_their_ten_digits_as_the_name() {
+        assert_eq!(with_name("+917313744524"), "\"7313744524\" <+917313744524>");
+        assert_eq!(with_name("07313744524"), "\"7313744524\" <07313744524>");
+        assert_eq!(with_name("\"7313744524\" <7313744524>"), "\"7313744524\" <7313744524>");
+        assert_eq!(last10("+91 84488-05135"), "8448805135");
+        assert_eq!(last10("911"), "911");
     }
 
     #[test]

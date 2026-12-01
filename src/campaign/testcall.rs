@@ -47,15 +47,15 @@ pub async fn run(store: Store, placer: Arc<dyn CallPlacer>, tc: TestCall, ring: 
     let campaign = Campaign { organization_id: tc.org_id, workflow_id: tc.workflow_id, ..Default::default() };
     let run = store.create_outbound_run(&campaign, &QueuedRun::default(), &tc.number, &caller).await?;
 
-    let endpoint = match store.route(&settings, &tc.number, &caller).await {
-        Route::Dial { endpoint, .. } => endpoint,
+    let (endpoint, cli) = match store.route(&settings, &tc.number, &caller).await {
+        Route::Dial { endpoint, caller_id, .. } => (endpoint, caller_id),
         Route::Blocked(t) => bail!("caller ID {caller} belongs to disabled trunk {t}"),
         Route::Unavailable => bail!("sip_trunks could not be read; try again in a few seconds"),
     };
     let (st, org) = (store.clone(), tc.org_id);
     let req = DialRequest {
         endpoint,
-        caller_id: caller,
+        caller_id: cli,
         called: tc.number.clone(),
         ring_timeout: ring,
         workflow_id: tc.workflow_id,

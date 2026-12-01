@@ -404,12 +404,13 @@ impl Runner {
         // `tried`: the numbers this contact's calls have used, this one included (empty without a selection).
         // A number whose sip_trunks row is disabled is set aside and another picked; the campaign pauses when none is left.
         let (mut skip, mut turn): (Vec<String>, Option<u64>) = (Vec::new(), None);
-        let (caller, tried, endpoint, trunk) = loop {
+        // `cli`: the caller ID as the trunk takes it (sent to Asterisk); `caller`: as configured (recorded in Dograh).
+        let (caller, tried, endpoint, cli, trunk) = loop {
             let Some((caller, tried)) = self.choose_caller(c, &q, &settings, &phone, &skip, &mut turn).await else {
                 return self.give_back(&q, &slot).await;
             };
             match self.store.route(&settings, &phone, &caller).await {
-                Route::Dial { endpoint, trunk } => break (caller, tried, endpoint, trunk),
+                Route::Dial { endpoint, caller_id, trunk } => break (caller, tried, endpoint, caller_id, trunk),
                 Route::Blocked(_) if !c.caller_ids.is_empty() => skip.push(caller),
                 // No selection: the organization's single number; nothing else to pick, so the contact waits.
                 Route::Blocked(_) => {
@@ -453,7 +454,7 @@ impl Runner {
         let (me, camp, held) = (self.clone(), c.clone(), slot.clone());
         let req = DialRequest {
             endpoint,
-            caller_id: caller,
+            caller_id: cli,
             called: phone.clone(),
             ring_timeout: self.cfg.ring_timeout,
             workflow_id: c.workflow_id,
@@ -1191,23 +1192,27 @@ mod tests {
     #[tokio::test]
     async fn each_caller_id_dials_through_the_peer_that_owns_it() {
         let meta = r#"{"caller_ids": ["0731111", "0732222", "0733333"], "caller_id_strategy": "round_robin"}"#;
-        let trunks = "CREATE TABLE sip_trunks (service_group text, asterisk_peer text, callerid_start bigint, callerid_end bigint, is_disabled int);
-            INSERT INTO sip_trunks VALUES ('A', 'peer_a', 731000, 731999, 0), ('B', 'peer_b', 732000, 732999, 0), ('C', 'peer_c', 733000, 733999, 1);";
+        let trunks = "CREATE TABLE sip_trunks (service_group text, asterisk_peer text, callerid_start bigint, callerid_end bigint, is_disabled int, dial_prefix text);
+            INSERT INTO sip_trunks VALUES ('A', 'peer_a', 731000, 731999, 0, '0'), ('B', 'peer_b', 732000, 732999, 0, NULL), ('C', 'peer_c', 733000, 733999, 1, NULL);";
         let Some(r) = rig("t_runner_trunks", &["+911", "+912", "+913"], "{}", meta, &format!("{THREE_NUMBERS}{trunks}"), Some(20)).await
         else {
             return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
         };
         wait_for("three calls", || r.placer.count() == 3).await;
         // C's row is disabled: its number is set aside, not dialed on the organization's trunk, and the
-        // contacts go out from A and B.
+        // contacts go out from A and B, each caller ID with its digits as the display name.
         let mut routes: Vec<(String, String)> = r.placer.placed.lock().unwrap().iter().map(|p| (p.1.clone(), p.0.clone())).collect();
         routes.sort();
-        assert!(!routes.iter().any(|(c, _)| c == "0733333"), "the disabled row's number is never dialed: {routes:?}");
+        assert!(!routes.iter().any(|(c, _)| c.contains("0733333")), "the disabled row's number is never dialed: {routes:?}");
         for (caller, endpoint) in &routes {
-            let at = if caller == "0731111" { "@peer_a" } else { "@peer_b" };
+            let at = if caller.contains("0731111") { "@peer_a" } else { "@peer_b" };
             assert!(endpoint.ends_with(at), "{caller} dialed {endpoint}, want {at}");
+            assert!(caller.starts_with('"'), "the caller ID goes out with its name: {caller}");
+            if at == "@peer_a" {
+                assert!(endpoint.contains("/091"), "A's dial_prefix 0 + the callee's digits: {endpoint}");
+            }
         }
-        assert!(routes.iter().any(|(c, _)| c == "0731111") && routes.iter().any(|(c, _)| c == "0732222"), "{routes:?}");
+        assert!(routes.iter().any(|(c, _)| c.contains("0731111")) && routes.iter().any(|(c, _)| c.contains("0732222")), "{routes:?}");
         r.cancel.cancel();
         r.task.await.unwrap();
     }
