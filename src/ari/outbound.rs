@@ -71,6 +71,7 @@ struct State {
 
 /// A dialed call from origination until it is over.
 pub struct OutboundCall {
+    /// The caller ID's number only (`plain_number`): what the agent and Dograh's call history see.
     pub caller_id: String,
     pub called: String,
     pub workflow_id: i32,
@@ -78,6 +79,16 @@ pub struct OutboundCall {
     pub variables: Map<String, Value>,
     done: Mutex<Option<Done>>,
     state: Mutex<State>,
+}
+
+/// The number in a caller ID written for Asterisk: `"7317185738" <+917317185738>` is `+917317185738`, and a
+/// quoted `"7313744524"` is `7313744524`. Asterisk gets the caller ID as written; the call's record gets this.
+fn plain_number(cli: &str) -> String {
+    let inner = match (cli.rfind('<'), cli.ends_with('>')) {
+        (Some(i), true) => &cli[i + 1..cli.len() - 1],
+        _ => cli,
+    };
+    inner.trim().trim_matches('"').trim().to_string()
 }
 
 impl OutboundCall {
@@ -99,7 +110,7 @@ impl Manager {
     pub async fn dial(self: &Arc<Self>, req: DialRequest) -> Result<String> {
         let id = format!("vaani-out-{}", &uuid_v4()[..13]);
         let oc = Arc::new(OutboundCall {
-            caller_id: req.caller_id.clone(),
+            caller_id: plain_number(&req.caller_id),
             called: req.called.clone(),
             workflow_id: req.workflow_id,
             run_id: req.run_id,
@@ -224,5 +235,19 @@ impl Manager {
                 oc.finish(Outcome::unanswered(STATUS_FAILED, 0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_number;
+
+    /// The display name sent to Asterisk never reaches the call's record.
+    #[test]
+    fn the_record_gets_the_caller_ids_number_only() {
+        assert_eq!(plain_number("\"7317185738\" <+917317185738>"), "+917317185738");
+        assert_eq!(plain_number("\"7313744524\""), "7313744524");
+        assert_eq!(plain_number("+917313744524"), "+917313744524");
+        assert_eq!(plain_number(""), "");
     }
 }
