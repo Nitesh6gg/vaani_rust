@@ -111,6 +111,8 @@ impl LlmError {
 
 #[derive(Clone)]
 pub struct LlmClient {
+    /// The provider's name, for the latency metrics' labels ("" when unknown).
+    pub provider: String,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -130,6 +132,7 @@ impl LlmClient {
 
     pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
         Self {
+            provider: String::new(),
             base_url: base_url.trim_end_matches('/').into(),
             api_key: api_key.into(),
             model: model.into(),

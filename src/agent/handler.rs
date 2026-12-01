@@ -303,6 +303,8 @@ struct Agent {
     turn_started: Instant,
     ttfa_logged_gen: u64,
     turn_ttfa: Option<Duration>,
+    /// The turn's first audio was a recording, not synthesised speech.
+    turn_ttfa_clip: bool,
     turn_ttft: Option<Duration>,
 
     // barge-in
@@ -391,6 +393,7 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
         turn_started: now,
         ttfa_logged_gen: 0,
         turn_ttfa: None,
+        turn_ttfa_clip: false,
         turn_ttft: None,
         paused: false,
         paused_at: now,
@@ -754,7 +757,7 @@ impl Agent {
                 }
             }
             Event::Tts { conn, ev } => match ev {
-                TtsEvent::Audio { pcm, generation, req, text } => self.on_tts_audio(&pcm, generation, req, text),
+                TtsEvent::Audio { pcm, generation, req, text, clip } => self.on_tts_audio(&pcm, generation, req, text, clip),
                 TtsEvent::Done(g) => self.on_tts_done(g),
                 TtsEvent::Closed => self.on_tts_closed(conn),
             },
@@ -920,6 +923,7 @@ impl Agent {
         if let Some(t) = speech_end {
             // Sarvam's end-of-speech -> its transcript: Dograh's STT TTFB.
             self.log.ttfb("stt", t.elapsed());
+            crate::metrics::stt_endpoint(crate::ai::stt::PROVIDER, &self.stt.model, t.elapsed());
         }
         tracing::info!(call_id = %self.id, event = "turn.user", turn = self.turn, node = %self.node().name,
             generation = self.generation + 1, text = %text, endpoint_ms, "caller turn");
@@ -1134,7 +1138,7 @@ impl Agent {
 
     // ---------------------------------------------------------------- TTS ---
 
-    fn on_tts_audio(&mut self, pcm: &[u8], generation: u64, req: u64, text: String) {
+    fn on_tts_audio(&mut self, pcm: &[u8], generation: u64, req: u64, text: String, clip: bool) {
         if generation != self.generation {
             return; // stale audio from an interrupted turn
         }
@@ -1145,6 +1149,7 @@ impl Agent {
             self.ttfa_logged_gen = generation;
             let ttfa = self.turn_started.elapsed();
             self.turn_ttfa = Some(ttfa);
+            self.turn_ttfa_clip = clip;
             tracing::debug!(call_id = %self.id, event = "tts.first_audio", generation, latency_ms = ttfa.as_millis() as u64, "tts first audio");
             if let Some(t) = self.turn_speech_end.take() {
                 // The caller's wait, from the STT's end-of-speech to the reply's first audio.
@@ -1290,9 +1295,14 @@ impl Agent {
         self.history.push(Message::new("assistant", text.clone()));
         if let Some(d) = self.turn_ttft {
             self.log.ttfb("llm", d);
+            crate::metrics::llm_ttft(&self.cfg.llm.provider, &self.cfg.llm.model, d);
         }
         if let Some(d) = self.turn_ttfa {
-            self.log.ttfb("tts", d);
+            crate::metrics::reply_first_audio(if self.turn_ttfa_clip { "recording" } else { "tts" }, d);
+            // Dograh records a TTS time only when its TTS spoke: a recording's start is not one.
+            if !self.turn_ttfa_clip {
+                self.log.ttfb("tts", d);
+            }
         }
         // The LLM's own history keeps "● <id>" (it needs the format it's asked to
         // follow); the call's log and transcript get only what was said.
@@ -1510,6 +1520,7 @@ impl TurnCtx {
     /// speaking the text the LLM wrote (`ClipRouter::speak_rest`).
     fn play_recording(&self, tts: &TtsClient, clips: &std::collections::HashMap<String, Arc<Clip>>, id: &str) -> bool {
         let Some(clip) = clips.get(id) else {
+            crate::metrics::RECORDING_MISSING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(call_id = %self.call_id, generation = self.generation, event = "tts.clip_missing", recording_id = %id,
                 "llm asked for a recording that isn't available; speaking the text it wrote instead");
             return false;

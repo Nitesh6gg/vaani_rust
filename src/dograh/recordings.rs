@@ -108,8 +108,10 @@ impl ClipCache {
         if r.backend != "minio" {
             bail!("stored in {:?}; only minio is supported", r.backend);
         }
+        let started = std::time::Instant::now();
         let cell = self.cells.lock().unwrap().entry(r.storage_key.clone()).or_default().clone();
         if let Some(v) = cell.get() {
+            crate::metrics::recording_load("memory", started.elapsed());
             return Ok(v.clone());
         }
         let (this, row) = (self.clone(), r.clone());
@@ -131,7 +133,15 @@ impl ClipCache {
         .context("load task")?
     }
 
+    /// Reads `r` from the disk cache, else downloads and converts it; times either (`vaani_recording_load_ms`).
     async fn fetch(&self, r: &RecordingRow) -> Result<Vec<u8>> {
+        let started = std::time::Instant::now();
+        let (pcm, cache) = self.fetch_from(r).await?;
+        crate::metrics::recording_load(cache, started.elapsed());
+        Ok(pcm)
+    }
+
+    async fn fetch_from(&self, r: &RecordingRow) -> Result<(Vec<u8>, &'static str)> {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(r.storage_key.as_bytes());
         let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
@@ -139,7 +149,7 @@ impl ClipCache {
         if let Ok(pcm) = tokio::fs::read(&cached).await
             && !pcm.is_empty()
         {
-            return Ok(pcm);
+            return Ok((pcm, "disk"));
         }
         let file = self.storage.get(&r.storage_key, MAX_RECORDING_BYTES).await?;
         let ext = std::path::Path::new(&r.storage_key).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
@@ -149,7 +159,7 @@ impl ClipCache {
         {
             tracing::warn!(component = "dograh", error = %e, "dograh: caching a recording on disk failed");
         }
-        Ok(pcm)
+        Ok((pcm, "download"))
     }
 }
 

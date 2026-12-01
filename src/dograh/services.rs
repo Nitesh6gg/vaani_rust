@@ -10,6 +10,8 @@ use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Default)]
 pub struct LlmConfig {
+    /// Dograh's provider name (bifrost, google, openai, ...): a label on the latency metrics.
+    pub provider: String,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -121,7 +123,7 @@ pub fn resolve(user_cfg: &str, workflow_cfg: &str) -> Result<(Services, Vec<Stri
             "llm provider {provider:?} isn't supported (Vaani needs an OpenAI-compatible one: openai, google, groq, openrouter, sarvam, bifrost, speaches)"
         );
     };
-    let llm = LlmConfig { base_url, api_key: api_key(&l), model: s(&l, "model") };
+    let llm = LlmConfig { provider: provider.clone(), base_url, api_key: api_key(&l), model: s(&l, "model") };
     if llm.model.is_empty() {
         bail!("llm has no model configured");
     }

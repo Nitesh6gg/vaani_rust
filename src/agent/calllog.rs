@@ -221,9 +221,9 @@ impl CallLog {
         self.caller_waits_ms.push(d.as_millis() as u64);
     }
 
-    /// One turn's time to first byte for a service ("stt", "llm", "tts").
+    /// One turn's time to first byte for a service ("stt", "llm", "tts"), for Dograh's call history. The
+    /// process metrics are fed by the agent, which knows the provider and model.
     pub fn ttfb(&mut self, service: &str, d: std::time::Duration) {
-        crate::metrics::ttfb(service, d);
         self.add(TTFB, Self::obj(json!({"ttfb_seconds": d.as_secs_f64(), "service": service})));
     }
 
@@ -285,12 +285,8 @@ mod tests {
 
     #[test]
     fn the_call_log_feeds_the_process_metrics() {
-        let before = (crate::metrics::LLM_TTFT_MS.count(), crate::metrics::STT_ENDPOINT_MS.count());
         let mut log = CallLog::default();
-        log.ttfb("llm", std::time::Duration::from_millis(300));
-        log.ttfb("stt", std::time::Duration::from_millis(120));
         log.error("tts_open");
-        assert!(crate::metrics::LLM_TTFT_MS.count() > before.0 && crate::metrics::STT_ENDPOINT_MS.count() > before.1);
         assert!(crate::metrics::render().contains("vaani_agent_errors_total{stage=\"tts_open\"} "));
     }
 

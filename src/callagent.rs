@@ -99,6 +99,7 @@ impl Prepared {
         llm.retries = cfg.llm_retries;
         llm.retry_max_wait = cfg.llm_retry_max_wait;
         llm.call_id = call_id.to_string();
+        llm.provider = s.llm.provider.clone();
         let agent = AgentConfig {
             call_id: call_id.to_string(),
             workflow: Arc::new(wf.workflow),

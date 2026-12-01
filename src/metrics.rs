@@ -126,12 +126,83 @@ const CALL_SECONDS: [f64; 12] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 25
 const TOOL_MS: [f64; 12] = [10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 640.0, 1280.0, 2560.0, 5120.0, 10240.0, 20480.0];
 const PACER_MS: [f64; 8] = [0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0];
 
-/// Time from the transcript accepted to the first LLM token.
-pub static LLM_TTFT_MS: Histogram<18> = Histogram::new(&TTFB_MS);
-/// Time from the transcript accepted to the first TTS audio.
-pub static TTS_TTFA_MS: Histogram<18> = Histogram::new(&TTFB_MS);
-/// Time from Sarvam's END_SPEECH to its final transcript.
-pub static STT_ENDPOINT_MS: Histogram<18> = Histogram::new(&TTFB_MS);
+/// Histograms whose label values are only known at run time (a provider's model names), one series per
+/// label set. `labels` is the rendered set, e.g. `provider="sarvam",model="bulbul:v3"`.
+pub struct Labeled {
+    bounds: &'static [f64],
+    series: std::sync::Mutex<std::collections::BTreeMap<String, (Vec<u64>, f64)>>,
+}
+
+impl Labeled {
+    pub const fn new(bounds: &'static [f64]) -> Self {
+        Self { bounds, series: std::sync::Mutex::new(std::collections::BTreeMap::new()) }
+    }
+
+    pub fn observe(&self, labels: &str, v: f64) {
+        let mut s = self.series.lock().unwrap();
+        let (counts, sum) = s.entry(labels.to_string()).or_insert_with(|| (vec![0; self.bounds.len() + 1], 0.0));
+        counts[self.bounds.iter().position(|b| v <= *b).unwrap_or(self.bounds.len())] += 1;
+        *sum += v.max(0.0);
+    }
+
+    /// How many values have been observed under `labels`.
+    #[cfg(test)]
+    pub fn count(&self, labels: &str) -> u64 {
+        self.series.lock().unwrap().get(labels).map_or(0, |(c, _)| c.iter().sum())
+    }
+
+    fn render(&self, out: &mut String, name: &str) {
+        out.push_str(&format!("# TYPE {name} histogram\n"));
+        for (labels, (counts, sum)) in self.series.lock().unwrap().iter() {
+            render_histogram(out, name, labels, self.bounds, counts, *sum);
+        }
+    }
+}
+
+/// `provider="..",model=".."`, quotes and backslashes escaped as Prometheus wants.
+pub fn provider_labels(provider: &str, model: &str) -> String {
+    let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("provider=\"{}\",model=\"{}\"", esc(provider), esc(model))
+}
+
+fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// `vaani_llm_ttft_ms{provider,model}`: the transcript accepted to the LLM's first token.
+pub static LLM_TTFT_MS: Labeled = Labeled::new(&TTFB_MS);
+/// `vaani_stt_endpoint_ms{provider,model}`: the STT's end of speech to its final transcript.
+pub static STT_ENDPOINT_MS: Labeled = Labeled::new(&TTFB_MS);
+/// `vaani_tts_ttfa_ms{source}`: the transcript accepted to the reply's first audio, by where that audio came
+/// from: `tts` (synthesised) or `recording` (a Dograh recording, which waits only for the LLM to name it).
+pub static TTS_TTFA_MS: Labeled = Labeled::new(&TTFB_MS);
+/// `vaani_tts_synthesis_ms{provider,model}`: text handed to the TTS provider to its first audio for that text,
+/// counted from when the provider could start on it (not while it was still busy with the sentence before).
+/// The provider's own speed, without the LLM in it.
+pub static TTS_SYNTHESIS_MS: Labeled = Labeled::new(&TTFB_MS);
+/// `vaani_recording_load_ms{cache}`: one Dograh recording made ready for a call: `memory` (already loaded),
+/// `disk` (converted before, read back) or `download` (fetched from MinIO and converted by ffmpeg).
+pub static RECORDING_LOAD_MS: Labeled = Labeled::new(&TTFB_MS);
+/// The LLM asked for a recording (`● <id>`) that the organization doesn't have; the text it wrote was spoken instead.
+pub static RECORDING_MISSING: AtomicU64 = AtomicU64::new(0);
+
+pub fn llm_ttft(provider: &str, model: &str, d: std::time::Duration) {
+    LLM_TTFT_MS.observe(&provider_labels(provider, model), ms(d));
+}
+pub fn stt_endpoint(provider: &str, model: &str, d: std::time::Duration) {
+    STT_ENDPOINT_MS.observe(&provider_labels(provider, model), ms(d));
+}
+/// `source`: "tts" or "recording".
+pub fn reply_first_audio(source: &str, d: std::time::Duration) {
+    TTS_TTFA_MS.observe(&format!("source=\"{source}\""), ms(d));
+}
+pub fn tts_synthesis(provider: &str, model: &str, d: std::time::Duration) {
+    TTS_SYNTHESIS_MS.observe(&provider_labels(provider, model), ms(d));
+}
+/// `cache`: "memory", "disk" or "download".
+pub fn recording_load(cache: &str, d: std::time::Duration) {
+    RECORDING_LOAD_MS.observe(&format!("cache=\"{cache}\""), ms(d));
+}
 /// The caller's wait for a reply: our VAD's last speech to the first reply audio the engine produces. It includes the
 /// flush's quiet that `reply_latency` (from Sarvam's END_SPEECH) leaves out; it excludes the playout queue (up to
 /// 100 ms), Asterisk and the phone network.
@@ -145,16 +216,6 @@ pub fn caller_wait(d: std::time::Duration) {
     CALLER_WAIT_MS.observe(d.as_secs_f64() * 1000.0);
 }
 
-/// The service a time-to-first-byte is for: "llm", "tts" or "stt" (Dograh's names).
-pub fn ttfb(service: &str, d: std::time::Duration) {
-    let ms = d.as_secs_f64() * 1000.0;
-    match service {
-        "llm" => LLM_TTFT_MS.observe(ms),
-        "tts" => TTS_TTFA_MS.observe(ms),
-        "stt" => STT_ENDPOINT_MS.observe(ms),
-        _ => {}
-    }
-}
 
 // Agent.
 pub static AGENT_BARGEIN: AtomicU64 = AtomicU64::new(0);
@@ -398,12 +459,14 @@ vaani_redis_errors_total {}
     for (name, h) in [
         ("vaani_llm_ttft_ms", &LLM_TTFT_MS),
         ("vaani_tts_ttfa_ms", &TTS_TTFA_MS),
+        ("vaani_tts_synthesis_ms", &TTS_SYNTHESIS_MS),
         ("vaani_stt_endpoint_ms", &STT_ENDPOINT_MS),
-        ("vaani_caller_wait_ms", &CALLER_WAIT_MS),
+        ("vaani_recording_load_ms", &RECORDING_LOAD_MS),
     ] {
-        out.push_str(&format!("# TYPE {name} histogram\n"));
-        h.render(&mut out, name, "");
+        h.render(&mut out, name);
     }
+    out.push_str("# TYPE vaani_caller_wait_ms histogram\n");
+    CALLER_WAIT_MS.render(&mut out, "vaani_caller_wait_ms", "");
     out.push_str("# TYPE vaani_call_duration_seconds histogram\n");
     CALL_DURATION_SECONDS.render(&mut out, "vaani_call_duration_seconds", "");
     out.push_str("# TYPE vaani_pacer_drift_ms histogram\n");
@@ -415,6 +478,7 @@ vaani_redis_errors_total {}
          # TYPE vaani_agent_false_interruptions_total counter\nvaani_agent_false_interruptions_total {}\n\
          # TYPE vaani_agent_turns_total counter\nvaani_agent_turns_total {}\n\
          # TYPE vaani_recording_truncated_total counter\nvaani_recording_truncated_total {}\n\
+         # TYPE vaani_recording_missing_total counter\nvaani_recording_missing_total {}\n\
          # TYPE vaani_stt_audio_seconds_total counter\nvaani_stt_audio_seconds_total {}\n\
          # TYPE vaani_audiosocket_frames_in_total counter\nvaani_audiosocket_frames_in_total {}\n\
          # TYPE vaani_audiosocket_frames_out_total counter\nvaani_audiosocket_frames_out_total {}\n\
@@ -433,6 +497,7 @@ vaani_redis_errors_total {}
         c(&AGENT_FALSE_INTERRUPTIONS),
         c(&AGENT_TURNS),
         c(&RECORDING_TRUNCATED),
+        c(&RECORDING_MISSING),
         c(&STT_AUDIO_MICROS) as f64 / 1e6,
         c(&AUDIOSOCKET_FRAMES_IN),
         c(&AUDIOSOCKET_FRAMES_OUT),
@@ -578,16 +643,24 @@ mod tests {
     /// Every series the Go server exports that matters for comparing the two engines is here too, under the same name.
     #[test]
     fn the_engine_comparison_series_exist_under_the_go_names() {
-        ttfb("llm", std::time::Duration::from_millis(300));
+        llm_ttft("bifrost", "gemini/x", std::time::Duration::from_millis(300));
+        stt_endpoint("sarvam", "saaras:v3", std::time::Duration::from_millis(120));
+        reply_first_audio("recording", std::time::Duration::from_millis(800));
+        tts_synthesis("sarvam", "bulbul:v3", std::time::Duration::from_millis(250));
+        recording_load("download", std::time::Duration::from_millis(900));
         tool_run("lookup", true, 25.0);
         agent_error("llm");
         let m = render();
         for name in [
             "vaani_call_duration_seconds_bucket{le=\"1\"}",
             "vaani_call_duration_seconds_count",
-            "vaani_llm_ttft_ms_bucket{le=\"50\"}",
-            "vaani_tts_ttfa_ms_sum",
-            "vaani_stt_endpoint_ms_count",
+            "vaani_llm_ttft_ms_bucket{provider=\"bifrost\",model=\"gemini/x\",le=\"50\"}",
+            "vaani_tts_ttfa_ms_sum{source=\"recording\"}",
+            "vaani_tts_synthesis_ms_count{provider=\"sarvam\",model=\"bulbul:v3\"}",
+            "vaani_stt_endpoint_ms_count{provider=\"sarvam\",model=\"saaras:v3\"}",
+            "vaani_recording_load_ms_bucket{cache=\"download\",le=\"1000\"}",
+            "vaani_recording_missing_total",
+            "vaani_caller_wait_ms_count",
             "vaani_pacer_drift_ms_bucket{le=\"0.5\"}",
             "vaani_calls_started_total{direction=\"inbound\"}",
             "vaani_calls_started_total{direction=\"outbound\"}",
@@ -623,6 +696,19 @@ mod tests {
         ] {
             assert!(m.contains(name), "{name} missing from\n{m}");
         }
-        assert!(LLM_TTFT_MS.count() >= 1);
+        assert!(LLM_TTFT_MS.count(&provider_labels("bifrost", "gemini/x")) >= 1);
+    }
+
+    #[test]
+    fn labeled_histograms_keep_one_series_per_label_set_and_escape_values() {
+        static H: Labeled = Labeled::new(&[10.0]);
+        H.observe("a=\"1\"", 5.0);
+        H.observe("a=\"1\"", 50.0);
+        H.observe("a=\"2\"", 5.0);
+        let mut out = String::new();
+        H.render(&mut out, "h");
+        assert!(out.contains("h_bucket{a=\"1\",le=\"10\"} 1\nh_bucket{a=\"1\",le=\"+Inf\"} 2\n"), "{out}");
+        assert!(out.contains("h_count{a=\"2\"} 1\n"), "{out}");
+        assert_eq!(provider_labels("p", "a\"b"), "provider=\"p\",model=\"a\\\"b\"");
     }
 }

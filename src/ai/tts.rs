@@ -23,7 +23,7 @@ use serde::Deserialize;
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as Ws;
@@ -46,7 +46,8 @@ pub struct TtsConfig {
 pub enum TtsEvent {
     /// Decoded 16kHz s16le PCM, not frame aligned. `req`/`text` name the
     /// Speak call (one sentence) it belongs to, to know how far playback got.
-    Audio { pcm: Vec<u8>, generation: u64, req: u64, text: String },
+    /// `clip`: a recorded clip (`play`), not synthesised audio.
+    Audio { pcm: Vec<u8>, generation: u64, req: u64, text: String, clip: bool },
     /// Every Speak(generation) call's audio has fully arrived.
     Done(u64),
     /// The connection is gone (provider closed it, or we did).
@@ -61,6 +62,11 @@ struct Pending {
     /// A recorded clip (`play`): never sent to Sarvam, its audio goes out as soon
     /// as every request before it has finished.
     pcm: Option<Arc<Vec<u8>>>,
+    /// When the provider could start on this text: when it was sent, or when the request before it finished
+    /// if that was later (the provider works through one connection's requests in order).
+    ready: Instant,
+    /// Its first audio has been timed (`vaani_tts_synthesis_ms`).
+    timed: bool,
 }
 
 #[derive(Default)]
@@ -84,6 +90,10 @@ impl Book {
             return (String::new(), vec![]);
         }
         let p = self.pending.remove(0);
+        // The provider starts on the next text only now.
+        if let Some(next) = self.pending.first_mut() {
+            next.ready = next.ready.max(Instant::now());
+        }
         let mut evs = vec![];
         if self.ended.contains(&p.generation) && !self.has_pending(p.generation) {
             evs.push(TtsEvent::Done(p.generation));
@@ -103,6 +113,7 @@ impl Book {
                 generation: p.generation,
                 req: p.req,
                 text: p.text,
+                clip: true,
             });
             if self.ended.contains(&p.generation) && !self.has_pending(p.generation) {
                 evs.push(TtsEvent::Done(p.generation));
@@ -112,6 +123,14 @@ impl Book {
     }
     fn attribute(&self) -> Option<Pending> {
         self.pending.first().or(self.last.as_ref()).cloned()
+    }
+
+    /// For the first audio of the text the provider is working on: how long the provider took, from when it
+    /// could start on it. `None` for any later audio of the same text.
+    fn first_audio(&mut self) -> Option<Duration> {
+        let p = self.pending.first_mut().filter(|p| p.pcm.is_none() && !p.timed)?;
+        p.timed = true;
+        Some(p.ready.elapsed())
     }
 }
 
@@ -150,7 +169,7 @@ impl TtsClient {
         }
         let _ = out_tx.send(serde_json::json!({"type": "config", "data": speech}).to_string());
 
-        tokio::spawn(run(call_id.to_string(), ws, out_rx, book.clone(), ev_tx.clone(), cancel.clone()));
+        tokio::spawn(run(call_id.to_string(), cfg.model.clone(), ws, out_rx, book.clone(), ev_tx.clone(), cancel.clone()));
         Ok((Self { book, out: out_tx, events: ev_tx, cancel }, ev_rx))
     }
 
@@ -165,7 +184,8 @@ impl TtsClient {
                 anyhow::bail!("tts: client closed");
             }
             b.next_req += 1;
-            let p = Pending { generation, req: b.next_req, text: text.to_string(), pcm: None };
+            // Queued behind other text, the provider starts on this one only when that finishes (`on_final`).
+            let p = Pending { generation, req: b.next_req, text: text.to_string(), pcm: None, ready: Instant::now(), timed: false };
             b.last = Some(p.clone());
             b.pending.push(p);
         }
@@ -188,7 +208,7 @@ impl TtsClient {
                 anyhow::bail!("tts: client closed");
             }
             b.next_req += 1;
-            let p = Pending { generation, req: b.next_req, text: text.to_string(), pcm: Some(pcm) };
+            let p = Pending { generation, req: b.next_req, text: text.to_string(), pcm: Some(pcm), ready: Instant::now(), timed: false };
             b.pending.push(p);
             b.drain_clips()
         };
@@ -241,6 +261,7 @@ struct InboundData {
 
 async fn run(
     call_id: String,
+    model: String,
     ws: WsStream,
     mut out: mpsc::UnboundedReceiver<String>,
     book: Arc<Mutex<Book>>,
@@ -268,7 +289,7 @@ async fn run(
                         session_logged = true;
                         tracing::info!(call_id = %call_id, event = "tts.session", request_id = %id, "tts provider request id");
                     }
-                    handle(&call_id, t.as_str(), &book, &events)
+                    handle(&call_id, &model, t.as_str(), &book, &events)
                 }
                 Some(Ok(Ws::Close(f))) => {
                     if let Some(f) = f { close = format!("{} {}", u16::from(f.code), f.reason); }
@@ -290,7 +311,10 @@ async fn run(
     let _ = sink.close().await;
 }
 
-fn handle(call_id: &str, text: &str, book: &Mutex<Book>, events: &mpsc::UnboundedSender<TtsEvent>) {
+/// This client's provider, for the latency metrics' labels.
+pub const PROVIDER: &str = "sarvam";
+
+fn handle(call_id: &str, model: &str, text: &str, book: &Mutex<Book>, events: &mpsc::UnboundedSender<TtsEvent>) {
     let Ok(m) = serde_json::from_str::<Inbound>(text) else { return };
     match (m.kind.as_str(), m.data.event_type.as_str()) {
         ("error", _) => {
@@ -310,9 +334,23 @@ fn handle(call_id: &str, text: &str, book: &Mutex<Book>, events: &mpsc::Unbounde
         }
         ("audio", _) if !m.data.audio.is_empty() => {
             let Ok(pcm) = STANDARD.decode(m.data.audio) else { return };
-            let p = book.lock().unwrap().attribute();
+            let (p, took) = {
+                let mut b = book.lock().unwrap();
+                (b.attribute(), b.first_audio())
+            };
+            if let Some(d) = took {
+                crate::metrics::tts_synthesis(PROVIDER, model, d);
+                tracing::debug!(
+                    call_id,
+                    event = "tts.synthesis",
+                    provider = PROVIDER,
+                    model,
+                    latency_ms = d.as_millis() as u64,
+                    "tts first audio for a text"
+                );
+            }
             let (generation, req, text) = p.map(|p| (p.generation, p.req, p.text)).unwrap_or_default();
-            let _ = events.send(TtsEvent::Audio { pcm, generation, req, text });
+            let _ = events.send(TtsEvent::Audio { pcm, generation, req, text, clip: false });
         }
         _ => {}
     }
@@ -357,14 +395,30 @@ mod tests {
     }
 
     fn feed(book: &Mutex<Book>, tx: &mpsc::UnboundedSender<TtsEvent>, json: &str) {
-        handle("t", json, book, tx);
+        handle("t", "bulbul:v3", json, book, tx);
     }
     fn speak(book: &Mutex<Book>, generation: u64, text: &str) {
         let mut b = book.lock().unwrap();
         b.next_req += 1;
-        let p = Pending { generation, req: b.next_req, text: text.into(), pcm: None };
+        let p = Pending { generation, req: b.next_req, text: text.into(), pcm: None, ready: Instant::now(), timed: false };
         b.last = Some(p.clone());
         b.pending.push(p);
+    }
+
+    /// The provider's time for a text runs from when it could start on it: a sentence queued behind another is
+    /// timed from that one's final, not from when it was sent, and each text is timed once.
+    #[test]
+    fn synthesis_is_timed_from_when_the_provider_can_start_on_the_text() {
+        let book = Mutex::new(Book::default());
+        speak(&book, 1, "one.");
+        speak(&book, 1, "two.");
+        std::thread::sleep(Duration::from_millis(40));
+        let first = book.lock().unwrap().first_audio().expect("one.'s first audio is timed");
+        assert!(first >= Duration::from_millis(40), "{first:?}");
+        assert_eq!(book.lock().unwrap().first_audio(), None, "later audio of the same text is not timed again");
+        book.lock().unwrap().on_final(); // one. done: the provider starts on two. now
+        let second = book.lock().unwrap().first_audio().expect("two.'s first audio is timed");
+        assert!(second < Duration::from_millis(40), "timed from one.'s final, not from when it was sent: {second:?}");
     }
 
     #[test]
@@ -401,7 +455,14 @@ mod tests {
             // play(): a clip queued behind "intro." waits its turn.
             let mut b = book.lock().unwrap();
             b.next_req += 1;
-            let p = Pending { generation: 4, req: b.next_req, text: "● clip1 hello ".into(), pcm: Some(Arc::new(vec![9, 9])) };
+            let p = Pending {
+                generation: 4,
+                req: b.next_req,
+                text: "● clip1 hello ".into(),
+                pcm: Some(Arc::new(vec![9, 9])),
+                ready: Instant::now(),
+                timed: false,
+            };
             b.pending.push(p);
             b.ended.insert(4);
             assert!(b.drain_clips().is_empty(), "the clip must wait for the request before it");
@@ -409,7 +470,7 @@ mod tests {
         feed(&book, &tx, r#"{"type":"event","data":{"event_type":"final"}}"#);
         let evs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(
-            matches!(&evs[0], TtsEvent::Audio { pcm, generation: 4, req: 2, text } if pcm == &[9, 9] && text == "● clip1 hello "),
+            matches!(&evs[0], TtsEvent::Audio { pcm, generation: 4, req: 2, text, clip: true } if pcm == &[9, 9] && text == "● clip1 hello "),
             "{evs:?}"
         );
         assert!(matches!(evs[1], TtsEvent::Done(4)), "Done follows the clip, the last thing of the generation: {evs:?}");

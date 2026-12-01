@@ -56,7 +56,12 @@ enum Cmd {
 #[derive(Clone)]
 pub struct SttClient {
     tx: mpsc::Sender<Cmd>,
+    /// The model it streams to, for the latency metrics' labels.
+    pub model: String,
 }
+
+/// This client's provider, for the latency metrics' labels.
+pub const PROVIDER: &str = "sarvam";
 
 impl SttClient {
     /// Connects (failing if Sarvam is unreachable) and starts streaming results.
@@ -70,7 +75,7 @@ impl SttClient {
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         tokio::spawn(run(call_id.to_string(), url, cfg.api_key, ws, cmd_rx, ev_tx, cancel));
-        Ok((Self { tx: cmd_tx }, ev_rx))
+        Ok((Self { tx: cmd_tx, model: cfg.model }, ev_rx))
     }
 
     /// Never blocks: a full queue (provider slow or down) drops the frame.
