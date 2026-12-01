@@ -37,10 +37,23 @@ pub(crate) async fn ws_connect(
     // acknowledges the previous one -- up to a round trip added to the turn.
     let (ws, resp) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async_with_config(req, Some(cfg), true))
         .await
-        .map_err(|_| anyhow::anyhow!("handshake timed out"))??;
+        .map_err(|_| anyhow::anyhow!("handshake timed out"))?
+        .map_err(refused)?;
     let rid =
         ["x-request-id", "request-id", "x-sarvam-request-id"].iter().find_map(|h| resp.headers().get(*h)?.to_str().ok().map(String::from));
     Ok((ws, rid))
+}
+
+/// A failed handshake. When the provider answered with an HTTP error instead of upgrading (bad key, no
+/// credits, too many connections), its status and the start of its body: the reason, which tungstenite's own
+/// message leaves out.
+fn refused(e: tokio_tungstenite::tungstenite::Error) -> anyhow::Error {
+    if let tokio_tungstenite::tungstenite::Error::Http(r) = &e {
+        let body = r.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+        let body: String = body.trim().chars().take(300).collect();
+        return anyhow::anyhow!("refused: HTTP {}: {body}", r.status());
+    }
+    e.into()
 }
 
 /// A `request_id` inside a Sarvam message (`data.request_id`, or top level): what their support asks for.
@@ -72,6 +85,24 @@ mod tests {
         let (ws, _) = super::ws_connect(&url, "x-key", "k", std::time::Duration::from_secs(3)).await.unwrap();
         let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = ws.get_ref() else { panic!("a ws:// url is a plain stream") };
         assert!(tcp.nodelay().unwrap(), "TCP_NODELAY is set on the provider socket");
+    }
+
+    /// A provider that answers the handshake with an HTTP error: the error names the status and the provider's reason.
+    #[tokio::test]
+    async fn a_refused_handshake_reports_the_providers_status_and_reason() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", lis.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = lis.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let body = r#"{"error":{"message":"Insufficient credits"}}"#;
+            let resp = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        let err = super::ws_connect(&url, "x-key", "k", std::time::Duration::from_secs(3)).await.unwrap_err().to_string();
+        assert!(err.contains("403") && err.contains("Insufficient credits"), "{err}");
     }
 
     use super::request_id_in;

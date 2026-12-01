@@ -1530,6 +1530,42 @@ impl TurnCtx {
     }
 }
 
+/// Tries to open the TTS this many times before the turn gives up, `TTS_OPEN_RETRY_AFTER` apart: a provider's
+/// brief refusal (a busy moment, a dropped handshake) shouldn't leave the caller in silence for a whole turn.
+const TTS_OPEN_ATTEMPTS: u32 = 2;
+#[cfg(not(test))]
+const TTS_OPEN_RETRY_AFTER: Duration = Duration::from_millis(300);
+#[cfg(test)]
+const TTS_OPEN_RETRY_AFTER: Duration = Duration::from_millis(50);
+
+/// Opens the TTS, retrying a failure (`TTS_OPEN_ATTEMPTS`). `None` when `cancel` fired first (the turn is
+/// over); otherwise the last attempt's result. Each failed attempt but the last is logged as `tts.open_retry`.
+async fn open_tts(
+    call_id: &str,
+    cfg: &TtsConfig,
+    call_cancel: &CancellationToken,
+    cancel: &CancellationToken,
+) -> Option<anyhow::Result<(TtsClient, UnboundedReceiver<TtsEvent>)>> {
+    let mut attempt = 1;
+    loop {
+        let r = tokio::select! {
+            _ = cancel.cancelled() => return None,
+            r = TtsClient::connect(call_id, cfg.clone(), call_cancel) => r,
+        };
+        match r {
+            Err(e) if attempt < TTS_OPEN_ATTEMPTS => {
+                tracing::warn!(call_id, event = "tts.open_retry", attempt, error = %format!("{e:#}"), "tts open failed; retrying");
+                attempt += 1;
+                tokio::select! {
+                    _ = cancel.cancelled() => return None,
+                    _ = tokio::time::sleep(TTS_OPEN_RETRY_AFTER) => {}
+                }
+            }
+            r => return Some(r),
+        }
+    }
+}
+
 /// Opens the TTS (lazily, once per call -- it's billed on open), then speaks
 /// the greeting or runs the LLM turn. Runs off the agent task so a slow
 /// handshake never stalls the 20ms tick.
@@ -1537,10 +1573,7 @@ async fn turn_task(c: TurnCtx) {
     let tts = match c.tts.clone() {
         Some(t) => t,
         None => {
-            let res = tokio::select! {
-                _ = c.cancel.cancelled() => return,
-                r = TtsClient::connect(&c.call_id, c.tts_cfg.clone(), &c.call_cancel) => r,
-            };
+            let Some(res) = open_tts(&c.call_id, &c.tts_cfg, &c.call_cancel, &c.cancel).await else { return };
             match res {
                 Ok((client, mut rx)) => {
                     let client = Arc::new(client);
@@ -1556,7 +1589,7 @@ async fn turn_task(c: TurnCtx) {
                     client
                 }
                 Err(e) => {
-                    tracing::error!(call_id = %c.call_id, event = "tts.error", error = %e, "tts open failed");
+                    tracing::error!(call_id = %c.call_id, event = "tts.error", error = %format!("{e:#}"), "tts open failed");
                     let _ = c.ev.send(Event::TtsOpenFailed { generation: c.generation });
                     return;
                 }
@@ -1895,6 +1928,45 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TTS that refuses `refusals` handshakes (HTTP 503), then accepts.
+    async fn flaky_tts(refusals: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", lis.local_addr().unwrap());
+        tokio::spawn(async move {
+            for n in 0.. {
+                let Ok((mut s, _)) = lis.accept().await else { return };
+                if n < refusals {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy").await;
+                } else {
+                    tokio::spawn(async move {
+                        let _ws = tokio_tungstenite::accept_async(s).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    });
+                }
+            }
+        });
+        url
+    }
+
+    fn tts_cfg(ws_url: String) -> TtsConfig {
+        TtsConfig { ws_url, api_key: "k".into(), model: "bulbul:v3".into(), voice: "v".into(), language: "hi-IN".into() }
+    }
+
+    /// One refused handshake is retried and the turn gets its TTS; two in a row are the turn's failure.
+    #[tokio::test]
+    async fn a_refused_tts_open_is_retried_once() {
+        let (call, turn) = (CancellationToken::new(), CancellationToken::new());
+        let r = open_tts("t", &tts_cfg(flaky_tts(1).await), &call, &turn).await.expect("not cancelled");
+        assert!(r.is_ok(), "the second attempt connects: {:?}", r.err());
+        let r = open_tts("t", &tts_cfg(flaky_tts(2).await), &call, &turn).await.expect("not cancelled");
+        let err = format!("{:#}", r.err().expect("both attempts refused"));
+        assert!(err.contains("503") && err.contains("busy"), "the provider's answer is in the error: {err}");
+        call.cancel();
+    }
 
     #[test]
     fn junk_transcripts() {
