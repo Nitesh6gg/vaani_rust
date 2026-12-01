@@ -145,6 +145,13 @@ impl Labeled {
         *sum += v.max(0.0);
     }
 
+    /// Exports the series for `labels` at zero if it doesn't exist yet. A series that first appears already
+    /// holding values loses them on the dashboard: SigNoz (like Prometheus' rate) counts a cumulative series'
+    /// growth from its previous sample, and its first sample has none.
+    pub fn touch(&self, labels: &str) {
+        self.series.lock().unwrap().entry(labels.to_string()).or_insert_with(|| (vec![0; self.bounds.len() + 1], 0.0));
+    }
+
     /// How many values have been observed under `labels`.
     #[cfg(test)]
     pub fn count(&self, labels: &str) -> u64 {
@@ -202,6 +209,24 @@ pub fn tts_synthesis(provider: &str, model: &str, d: std::time::Duration) {
 /// `cache`: "memory", "disk" or "download".
 pub fn recording_load(cache: &str, d: std::time::Duration) {
     RECORDING_LOAD_MS.observe(&format!("cache=\"{cache}\""), ms(d));
+}
+
+/// At start: the series whose labels are fixed, at zero (`Labeled::touch`).
+pub fn init_series() {
+    for source in ["tts", "recording"] {
+        TTS_TTFA_MS.touch(&format!("source=\"{source}\""));
+    }
+    for cache in ["memory", "disk", "download"] {
+        RECORDING_LOAD_MS.touch(&format!("cache=\"{cache}\""));
+    }
+}
+
+/// When a call's workflow is loaded: its providers' and models' series, at zero if new, so the call's first
+/// turns (usually a scrape or more later) count on the dashboard.
+pub fn touch_providers(llm: (&str, &str), stt: (&str, &str), tts: (&str, &str)) {
+    LLM_TTFT_MS.touch(&provider_labels(llm.0, llm.1));
+    STT_ENDPOINT_MS.touch(&provider_labels(stt.0, stt.1));
+    TTS_SYNTHESIS_MS.touch(&provider_labels(tts.0, tts.1));
 }
 /// The caller's wait for a reply: our VAD's last speech to the first reply audio the engine produces. It includes the
 /// flush's quiet that `reply_latency` (from Sarvam's END_SPEECH) leaves out; it excludes the playout queue (up to
@@ -697,6 +722,29 @@ mod tests {
             assert!(m.contains(name), "{name} missing from\n{m}");
         }
         assert!(LLM_TTFT_MS.count(&provider_labels("bifrost", "gemini/x")) >= 1);
+    }
+
+    /// The series a dashboard needs exist at zero before anything is observed, and touching one that already holds
+    /// values leaves them alone.
+    #[test]
+    fn series_are_exported_at_zero_before_their_first_value() {
+        init_series();
+        touch_providers(("prov-t", "llm-t"), ("sarvam", "stt-t"), ("sarvam", "tts-t"));
+        let m = render();
+        for series in [
+            "vaani_tts_ttfa_ms_count{source=\"tts\"}",
+            "vaani_tts_ttfa_ms_count{source=\"recording\"}",
+            "vaani_recording_load_ms_count{cache=\"memory\"}",
+            "vaani_recording_load_ms_count{cache=\"download\"}",
+            "vaani_llm_ttft_ms_count{provider=\"prov-t\",model=\"llm-t\"} 0",
+            "vaani_stt_endpoint_ms_count{provider=\"sarvam\",model=\"stt-t\"} 0",
+            "vaani_tts_synthesis_ms_count{provider=\"sarvam\",model=\"tts-t\"} 0",
+        ] {
+            assert!(m.contains(series), "{series} missing from\n{m}");
+        }
+        llm_ttft("prov-t", "llm-t", std::time::Duration::from_millis(5));
+        touch_providers(("prov-t", "llm-t"), ("sarvam", "stt-t"), ("sarvam", "tts-t"));
+        assert_eq!(LLM_TTFT_MS.count(&provider_labels("prov-t", "llm-t")), 1, "touch keeps what was observed");
     }
 
     #[test]

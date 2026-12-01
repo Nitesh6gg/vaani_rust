@@ -64,6 +64,7 @@ async fn main() -> Result<()> {
     }
     tracing::info!(workflow_id = cfg.dograh_workflow_id, "connected to dograh's database");
 
+    metrics::init_series();
     tokio::spawn(metrics::serve(cfg.metrics_addr.clone()));
 
     let ari = ari::Ari::new(&cfg.ari_url, &cfg.ari_user, &cfg.ari_pass, &cfg.ari_app);

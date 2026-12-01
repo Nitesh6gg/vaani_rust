@@ -61,6 +61,12 @@ pub async fn prepare(cfg: &Config, store: &Store, info: &CallInfo, cancel: &Canc
     }
     tracing::info!(call_id = %info.id, component = "dograh", event = "workflow.loaded", workflow_id = wf.id, definition_id = wf.definition_id,
         nodes = wf.workflow.nodes.len(), llm_model = %wf.services.llm.model, "agent workflow loaded");
+    let s = &wf.services;
+    crate::metrics::touch_providers(
+        (&s.llm.provider, &s.llm.model),
+        (crate::ai::stt::PROVIDER, &s.stt.model),
+        (crate::ai::tts::PROVIDER, &s.tts.model),
+    );
 
     let (stt, stt_events) = SttClient::connect(
         &info.id,
