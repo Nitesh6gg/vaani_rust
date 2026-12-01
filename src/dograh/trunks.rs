@@ -7,19 +7,25 @@
 use super::{Store, outbound::DialSettings, store::Cached};
 use anyhow::{Context, Result};
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 /// How long a read of the table is used before it is read again.
 const RELOAD_EVERY: Duration = Duration::from_secs(60);
+/// After a failed first read, how long before the next try.
+const RETRY_EVERY: Duration = Duration::from_secs(5);
+const WARN_EVERY: Duration = Duration::from_secs(600);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// One usable row: enabled, with a peer and a valid range.
+/// One row with a peer and a valid range. A disabled row still owns its range: a CLI in it is refused, not
+/// sent to another trunk (the FreeSWITCH behind the organization's trunk would answer 404 for it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trunk {
     pub name: String,
     pub peer: String,
+    pub disabled: bool,
     start: u64,
     end: u64,
 }
@@ -27,8 +33,26 @@ pub struct Trunk {
 #[derive(Debug, Default)]
 pub struct TrunkTable(Vec<Trunk>);
 
-/// The table's cache: when it was last read, and what was read.
-pub(crate) type TrunkCache = Arc<tokio::sync::Mutex<(Option<Instant>, Arc<TrunkTable>)>>;
+/// The table's cache: when it was last read (`None`: never), the last good copy (`None`: no read has worked
+/// yet), and when each warning was last logged.
+#[derive(Default)]
+pub struct TrunkState {
+    pub(crate) at: Option<Instant>,
+    table: Option<Arc<TrunkTable>>,
+    warned: HashMap<String, Instant>,
+}
+pub(crate) type TrunkCache = Arc<tokio::sync::Mutex<TrunkState>>;
+
+/// What to do with a call from a given caller ID.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Dial this endpoint; `trunk` names the row (or `org` for the organization's own trunk).
+    Dial { endpoint: String, trunk: String },
+    /// The row that owns this caller ID is disabled: do not dial from it.
+    Blocked(String),
+    /// The table has never been read (database trouble): dialing now could use the wrong trunk. Try later.
+    Unavailable,
+}
 
 /// A number as the table stores it: its digits, the last ten (so `07313744524`, `+917313744524` and a
 /// quoted `"7313744524"` are the same number).
@@ -44,14 +68,14 @@ fn is_on(s: &str) -> bool {
 }
 
 impl TrunkTable {
-    /// Rows of (service_group, asterisk_peer, callerid_start, callerid_end, is_disabled), as text. Disabled
-    /// rows, rows without a peer and rows without a valid range are left out.
+    /// Rows of (service_group, asterisk_peer, callerid_start, callerid_end, is_disabled), as text. Rows
+    /// without a peer or a valid range are left out.
     pub fn from_rows<I: IntoIterator<Item = [String; 5]>>(rows: I) -> Self {
         Self(
             rows.into_iter()
                 .filter_map(|[name, peer, start, end, disabled]| {
                     let (peer, start, end) = (peer.trim().to_string(), number(&start)?, number(&end)?);
-                    (!peer.is_empty() && start <= end && !is_on(&disabled)).then_some(Trunk { name, peer, start, end })
+                    (!peer.is_empty() && start <= end).then_some(Trunk { name, peer, disabled: is_on(&disabled), start, end })
                 })
                 .collect(),
         )
@@ -61,30 +85,52 @@ impl TrunkTable {
         self.0.is_empty()
     }
 
-    /// The trunk that owns caller ID `cli`. Where ranges overlap, the narrowest wins.
+    /// The row that owns caller ID `cli`. Where ranges overlap, the narrowest wins; a tie goes to the
+    /// lowest start, then the name, so the answer does not depend on the order the database returned rows in.
     pub fn for_cli(&self, cli: &str) -> Option<&Trunk> {
         let n = number(cli)?;
-        self.0.iter().filter(|t| t.start <= n && n <= t.end).min_by_key(|t| t.end - t.start)
+        self.0
+            .iter()
+            .filter(|t| t.start <= n && n <= t.end)
+            .min_by(|a, b| (a.end - a.start, a.start, &a.name).cmp(&(b.end - b.start, b.start, &b.name)))
     }
 }
 
 impl Store {
-    /// The trunk table, read again when the last read is a minute old. A failed read keeps the last good
-    /// one (empty before the first), so a database problem never stops calls.
-    pub async fn trunks(&self) -> Arc<TrunkTable> {
+    /// The trunk table: read again when the last read is a minute old, or `RETRY_EVERY` after a failed one.
+    /// A failed read keeps the last good copy; `None` only while none has ever been read. A database without
+    /// the table at all (no trunk routing in use) reads as an empty one.
+    pub async fn trunks(&self) -> Option<Arc<TrunkTable>> {
         let mut c = self.trunks.lock().await;
-        if c.0.is_none_or(|t| t.elapsed() >= RELOAD_EVERY) {
-            c.0 = Some(Instant::now());
-            match tokio::time::timeout(LOAD_TIMEOUT, self.load_trunks()).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out"))) {
+        let every = if c.table.is_some() { RELOAD_EVERY } else { RETRY_EVERY };
+        if c.at.is_none_or(|t| t.elapsed() >= every) {
+            let r = tokio::time::timeout(LOAD_TIMEOUT, self.load_trunks()).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
+            c.at = Some(Instant::now());
+            match r {
                 Ok(t) => {
                     tracing::debug!(component = "trunks", event = "trunk.loaded", trunks = t.0.len(), "trunk table read");
-                    c.1 = Arc::new(t);
+                    c.table = Some(Arc::new(t));
                 }
-                Err(e) => tracing::warn!(component = "trunks", event = "trunk.load_failed", error = %format!("{e:#}"),
-                    kept = c.1.0.len(), "could not read sip_trunks; keeping the last copy"),
+                Err(e) => {
+                    let missing = e
+                        .chain()
+                        .filter_map(|e| e.downcast_ref::<tokio_postgres::Error>())
+                        .any(|e| e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE));
+                    if missing {
+                        tracing::info!(
+                            component = "trunks",
+                            event = "trunk.no_table",
+                            "no sip_trunks table; every call uses the organization's trunk"
+                        );
+                        c.table = Some(Arc::new(TrunkTable::default()));
+                    } else if c.warn("load", Duration::from_secs(60)) {
+                        tracing::warn!(component = "trunks", event = "trunk.load_failed", error = %format!("{e:#}"),
+                            kept = c.table.as_ref().map(|t| t.0.len()), "could not read sip_trunks; keeping the last copy");
+                    }
+                }
             }
         }
-        c.1.clone()
+        c.table.clone()
     }
 
     async fn load_trunks(&self) -> Result<TrunkTable> {
@@ -101,23 +147,44 @@ impl Store {
         Ok(TrunkTable::from_rows(rows.iter().map(|r| std::array::from_fn::<String, 5, _>(|i| r.get::<_, String>(i)))))
     }
 
-    /// The dial string for `number` called from `caller`: through the peer that owns `caller` in
-    /// sip_trunks, else the organization's own trunk.
-    pub async fn route(&self, settings: &DialSettings, number: &str, caller: &str) -> String {
-        let table = self.trunks().await;
+    /// How to dial `number` from `caller`: through the peer that owns `caller` in sip_trunks, else on the
+    /// organization's own trunk; not at all from a CLI whose row is disabled, or before the table has been read.
+    pub async fn route(&self, settings: &DialSettings, number: &str, caller: &str) -> Route {
+        let Some(table) = self.trunks().await else {
+            return Route::Unavailable;
+        };
         match table.for_cli(caller) {
+            Some(t) if t.disabled => {
+                if self.trunks.lock().await.warn(&format!("blocked:{caller}"), WARN_EVERY) {
+                    tracing::warn!(component = "trunks", event = "trunk.blocked", caller_id = %caller, trunk = %t.name,
+                        "the sip_trunks row that owns this caller ID is disabled; not dialing from it");
+                }
+                Route::Blocked(t.name.clone())
+            }
             Some(t) => {
                 tracing::debug!(component = "trunks", event = "trunk.routed", caller_id = %caller, trunk = %t.name, peer = %t.peer, "caller ID routed");
-                settings.endpoint_via(number, &t.peer)
+                Route::Dial { endpoint: settings.endpoint_via(number, &t.peer), trunk: t.name.clone() }
             }
             None => {
-                if !table.is_empty() {
+                if !table.is_empty() && self.trunks.lock().await.warn(&format!("no_route:{caller}"), WARN_EVERY) {
                     tracing::warn!(component = "trunks", event = "trunk.no_route", caller_id = %caller, fallback = %settings.trunk,
                         "no sip_trunks row owns this caller ID; dialing on the organization's trunk");
                 }
-                settings.endpoint(number)
+                Route::Dial { endpoint: settings.endpoint(number), trunk: "org".into() }
             }
         }
+    }
+}
+
+impl TrunkState {
+    /// True when `key` has not been warned about for `every` (and records that it now has): a campaign
+    /// dialing thousands of contacts from one bad number logs once, not once per contact.
+    fn warn(&mut self, key: &str, every: Duration) -> bool {
+        if self.warned.get(key).is_some_and(|t| t.elapsed() < every) {
+            return false;
+        }
+        self.warned.insert(key.to_string(), Instant::now());
+        true
     }
 }
 
@@ -166,13 +233,73 @@ mod tests {
     }
 
     #[test]
-    fn disabled_rows_and_rows_without_a_peer_or_range_are_not_used() {
+    fn disabled_rows_keep_their_range_and_rows_without_a_peer_or_range_are_dropped() {
         let t = table();
-        assert_eq!(t.for_cli("7969454500"), None, "disabled (1)");
-        assert_eq!(t.for_cli("7969723500"), None, "disabled (bit string)");
+        assert!(t.for_cli("7969454500").unwrap().disabled, "disabled (1)");
+        assert!(t.for_cli("7969723500").unwrap().disabled, "disabled (bit string)");
+        assert!(!t.for_cli("7313744524").unwrap().disabled);
         assert_eq!(t.for_cli("1408365600"), None, "no asterisk_peer");
         assert_eq!(t.for_cli("150"), None, "start after end");
-        assert_eq!(t.0.len(), 3);
+        assert_eq!(t.0.len(), 5);
         assert!(TrunkTable::default().is_empty());
+    }
+
+    /// The cache and `route` against a real Postgres.
+    fn settings() -> DialSettings {
+        DialSettings { trunk: "carrier".into(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn route_end_to_end_and_the_cache() {
+        // `is_disabled` missing: the first reads fail (not "no table").
+        let sql = "CREATE TABLE sip_trunks (service_group text, asterisk_peer text, callerid_start bigint, callerid_end bigint);
+            INSERT INTO sip_trunks VALUES ('A', 'peer_a', 731000, 731999);";
+        let Some((store, _)) = Store::for_test("t_trunks_route", sql).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let s = settings();
+        assert_eq!(store.route(&s, "9876543210", "0731111").await, Route::Unavailable, "never read: do not guess");
+        // Within the retry window the failed read is not repeated, even once the table is fixed ...
+        let db = store.db().await.unwrap();
+        db.batch_execute(
+            "ALTER TABLE sip_trunks ADD COLUMN is_disabled int DEFAULT 0; INSERT INTO sip_trunks VALUES ('B', 'peer_b', 732000, 732999, 1)",
+        )
+        .await
+        .unwrap();
+        drop(db);
+        assert_eq!(store.route(&s, "9876543210", "0731111").await, Route::Unavailable);
+        // ... and read again once it has passed.
+        store.trunks.lock().await.at = None;
+        let want = Route::Dial { endpoint: "PJSIP/9876543210@peer_a".into(), trunk: "A".into() };
+        assert_eq!(store.route(&s, "9876543210", "0731111").await, want);
+        assert_eq!(store.route(&s, "9876543210", "0732222").await, Route::Blocked("B".into()), "a disabled row's number is refused");
+        assert_eq!(
+            store.route(&s, "9876543210", "0739999").await,
+            Route::Dial { endpoint: "PJSIP/9876543210@carrier".into(), trunk: "org".into() },
+            "no row: the organization's trunk"
+        );
+        // A later failed read keeps the last copy.
+        let db = store.db().await.unwrap();
+        db.batch_execute("ALTER TABLE sip_trunks RENAME TO sip_trunks_gone; CREATE TABLE sip_trunks (x int)").await.unwrap();
+        drop(db);
+        store.trunks.lock().await.at = None;
+        assert_eq!(store.route(&s, "9876543210", "0731111").await, want, "database trouble does not change routing");
+    }
+
+    #[tokio::test]
+    async fn a_database_without_the_table_uses_the_organizations_trunk() {
+        let Some((store, _)) = Store::for_test("t_trunks_none", "SELECT 1").await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let r = store.route(&settings(), "9876543210", "0731111").await;
+        assert_eq!(r, Route::Dial { endpoint: "PJSIP/9876543210@carrier".into(), trunk: "org".into() });
+    }
+
+    #[test]
+    fn ties_do_not_depend_on_row_order() {
+        let (a, b) = (row("B", "pb", "100", "200", "0"), row("A", "pa", "100", "200", "0"));
+        for rows in [[a.clone(), b.clone()], [b, a]] {
+            assert_eq!(TrunkTable::from_rows(rows).for_cli("150").unwrap().name, "A");
+        }
     }
 }

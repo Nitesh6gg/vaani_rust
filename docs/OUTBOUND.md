@@ -114,11 +114,17 @@ company's `sip_trunks` table in Dograh's Postgres:
 - The row whose `callerid_start`..`callerid_end` holds the caller ID (its last 10 digits, so `0`, `+91`
   and quotes don't matter) sends the call through its `asterisk_peer`: `SIP/<number>@<asterisk_peer>`.
   Where ranges overlap, the narrowest wins.
-- Rows with `is_disabled` set, or no `asterisk_peer` (servers Asterisk has no peer for), are skipped.
+- A disabled row (`is_disabled`) still owns its range: a CLI in it is **not** dialed (it would only be
+  refused downstream). A campaign with selected caller IDs sets that number aside (`trunk.blocked`, rate
+  limited) and dials from another; when none is left it pauses (`campaign.paused`, reason "disabled
+  sip_trunks row"). Rows without an `asterisk_peer` or a valid range are ignored.
 - A caller ID no row owns goes out on the organization's `outbound_trunk`, as before, with a
-  `trunk.no_route` warning. Without the table (or if it is empty) nothing changes.
-- The table is read at most once a minute; a failed read (`trunk.load_failed`) keeps the last copy.
-  An edit applies within a minute, with no restart.
+  `trunk.no_route` warning (once per number per 10 minutes). With no `sip_trunks` table, or an empty one,
+  nothing changes.
+- The table is read at most once a minute; a failed read keeps the last copy (`trunk.load_failed`). Before
+  the first successful read nothing is dialed (the contact stays queued; a read is retried every 5 s), so
+  a database hiccup at startup cannot send calls out on the wrong trunk. An edit applies within a minute.
+- `campaign.dialed` names the `trunk` used (`org` for the organization's own).
 - Campaign calls and `OUTBOUND_TEST_CALL` both route this way. Dograh's own dialer (the Python ARI
   provider) does not.
 

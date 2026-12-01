@@ -11,6 +11,7 @@ use crate::{
         Store,
         campaign::{Campaign, DialCheck, QueuedRun, RunState},
         outbound::{DialSettings, STATUS_BUSY, STATUS_FAILED, STATUS_NO_ANSWER, STATUS_REJECTED},
+        trunks::Route,
     },
     metrics,
 };
@@ -401,8 +402,30 @@ impl Runner {
         };
 
         // `tried`: the numbers this contact's calls have used, this one included (empty without a selection).
-        let Some((caller, tried)) = self.choose_caller(c, &q, &settings, &phone).await else {
-            return self.give_back(&q, &slot).await;
+        // A number whose sip_trunks row is disabled is set aside and another picked; the campaign pauses when none is left.
+        let (mut skip, mut turn): (Vec<String>, Option<u64>) = (Vec::new(), None);
+        let (caller, tried, endpoint, trunk) = loop {
+            let Some((caller, tried)) = self.choose_caller(c, &q, &settings, &phone, &skip, &mut turn).await else {
+                return self.give_back(&q, &slot).await;
+            };
+            match self.store.route(&settings, &phone, &caller).await {
+                Route::Dial { endpoint, trunk } => break (caller, tried, endpoint, trunk),
+                Route::Blocked(_) if !c.caller_ids.is_empty() => skip.push(caller),
+                // No selection: the organization's single number; nothing else to pick, so the contact waits.
+                Route::Blocked(_) => {
+                    self.pause(c, "provider", "the caller ID belongs to a disabled sip_trunks row").await;
+                    return self.give_back(&q, &slot).await;
+                }
+                Route::Unavailable => {
+                    tracing::warn!(
+                        component = "campaign",
+                        event = "campaign.trunks_unavailable",
+                        campaign_id = c.id,
+                        "sip_trunks not readable yet; contact stays queued"
+                    );
+                    return self.give_back(&q, &slot).await;
+                }
+            }
         };
         let caller_shown = caller.clone();
         // The call's own variables (what the agent and the Dograh run see): the dialer's list of numbers tried is its own
@@ -427,7 +450,6 @@ impl Runner {
         if !tried.is_empty() {
             queued.variables.insert(caller_id::TRIED_KEY.into(), Value::from(tried));
         }
-        let endpoint = self.store.route(&settings, &phone, &caller).await;
         let (me, camp, held) = (self.clone(), c.clone(), slot.clone());
         let req = DialRequest {
             endpoint,
@@ -458,7 +480,7 @@ impl Runner {
         metrics::CAMPAIGN_DIALS.fetch_add(1, Relaxed);
         self.set_run_state(&q, RunState::Processed).await;
         tracing::info!(component = "campaign", event = "campaign.dialed", campaign_id = c.id, org_id = c.organization_id, queued_run_id = q.id, run_id,
-            called_number = %phone, caller_id = %caller_shown, retry_count = q.retry_count, "campaign call placed");
+            called_number = %phone, caller_id = %caller_shown, trunk = %trunk, retry_count = q.retry_count, "campaign call placed");
         Step::Dialed
     }
 
@@ -468,22 +490,39 @@ impl Runner {
     /// are still configured, avoiding those an earlier attempt used. `None` (after pausing the campaign)
     /// when none of the selected numbers is configured any more: dialing from another number would be a
     /// surprise.
-    async fn choose_caller(&self, c: &Campaign, q: &QueuedRun, settings: &DialSettings, phone: &str) -> Option<(String, Vec<String>)> {
+    /// `skip`: numbers not to pick (their trunk is disabled); `turn`: the rotation's turn, kept across re-picks.
+    async fn choose_caller(
+        &self,
+        c: &Campaign,
+        q: &QueuedRun,
+        settings: &DialSettings,
+        phone: &str,
+        skip: &[String],
+        turn: &mut Option<u64>,
+    ) -> Option<(String, Vec<String>)> {
         if c.caller_ids.is_empty() {
             return Some((settings.caller_id(c.workflow_id), Vec::new()));
         }
-        let cands = caller_id::candidates(&c.caller_ids, &settings.from_numbers);
+        let mut cands = caller_id::candidates(&c.caller_ids, &settings.from_numbers);
+        let configured = cands.len();
+        cands.retain(|n| !skip.contains(n));
         if cands.is_empty() {
-            self.pause(c, "provider", "none of the campaign's selected caller IDs is configured any more").await;
+            let why = if configured == 0 {
+                "none of the campaign's selected caller IDs is configured any more"
+            } else {
+                "every selected caller ID belongs to a disabled sip_trunks row"
+            };
+            self.pause(c, "provider", why).await;
             return None;
         }
         let entropy: u64 = rand::random();
-        let counter = if c.caller_id_strategy == Strategy::RoundRobin {
+        let counter = match (*turn, c.caller_id_strategy == Strategy::RoundRobin) {
+            (Some(t), _) => t, // a re-pick for the same contact takes the same turn, so setting a number aside does not skew the rotation
             // The rotation is a nicety: if Redis fails, a random start still spreads the calls.
-            self.lim.next_caller_index(c.id).await.unwrap_or(entropy)
-        } else {
-            0
+            (None, true) => self.lim.next_caller_index(c.id).await.unwrap_or(entropy),
+            (None, false) => 0,
         };
+        *turn = Some(counter);
         let tried = caller_id::tried_of(&q.variables);
         let number = caller_id::pick(&cands, c.caller_id_strategy, &tried, phone, counter, entropy)?;
         tracing::debug!(component = "campaign", event = "campaign.caller_id", campaign_id = c.id, caller_id = %number,
@@ -1159,13 +1198,38 @@ mod tests {
             return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
         };
         wait_for("three calls", || r.placer.count() == 3).await;
+        // C's row is disabled: its number is set aside, not dialed on the organization's trunk, and the
+        // contacts go out from A and B.
         let mut routes: Vec<(String, String)> = r.placer.placed.lock().unwrap().iter().map(|p| (p.1.clone(), p.0.clone())).collect();
         routes.sort();
-        let want = [("0731111", "@peer_a"), ("0732222", "@peer_b"), ("0733333", "@carrier")]; // C is disabled
-        for ((caller, endpoint), (cli, at)) in routes.iter().zip(want) {
-            assert_eq!(caller, cli);
+        assert!(!routes.iter().any(|(c, _)| c == "0733333"), "the disabled row's number is never dialed: {routes:?}");
+        for (caller, endpoint) in &routes {
+            let at = if caller == "0731111" { "@peer_a" } else { "@peer_b" };
             assert!(endpoint.ends_with(at), "{caller} dialed {endpoint}, want {at}");
         }
+        assert!(routes.iter().any(|(c, _)| c == "0731111") && routes.iter().any(|(c, _)| c == "0732222"), "{routes:?}");
+        r.cancel.cancel();
+        r.task.await.unwrap();
+    }
+
+    /// When every selected number belongs to a disabled sip_trunks row, the campaign pauses and the contacts stay queued.
+    #[tokio::test]
+    async fn a_selection_that_is_all_disabled_pauses_the_campaign() {
+        let meta = r#"{"caller_ids": ["0733333"], "caller_id_strategy": "round_robin"}"#;
+        let trunks =
+            "CREATE TABLE sip_trunks (service_group text, asterisk_peer text, callerid_start bigint, callerid_end bigint, is_disabled int);
+            INSERT INTO sip_trunks VALUES ('C', 'peer_c', 733000, 733999, 1);";
+        let Some(r) = rig("t_runner_trunks_off", &["+911", "+912"], "{}", meta, &format!("{THREE_NUMBERS}{trunks}"), Some(20)).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
+        };
+        for _ in 0..200 {
+            if campaign_state(&r).await == "paused" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(campaign_state(&r).await, "paused");
+        assert_eq!(r.placer.count(), 0);
         r.cancel.cancel();
         r.task.await.unwrap();
     }
