@@ -10,6 +10,7 @@ pub mod storage;
 pub mod store;
 pub mod template;
 pub mod tools;
+pub mod trunks;
 pub mod workflow;
 
 pub use store::{LoadedWorkflow, Store};

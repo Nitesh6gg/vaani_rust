@@ -32,12 +32,17 @@ impl DialSettings {
     /// The Asterisk dial string for `number`: used as given when it already names a technology (SIP/ or
     /// PJSIP/), else "<technology>/<number minus the strip prefix>[@<trunk>]".
     pub fn endpoint(&self, number: &str) -> String {
+        self.endpoint_via(number, &self.trunk)
+    }
+
+    /// `endpoint`, through `trunk` instead of the organization's own.
+    pub fn endpoint_via(&self, number: &str, trunk: &str) -> String {
         if number.starts_with("SIP/") || number.starts_with("PJSIP/") {
             return number.to_string();
         }
         let number = if self.strip_prefix.is_empty() { number } else { number.strip_prefix(self.strip_prefix.as_str()).unwrap_or(number) };
         let tech = if self.technology.is_empty() { "PJSIP" } else { &self.technology };
-        if self.trunk.is_empty() { format!("{tech}/{number}") } else { format!("{tech}/{number}@{}", self.trunk) }
+        if trunk.is_empty() { format!("{tech}/{number}") } else { format!("{tech}/{number}@{trunk}") }
     }
 
     /// The number shown to the callee: the one mapped to the workflow, else the first configured number, else none.
@@ -255,6 +260,7 @@ mod tests {
         let s = settings();
         assert_eq!(s.endpoint("+919876543210"), "PJSIP/9876543210@carrier");
         assert_eq!(s.endpoint("PJSIP/100@pbx"), "PJSIP/100@pbx", "a dial string is used as given");
+        assert_eq!(s.endpoint_via("+919876543210", "voice_agent_230"), "PJSIP/9876543210@voice_agent_230", "through another trunk");
         assert_eq!(DialSettings { technology: "SIP".into(), ..Default::default() }.endpoint("123"), "SIP/123", "no trunk, no prefix");
         assert_eq!(s.caller_id(7), "0739999", "the number mapped to the workflow");
         assert_eq!(s.caller_id(8), "0731111", "else the first configured number");

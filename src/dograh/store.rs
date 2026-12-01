@@ -89,6 +89,8 @@ pub struct Store {
     pool: Pool,
     /// Set by `use_storage`: without it recordings can't be played.
     pub(super) clips: Option<super::recordings::ClipCache>,
+    /// The sip_trunks table, read at most once a minute (`trunks`).
+    pub(super) trunks: super::trunks::TrunkCache,
 }
 
 impl Store {
@@ -137,7 +139,7 @@ impl Store {
             let s = gauge.status();
             (s.size.saturating_sub(s.available), s.waiting, s.max_size)
         }));
-        Ok(Self { pool, clips: None })
+        Ok(Self { pool, clips: None, trunks: Default::default() })
     }
 
     /// Loads workflow `workflow_id`. `call_vars` (caller_number, called_number)

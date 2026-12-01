@@ -427,9 +427,10 @@ impl Runner {
         if !tried.is_empty() {
             queued.variables.insert(caller_id::TRIED_KEY.into(), Value::from(tried));
         }
+        let endpoint = self.store.route(&settings, &phone, &caller).await;
         let (me, camp, held) = (self.clone(), c.clone(), slot.clone());
         let req = DialRequest {
-            endpoint: settings.endpoint(&phone),
+            endpoint,
             caller_id: caller,
             called: phone.clone(),
             ring_timeout: self.cfg.ring_timeout,
@@ -1145,6 +1146,29 @@ mod tests {
 
     /// Three numbers are configured for the organization; the campaign selects two (or whatever `meta` says).
     const THREE_NUMBERS: &str = "UPDATE organization_configurations SET value = '{\"provider\": \"ari\", \"outbound_trunk\": \"carrier\", \"from_numbers\": [\"0731111\", \"0732222\", \"0733333\"]}' WHERE key = 'TELEPHONY_CONFIGURATION';";
+
+    /// Each call goes out through the peer that owns its caller ID in sip_trunks; a caller ID no row owns
+    /// goes out on the organization's own trunk.
+    #[tokio::test]
+    async fn each_caller_id_dials_through_the_peer_that_owns_it() {
+        let meta = r#"{"caller_ids": ["0731111", "0732222", "0733333"], "caller_id_strategy": "round_robin"}"#;
+        let trunks = "CREATE TABLE sip_trunks (service_group text, asterisk_peer text, callerid_start bigint, callerid_end bigint, is_disabled int);
+            INSERT INTO sip_trunks VALUES ('A', 'peer_a', 731000, 731999, 0), ('B', 'peer_b', 732000, 732999, 0), ('C', 'peer_c', 733000, 733999, 1);";
+        let Some(r) = rig("t_runner_trunks", &["+911", "+912", "+913"], "{}", meta, &format!("{THREE_NUMBERS}{trunks}"), Some(20)).await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
+        };
+        wait_for("three calls", || r.placer.count() == 3).await;
+        let mut routes: Vec<(String, String)> = r.placer.placed.lock().unwrap().iter().map(|p| (p.1.clone(), p.0.clone())).collect();
+        routes.sort();
+        let want = [("0731111", "@peer_a"), ("0732222", "@peer_b"), ("0733333", "@carrier")]; // C is disabled
+        for ((caller, endpoint), (cli, at)) in routes.iter().zip(want) {
+            assert_eq!(caller, cli);
+            assert!(endpoint.ends_with(at), "{caller} dialed {endpoint}, want {at}");
+        }
+        r.cancel.cancel();
+        r.task.await.unwrap();
+    }
 
     /// A campaign that selects some of the organization's numbers dials only from those, taking turns.
     #[tokio::test]

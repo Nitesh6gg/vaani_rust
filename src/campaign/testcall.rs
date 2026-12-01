@@ -46,9 +46,10 @@ pub async fn run(store: Store, placer: Arc<dyn CallPlacer>, tc: TestCall, ring: 
     let campaign = Campaign { organization_id: tc.org_id, workflow_id: tc.workflow_id, ..Default::default() };
     let run = store.create_outbound_run(&campaign, &QueuedRun::default(), &tc.number, &caller).await?;
 
+    let endpoint = store.route(&settings, &tc.number, &caller).await;
     let (st, org) = (store.clone(), tc.org_id);
     let req = DialRequest {
-        endpoint: settings.endpoint(&tc.number),
+        endpoint,
         caller_id: caller,
         called: tc.number.clone(),
         ring_timeout: ring,

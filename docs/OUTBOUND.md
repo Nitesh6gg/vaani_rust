@@ -105,6 +105,26 @@ step below where cause 34 appears.
    up to `max_retries`; when they are used up `failed_rows` goes up. Only failed and rejected
    count against the circuit breaker.
 
+## Trunk routing by caller ID
+
+Each FreeSWITCH group accepts only the CLIs in its own ranges (any other gets 404, Q.850 cause 3), and
+an organization has one `outbound_trunk`. So the dialer picks the trunk by the call's caller ID, from the
+company's `sip_trunks` table in Dograh's Postgres:
+
+- The row whose `callerid_start`..`callerid_end` holds the caller ID (its last 10 digits, so `0`, `+91`
+  and quotes don't matter) sends the call through its `asterisk_peer`: `SIP/<number>@<asterisk_peer>`.
+  Where ranges overlap, the narrowest wins.
+- Rows with `is_disabled` set, or no `asterisk_peer` (servers Asterisk has no peer for), are skipped.
+- A caller ID no row owns goes out on the organization's `outbound_trunk`, as before, with a
+  `trunk.no_route` warning. Without the table (or if it is empty) nothing changes.
+- The table is read at most once a minute; a failed read (`trunk.load_failed`) keeps the last copy.
+  An edit applies within a minute, with no restart.
+- Campaign calls and `OUTBOUND_TEST_CALL` both route this way. Dograh's own dialer (the Python ARI
+  provider) does not.
+
+Only the routing is read: the table's `cps` and `max_chanal` are not enforced; the organization's
+concurrency and dial rate are. Keep those at or under the trunk's.
+
 ## Pausing, resuming, finishing
 
 - **Pause / Resume** in Dograh's UI: checked before every call. Resume resets the breaker (Dograh does it, on the same Redis keys).
@@ -145,5 +165,6 @@ wallet, provider), `vaani_campaigns_completed_total`, `vaani_campaign_calls_in_f
 - `src/campaign/runner.rs` — the dialer; `limiter.rs` — Redis counters (Dograh's keys and Lua scripts); `testcall.rs` — `OUTBOUND_TEST_CALL`.
 - `src/ari/outbound.rs` — `Manager::dial` and the outcomes.
 - `src/dograh/campaign.rs`, `outbound.rs` — Dograh's tables: campaigns, contacts, runs, dial settings.
+- `src/dograh/trunks.rs` — `sip_trunks`: the trunk that owns a caller ID (`Store::route`).
 - Tests: `DOGRAH_TEST_DB_URL` (a Postgres the tests may create schemas in) and `REDIS_TEST_URL`
   (a Redis; the tests use random organization and campaign ids and flush nothing). They skip without them.
