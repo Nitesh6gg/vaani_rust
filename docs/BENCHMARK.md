@@ -98,6 +98,7 @@ metrics scraped every 10 s. Release build.
 | Rust | **Nov 11 17:39 IST, campaign 25 (`test_R_4K`), 4,987 dials, org limit 400 / 35 per s** | 2,354 | 34,807 s (580 min) | **149** (1-min max) | **400** (= org limit) | **1.01** (1-min avg, 6.3% of the box) | **0.0101** | 554 MB | 40 | 1,359 |
 | Rust | **Nov 15 15:44 IST, campaign 25 again, 2,697 dials resolved** (first run with the finer latency buckets and the Dograh `subscribeAll` fix) | 1,245 | 22,692 s (378 min) | **153** (1-min avg max) | – | 0.60 in the ramp minute (the peak minute was not pulled) | **0.0104** | 674 MB | – | – |
 | Rust | **Nov 17 18:16 IST, campaign 26 resumed, 3,365 dials**, engine moved to **192.168.26.88** (32 cores, same network as Asterisk) | 1,435 | 36,921 s (615 min) | **185** (1-min max) | **500** | 1.95 (1-min avg, 6% of the box) | **0.0133** | 964 MB | – | – |
+| Rust | **Dec 1 16:35 IST, campaign 26 resumed, 783 dials in 30 s**, first run routed by CLI over two trunks (`sip_trunks`) | 298 | 5,442 s (91 min) | **135** (1-min max) | **691** | 0.80 (1-min avg, 2.5% of the box) | **0.0142** | 418 MB | – | – |
 | Go (for comparison) | Nov 9 19:18 IST, campaign 22, 385 dials, after the event-loop fix | 173 | 4,792 s (80 min) | 72 | 227 | 1.78 (1-min avg) | **0.046** | 548 MB | ~23 | 1,107 goroutines |
 
 ### Per-run detail
@@ -230,6 +231,26 @@ metrics scraped every 10 s. Release build.
 - LLM: 2,460 HTTP 429 attempts, 321 failed turns, 320 fallback lines (209 calls). 87 `tts.clip_missing`.
 - Interruptions: 1,023 pauses, 677 confirmed (66%); 157 resumed on noise with p90 **10 s** of silence (`TECH_DEBT.md` #23).
 - Asterisk peak 1.03 of 4 cores busy; data server 0.85 of 8.
+
+**Dec 1, 2026 — campaign 26 resumed, a 30-second burst over two trunks**
+
+- Build `accd9cf` (CLI trunk routing, `dial_prefix`, labelled latency metrics, TTS open retry). Box 192.168.26.88.
+  Dialed 11:05:10–11:05:40 UTC (16:35 IST), then paused by hand from Dograh: no dials after the pause. Org 7.
+- **Routing:** 783 dials, about 37/s at the peak: 391 on G2M-IND-V7 (CLI 7313744524), 392 on SERVER-225 (CLI 7317185738).
+- Outcomes: **298 answered (38%)**, 432 no-answer, 53 rejected, 2 failed. 43 qualified. Average call 18.6 s (`call.summary`).
+- **In flight peaked at 691**: org 7's concurrency limit let almost the whole burst ring at once. With the talking calls'
+  legs, Asterisk 249 carried more channels than the 652 measured on Nov 15; its load was not read in this run.
+- **CPU: 77.4 CPU-s for 5,442 talk-s = 0.0142 core per talking call** (Nov 17: 0.0133, Nov 15: 0.0104). Peak 0.80 cores
+  (1-min) at 135 talking. RSS 13 MB idle → **418 MB** peak → 260 MB after (kept, as before).
+- **Network** per talking call: 42 kB/s received, 100 kB/s sent (229.8 MB in, 545.0 MB out; Nov 11: 48.6 / 98.8).
+- **All zero:** caller frames dropped, agent frames dropped, setup timeouts, calls rejected by the CPU guard, Redis errors,
+  DB pool timeouts and waits, ARI queue, post-call backlog. Caller frames heard late: 11,366.
+- Caller wait (reply latency) median 1,143 ms, p95 2,070 ms. **No TTS or LLM errors** (no 429s, unlike Nov 15 and 17,
+  which ran at 150–185 talking).
+- Caller audio: 25 calls with `gaps`, 3 `late_start`, 1 `none`, 1 `stopped` (FreeSWITCH side; see Nov 17).
+- Prompt issues, not the engine: 7 `tool.unknown` (the LLM invented tool names), 4 `tts.clip_missing` (recording `hm7qal6n`).
+- **What it does not show:** a sustained rate (a 30-s burst), Asterisk's load at 691 in flight, or behaviour above 135 talking.
+  Threads, tasks and ports were read only as window averages (≈39, ≈327, ≈32), so they are left out of the table.
 
 
 ## Allocator comparison (Nov 14, development sandbox, not production)
