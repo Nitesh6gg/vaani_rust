@@ -99,6 +99,7 @@ metrics scraped every 10 s. Release build.
 | Rust | **Nov 15 15:44 IST, campaign 25 again, 2,697 dials resolved** (first run with the finer latency buckets and the Dograh `subscribeAll` fix) | 1,245 | 22,692 s (378 min) | **153** (1-min avg max) | – | 0.60 in the ramp minute (the peak minute was not pulled) | **0.0104** | 674 MB | – | – |
 | Rust | **Nov 17 18:16 IST, campaign 26 resumed, 3,365 dials**, engine moved to **192.168.26.88** (32 cores, same network as Asterisk) | 1,435 | 36,921 s (615 min) | **185** (1-min max) | **500** | 1.95 (1-min avg, 6% of the box) | **0.0133** | 964 MB | – | – |
 | Rust | **Dec 1 16:35 IST, campaign 26 resumed, 783 dials in 30 s**, first run routed by CLI over two trunks (`sip_trunks`) | 298 | 5,442 s (91 min) | **135** (1-min max) | **691** | 0.80 (1-min avg, 2.5% of the box) | **0.0142** | 418 MB | – | – |
+| Rust | **Dec 2 19:03 IST, campaign 58 (10K contacts, org limit 1,200 / 80 per s), 2,874 dials accepted + 1,021 refused**; capped by the engine's 1,024 open files | 1,023 | 29,871 s (498 min) | **306** (1-min max) | **957** | 1.87 (1-min avg, 5.8% of the box) | **0.0142** | 1.37 GB | 44 | 2,975 |
 | Go (for comparison) | Nov 9 19:18 IST, campaign 22, 385 dials, after the event-loop fix | 173 | 4,792 s (80 min) | 72 | 227 | 1.78 (1-min avg) | **0.046** | 548 MB | ~23 | 1,107 goroutines |
 
 ### Per-run detail
@@ -251,6 +252,49 @@ metrics scraped every 10 s. Release build.
 - Prompt issues, not the engine: 7 `tool.unknown` (the LLM invented tool names), 4 `tts.clip_missing` (recording `hm7qal6n`).
 - **What it does not show:** a sustained rate (a 30-s burst), Asterisk's load at 691 in flight, or behaviour above 135 talking.
   Threads, tasks and ports were read only as window averages (≈39, ≈327, ≈32), so they are left out of the table.
+
+**Dec 2, 2026 — campaign 58 (10K contacts, two trunks), stopped at ~300 talking by the engine's open-file limit**
+
+- Build `4dcad7c`, box 192.168.26.88. Org 7 set to `CONCURRENT_CALL_LIMIT` 1,200, `DIAL_RATE_LIMIT_PER_SECOND` 80.
+  Times UTC (IST +5:30):
+  - 13:14 engine started; 13:26 33 dials, then the process died with **no shutdown log**: it ran in an SSH shell and the
+    SSH drop sent SIGHUP (only SIGINT/SIGTERM are handled). 3 contacts recovered at the restart. 4 more restarts by hand
+    13:27–13:32.
+  - 13:33:00 582 dials; **13:33:12 the breaker paused the campaign: "3 of 5 calls failed"** (2 × cause 1, 1 × cause 38: bad
+    numbers in the list). Five results are too few to judge a trunk on.
+  - 13:35:00–10 **800 dials in 10 s** (the 80/s limit), 2,259 in that minute, then 23–45/s.
+  - 13:35:50 the engine ran out of file descriptors; 13:36:00–30 1,021 ARI originates, 214 externalMedia requests and 432
+    dial watchdogs failed. No dials after 13:35:59.
+- **The ceiling: `process_open_fds` peaked at 1,021 of a 1,024 limit** (`ulimit -n` of the shell). A talking call holds ~3
+  sockets (AudioSocket, STT, TTS), so ~300 talking calls fill it. Symptoms: `Too many open files (os error 24)` on STT
+  connects (31 `workflow.load_failed`), 18 `media.no_connection`, 17 `tts.open_retry`. tokio-tungstenite also reads the
+  CA certificates from disk on every TLS handshake, which failed the same way.
+- **ARI refused under the burst:** `connection closed before message completed` on 1,015 originates, 185 externalMedia,
+  10 channel sweeps. Asterisk's `http.conf` sets no `sessionlimit`, so its default of 100 concurrent HTTP sessions applies;
+  likely the cause, not proven. The ARI WebSocket stayed up (0 reconnects, event queue 0).
+- Peaks (1-min): in flight **957**, talking **306**, setting up 41, media ports 307, tokio tasks 2,975, threads 44, DB pool 9.
+- Outcomes: 2,874 dials accepted (SERVER-225 1,457, G2M-IND-V7 1,417) + 1,021 refused. **1,023 connected** (`call.summary`):
+  776 user hang-up, **197 qualified**, 50 idle / max duration; average 29.2 s. Not connected: 970 no-answer (19), 704 no
+  cause (lost in the overload), 119 rejected (21), 8 cause 38, 4 busy, 2 cause 1. **About 223 answered calls never reached
+  the agent** (1,306 `outbound.answered`, 1,083 `call.bridged`): the caller heard silence.
+- **CPU: 425.6 CPU-s for 29,871 talk-s = 0.0142 core per talking call** (Dec 1: 0.0142). Peak 1.87 cores (5.8% of the box).
+  RSS 13 MB → **1.37 GB** peak → 971 MB after.
+- **Network** per talking call: 45 kB/s received, 108 kB/s sent (1.35 GB in, 3.22 GB out).
+- **Media:** caller frames dropped **0**, agent frames dropped **0**, late 70,366 (heard). Caller audio: 839 ok, 95 `stopped`,
+  65 `gaps`, 20 `late_start`, 4 `none`. 99 `media.dead` (84 in 13:37, the overload), 317 "failed to delete bridge".
+- **Latency** (`turn.agent` logs): LLM first token p50 579 / p95 1,175 ms; TTS first audio 503 / 1,081 ms. Histograms (approx.):
+  STT endpoint 95 / 177 ms, TTS synthesis 175 / 210 ms. Caller wait: median of per-call p50 1,057 ms, p95 of per-call p95 1,846 ms.
+- Errors: LLM 0 failed turns (3 attempts recovered), 2 `tts.error`, 1 `tts_open` agent error. 0 Redis errors, 0 DB pool
+  timeouts, 0 setup timeouts. Prompt: 42 `tool.unknown`, 10 `tts.clip_missing`.
+- **Asterisk 192.168.26.249** (4 cores, 7.9 GB; SigNoz host metrics):
+  - CPU busy 2.2 cores before → **3.13 of 4** at 13:35 → 2.1 after. Load average (1 min) **9.9** at the peak (2–3 before).
+  - **2 of the 4 cores were never available:** two `sngrep 9389296042` processes (root, running since Nov 26) at 100% each.
+  - Network 14.0 MB/s received / 8.6 MB/s sent at the peak (112 / 69 Mbit/s); 0 drops, 0 errors. TCP established 17 → 347.
+  - Memory used 0.84 GB → 1.94 GB, **not released** after the calls (1.96 GB, 266 MB in swap). Asterisk process after the
+    run: 327 MB RSS, **1,566 threads**, open-files limit 65,535.
+- **What it does not show:** anything above 306 talking (the engine's fd limit, not CPU, stopped it), or Asterisk's own CPU
+  headroom (half the box went to `sngrep`). Before the next run: `LimitNOFILE=65535` under systemd (also survives an SSH drop),
+  kill the `sngrep` processes, `sessionlimit` in Asterisk's `http.conf`, and ramp the dial rate instead of starting at 80/s.
 
 
 ## Allocator comparison (Nov 14, development sandbox, not production)
