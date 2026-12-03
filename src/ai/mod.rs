@@ -19,6 +19,39 @@ pub(crate) fn urlenc(s: &str) -> String {
     out
 }
 
+/// The TLS setup every provider WebSocket uses, built once. Without it tokio-tungstenite opens and parses the
+/// system's CA bundle (~185 KB, ~120 certificates, ~2 ms of CPU and a file descriptor) on every connection: an
+/// STT and a TTS socket per call, and a TTS one after each barge-in. `None` when the system has no CA
+/// certificates: the library then does its own load and fails with its own error, as before.
+fn tls_connector() -> Option<tokio_tungstenite::Connector> {
+    static C: std::sync::OnceLock<Option<tokio_tungstenite::Connector>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let found = rustls_native_certs::load_native_certs();
+        let mut roots = rustls::RootCertStore::empty();
+        let (added, ignored) = roots.add_parsable_certificates(found.certs);
+        if !found.errors.is_empty() {
+            tracing::warn!(event = "tls.roots_errors", errors = ?found.errors, "some CA certificates could not be loaded");
+        }
+        if added == 0 {
+            tracing::warn!(
+                event = "tls.no_roots",
+                "no CA certificates found; provider WebSockets fall back to loading them per connection"
+            );
+            return None;
+        }
+        tracing::debug!(event = "tls.roots", added, ignored, "CA certificates loaded for provider WebSockets");
+        // The provider named here, not the process default: `builder()` panics when none is installed.
+        let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .inspect_err(|e| tracing::warn!(event = "tls.config_failed", error = %e, "could not build the TLS setup"))
+            .ok()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(cfg)))
+    })
+    .clone()
+}
+
 /// Opens a Sarvam-style WebSocket with one auth header.
 pub(crate) async fn ws_connect(
     url: &str,
@@ -35,10 +68,8 @@ pub(crate) async fn ws_connect(
     let cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default().read_buffer_size(16 * 1024).write_buffer_size(0);
     // `true` = TCP_NODELAY: Nagle would hold a small message (the STT flush, the TTS text) until Sarvam
     // acknowledges the previous one -- up to a round trip added to the turn.
-    let (ws, resp) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async_with_config(req, Some(cfg), true))
-        .await
-        .map_err(|_| anyhow::anyhow!("handshake timed out"))?
-        .map_err(refused)?;
+    let connect = tokio_tungstenite::connect_async_tls_with_config(req, Some(cfg), true, tls_connector());
+    let (ws, resp) = tokio::time::timeout(timeout, connect).await.map_err(|_| anyhow::anyhow!("handshake timed out"))?.map_err(refused)?;
     let rid =
         ["x-request-id", "request-id", "x-sarvam-request-id"].iter().find_map(|h| resp.headers().get(*h)?.to_str().ok().map(String::from));
     Ok((ws, rid))
@@ -114,5 +145,44 @@ mod tests {
         assert_eq!(request_id_in(r#"{"data":{"request_id":""}}"#), None);
         assert_eq!(request_id_in(r#"{"type":"audio","data":{"audio":"AAAA"}}"#), None);
         assert_eq!(request_id_in("not json request_id"), None);
+    }
+
+    /// Every provider WebSocket shares one TLS setup: the CA bundle is read once, not per connection.
+    #[test]
+    fn provider_websockets_share_one_tls_setup() {
+        let (Some(tokio_tungstenite::Connector::Rustls(a)), Some(tokio_tungstenite::Connector::Rustls(b))) =
+            (super::tls_connector(), super::tls_connector())
+        else {
+            panic!("this machine has CA certificates, so a rustls setup is built");
+        };
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "built once, then reused");
+    }
+
+    /// A `wss://` handshake goes through the shared TLS setup and still verifies the server: a certificate no
+    /// trusted CA signed (this self-signed one) is refused.
+    #[tokio::test]
+    async fn the_shared_tls_setup_still_refuses_an_untrusted_server() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBljCCATugAwIBAgIUQwo2D1VM/K0v4+noyDsmwE5Q1eMwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwMzE1MTIzNVoYDzIxMjYxMTA5\nMTUxMjM1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQSjsqX26gtpO5KStQVkjwxiK5q6LIyt/VXo5BcxamTyNCURCVTZjda\nkHT//9F/9tcuaKXRCkcL3D4n5xmUQpIEo2kwZzAdBgNVHQ4EFgQUTdxyzUjzMo3L\ntV6odks1elcrCdEwHwYDVR0jBBgwFoAUTdxyzUjzMo3LtV6odks1elcrCdEwDwYD\nVR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID\nSQAwRgIhAJKewRRAM1rW1DvFWgkR2tU1m/hERXQnKJJq5trs1VuKAiEA1jJh+jdu\npF8LZ444sKIOO9shvR2NJYTcfKfQntvlJds=\n-----END CERTIFICATE-----";
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9sFB9ENXGiPxzI1n\nfzgF4HPyrodEKE+CKhs7L/hUEDmhRANCAAQSjsqX26gtpO5KStQVkjwxiK5q6LIy\nt/VXo5BcxamTyNCURCVTZjdakHT//9F/9tcuaKXRCkcL3D4n5xmUQpIE\n-----END PRIVATE KEY-----";
+        let cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap()],
+                PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(cfg));
+        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://localhost:{}/ws", lis.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            let (s, _) = lis.accept().await.unwrap();
+            acceptor.accept(s).await.map(|_| ()).map_err(|e| e.to_string())
+        });
+        let err = super::ws_connect(&url, "x-key", "k", std::time::Duration::from_secs(3)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("invalid peer certificate"), "a self-signed server is refused: {err:#}");
+        assert!(server.await.unwrap().is_err(), "the client hung up during the handshake");
     }
 }

@@ -47,6 +47,8 @@ to-port list.
   any failure before the answer, the caller is refused with `hangup_reason("congestion")`, never answered late. Outbound calls are already answered.
 - **Every HTTP client and provider WebSocket sends `ai::USER_AGENT`** (`Rust-http-client/1.1`): reqwest sends none, and Bifrost names the app from it.
   A new client gets `.user_agent(crate::ai::USER_AGENT)`.
+- **Provider WebSockets open through `ai::ws_connect`**, which uses one TLS setup built once (`ai::tls_connector`): left to
+  itself tokio-tungstenite reads and parses the system CA bundle on every connection (~2 ms CPU and a file descriptor).
 - Dograh queries: `use super::store::Cached` wherever `db.query(...)` is called, so statements are prepared once per
   connection (tokio-postgres's own `query(&str)` is two round trips). The dialer's pre-dial read is one query, `Store::dial_check`.
 - **A pooled Postgres connection (`Store::db()`) is held for statements only**: never across a MinIO transfer, an LLM call, a clip

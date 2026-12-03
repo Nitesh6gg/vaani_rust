@@ -21,6 +21,7 @@ redis = { version = "1.8.1", features = ["tokio-comp", "connection-manager", "sc
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "query", "stream"] }
 libc = "0.2"
+rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -38,3 +39,6 @@ unicode-properties = "0.1.5"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[dev-dependencies]
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
