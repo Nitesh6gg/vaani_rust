@@ -241,7 +241,6 @@ pub fn caller_wait(d: std::time::Duration) {
     CALLER_WAIT_MS.observe(d.as_secs_f64() * 1000.0);
 }
 
-
 // Agent.
 pub static AGENT_BARGEIN: AtomicU64 = AtomicU64::new(0);
 pub static AGENT_INTERRUPTION_PAUSES: AtomicU64 = AtomicU64::new(0);
@@ -421,6 +420,11 @@ vaani_redis_errors_total {}
     ));
     let p = proc_stats();
     let open_fds = std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count());
+    // The open-file limit in force: `process_open_fds` near it means calls are about to fail (Dec 2: 1,021 of 1,024).
+    let max_fds = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|l| l.lines().find(|l| l.starts_with("Max open files"))?.split_whitespace().nth(3)?.parse::<u64>().ok())
+        .unwrap_or(0);
     let tasks = tokio::runtime::Handle::try_current().map_or(0, |h| h.metrics().num_alive_tasks());
     out.push_str(&format!(
         "# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total {:.2}\n\
@@ -429,6 +433,7 @@ vaani_redis_errors_total {}
          # TYPE process_virtual_memory_bytes gauge\nprocess_virtual_memory_bytes {}\n\
          # TYPE process_threads gauge\nprocess_threads {}\n\
          # TYPE process_open_fds gauge\nprocess_open_fds {open_fds}\n\
+         # TYPE process_max_fds gauge\nprocess_max_fds {max_fds}\n\
          # TYPE vaani_tokio_alive_tasks gauge\nvaani_tokio_alive_tasks {tasks}\n",
         p.cpu_seconds, p.resident_bytes, p.resident_peak_bytes, p.virtual_bytes, p.threads
     ));
@@ -622,7 +627,11 @@ mod tests {
         };
         if cfg!(target_os = "linux") {
             assert!(value("process_resident_memory_bytes ") > 1_000_000.0, "a running test binary holds more than 1 MB");
-            assert!(value("process_threads ") >= 1.0 && value("process_open_fds ") >= 3.0);
+            assert!(
+                value("process_threads ") >= 1.0
+                    && value("process_open_fds ") >= 3.0
+                    && value("process_max_fds ") >= value("process_open_fds ")
+            );
             assert!(value("process_resident_memory_peak_bytes ") >= value("process_resident_memory_bytes "));
         }
         assert!(value("vaani_tokio_alive_tasks ") >= 0.0 && value("process_cpu_seconds_total ") >= 0.0);

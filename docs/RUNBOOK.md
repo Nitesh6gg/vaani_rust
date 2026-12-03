@@ -15,7 +15,9 @@ exist yet. Settings are in the `README.md` environment table, measured numbers i
   process waits up to `SHUTDOWN_WAIT_SECONDS` (60) for ended calls to finish writing their Dograh records and exits as soon as
   they are done. Records still unwritten after that are lost (the recordings live in memory). Restart outside call hours or after
   taking the box out of the trunk's rotation.
-- **Open files:** about 3 per call; run with `ulimit -n 65536` (or `LimitNOFILE=65536`).
+- **Open files:** about 3 per call. At start the engine raises its own soft limit to the hard one (as Go does) and logs
+  `fd_limit` (or `fd_limit.low` below 4,096: about limit/3 calls). The hard limit must allow it: `LimitNOFILE=65536` under
+  systemd, or `ulimit -Hn`. `process_max_fds` is the limit in force; `process_open_fds` near it means calls are about to fail.
 
 ## What it does when busy
 

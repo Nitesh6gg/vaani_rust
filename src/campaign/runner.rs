@@ -466,16 +466,17 @@ impl Runner {
             }),
         };
         if let Err(e) = self.placer.dial(req).await {
-            // The ARI call itself failed: nothing is ringing, and Done won't come.
-            tracing::error!(component = "campaign", event = "campaign.dial_failed", campaign_id = c.id, queued_run_id = q.id, run_id, error = %format!("{e:#}"), "campaign: dialing failed");
+            // The ARI call itself failed: nothing is ringing, and Done won't come. That is our side (Asterisk refusing,
+            // the engine out of sockets), not the contact's: this attempt's run is completed as failed, and the contact
+            // goes back to the queue for the next scan instead of being failed for good. The breaker still counts it,
+            // so a dialer that keeps failing pauses the campaign.
+            tracing::error!(component = "campaign", event = "campaign.dial_failed", campaign_id = c.id, queued_run_id = q.id, run_id, error = %format!("{e:#}"), "campaign: dialing failed; the contact is queued again");
             self.add_inflight(c.id, -1);
             self.track(run_id, false);
-            self.release(&slot).await;
             metrics::campaign_outcome(STATUS_FAILED);
             self.record_outcome(c, true).await;
             self.mark_not_connected(c, run_id, STATUS_FAILED).await;
-            self.set_run_state(&q, RunState::Failed).await;
-            return Step::Dialed;
+            return self.give_back(&q, &slot).await;
         }
 
         metrics::CAMPAIGN_DIALS.fetch_add(1, Relaxed);
@@ -991,7 +992,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_non_ari_provider_a_refused_dial_and_a_contact_without_a_number() {
+    async fn a_non_ari_provider_a_refused_dial_and_a_contact_without_a_number_are_handled() {
         // The organization's telephony isn't ARI: the campaign is paused and the contact is given back, not lost.
         let extra = "UPDATE organization_configurations SET value = '{\"provider\": \"twilio\"}' WHERE key = 'TELEPHONY_CONFIGURATION';";
         let Some(r) = rig("t_runner_provider", &["+911"], "{}", "{}", extra, Some(5)).await else {
@@ -1014,25 +1015,34 @@ mod tests {
         r.cancel.cancel();
         r.task.await.unwrap();
 
-        // Asterisk refuses the dial: the run is completed as failed, the contact is failed, nothing is left ringing.
+        // Asterisk refuses the dial: the attempt's run is completed as failed, but the contact is not lost: it is
+        // queued again and dialed once Asterisk takes calls. A contact with no number fails for good.
         let Some(r) = rig("t_runner_refused", &["+911", ""], "{}", "{}", "", Some(5)).await else { return };
         r.placer.refuse.store(true, Relaxed);
         let db = r.store.db().await.unwrap();
+        let failed_runs = "SELECT count(*) FROM workflow_runs WHERE is_completed AND gathered_context::text LIKE '%telephony_failed%'";
         for _ in 0..200 {
-            if db.query_one("SELECT count(*) FROM queued_runs WHERE state::text = 'failed'", &[]).await.unwrap().get::<_, i64>(0) == 2 {
+            if db.query_one(failed_runs, &[]).await.unwrap().get::<_, i64>(0) >= 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let rows = db.query("SELECT state::text FROM queued_runs ORDER BY id", &[]).await.unwrap();
+        assert!(db.query_one(failed_runs, &[]).await.unwrap().get::<_, i64>(0) >= 1, "the refused attempt's run is completed as failed");
+        r.placer.refuse.store(false, Relaxed);
+        wait_for("the refused contact dialed again", || r.placer.count() == 1).await;
+        let states = || async { db.query("SELECT state::text FROM queued_runs ORDER BY id", &[]).await.unwrap() };
+        for _ in 0..200 {
+            if states().await.iter().map(|r| r.get::<_, String>(0)).eq(["processed", "failed"]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert_eq!(
-            rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>(),
-            ["failed", "failed"],
-            "a refused dial and a contact with no number both fail for good"
+            states().await.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>(),
+            ["processed", "failed"],
+            "the refused contact is dialed after all; only the one with no number fails"
         );
-        let run = db.query_one("SELECT is_completed, gathered_context::text FROM workflow_runs", &[]).await.unwrap();
-        assert!(run.get::<_, bool>(0) && run.get::<_, String>(1).contains("telephony_failed"), "{}", run.get::<_, String>(1));
-        assert_eq!(db.query_one("SELECT failed_rows FROM campaigns", &[]).await.unwrap().get::<_, i32>(0), 2);
+        assert_eq!(db.query_one("SELECT failed_rows FROM campaigns", &[]).await.unwrap().get::<_, i32>(0), 1);
         r.cancel.cancel();
         r.task.await.unwrap();
     }

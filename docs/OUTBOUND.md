@@ -145,6 +145,10 @@ concurrency and dial rate are. Keep those at or under the trunk's.
 - **Vaani pauses a campaign** when the breaker trips (default: half of at least 5 calls failed within
   2 minutes), the wallet is empty, or the organization's telephony provider is not `ari`
   (the contact it had claimed goes back to the queue). Look for `campaign.paused` and its reason.
+- **A dial Asterisk refuses** (ARI error, the engine out of sockets) is our side, not the contact's: that attempt's
+  Dograh run is completed as failed (`campaign.dial_failed`), the contact goes back to the queue for the next scan, and
+  the breaker counts it, so a dialer that keeps failing pauses the campaign instead of burning the list. (Before, the
+  contact was failed for good: 1,021 on Dec 2.)
 - **Completion**: when nothing is queued (a retry due later counts), none is being handled and no
   call is in flight. (Dograh completes as soon as nothing is queued, with calls still ringing.)
 

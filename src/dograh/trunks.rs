@@ -295,8 +295,7 @@ mod tests {
         assert_eq!(store.route(&s, "9876543210", "0731111").await, Route::Unavailable);
         // ... and read again once it has passed.
         store.trunks.lock().await.at = None;
-        let want =
-            Route::Dial { endpoint: "PJSIP/9876543210@peer_a".into(), caller_id: "\"0731111\" <0731111>".into(), trunk: "A".into() };
+        let want = Route::Dial { endpoint: "PJSIP/9876543210@peer_a".into(), caller_id: "\"0731111\" <0731111>".into(), trunk: "A".into() };
         assert_eq!(store.route(&s, "9876543210", "0731111").await, want);
         assert_eq!(store.route(&s, "9876543210", "0732222").await, Route::Blocked("B".into()), "a disabled row's number is refused");
         assert_eq!(

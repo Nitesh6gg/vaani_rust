@@ -53,6 +53,7 @@ async fn main() -> Result<()> {
     // exporter's HTTP client, built by `init_logging`) builds a TLS config.
     rustls::crypto::ring::default_provider().install_default().map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
     let telemetry = init_logging();
+    load::raise_open_files();
 
     let cfg = Arc::new(config::Config::load()?);
     let cancel = CancellationToken::new();

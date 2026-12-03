@@ -14,6 +14,54 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Raises this process's open-file limit (RLIMIT_NOFILE) from its soft value to the hard maximum, as Go's
+/// runtime does at start. Every call holds about three sockets (AudioSocket, STT, TTS), and a shell's soft
+/// limit of 1,024 stopped the Dec 2 campaign at ~300 talking calls with `Too many open files`. Returns the
+/// limit now in force.
+pub fn raise_open_files() -> u64 {
+    // SAFETY: getrlimit/setrlimit only read and write the struct passed.
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        tracing::warn!(event = "fd_limit.unknown", error = %std::io::Error::last_os_error(), "could not read the open-file limit");
+        return 0;
+    }
+    let before = lim.rlim_cur;
+    let nr_open = std::fs::read_to_string("/proc/sys/fs/nr_open").ok().and_then(|s| s.trim().parse().ok());
+    let now = match nofile_target(before, lim.rlim_max, nr_open) {
+        Some(want) => {
+            lim.rlim_cur = want;
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } == 0 {
+                want
+            } else {
+                tracing::warn!(event = "fd_limit.raise_failed", error = %std::io::Error::last_os_error(), limit = before, "could not raise the open-file limit");
+                before
+            }
+        }
+        None => before,
+    };
+    if now < MIN_OPEN_FILES {
+        tracing::warn!(
+            event = "fd_limit.low",
+            limit = now,
+            max_calls = now / 3,
+            "open-file limit is low: about one call per 3 files; set LimitNOFILE=65535 (systemd) or raise `ulimit -Hn`"
+        );
+    } else {
+        tracing::info!(event = "fd_limit", limit = now, was = before, "open-file limit");
+    }
+    now
+}
+
+/// Below this many open files the engine can't carry its target load (1,000 calls x ~3 sockets).
+const MIN_OPEN_FILES: u64 = 4096;
+
+/// The soft limit to set, if it should change: the hard limit, or the kernel's `nr_open` when the hard limit
+/// is unlimited (a NOFILE limit above `nr_open` is refused).
+fn nofile_target(soft: u64, hard: u64, nr_open: Option<u64>) -> Option<u64> {
+    let want = if hard == libc::RLIM_INFINITY { nr_open.unwrap_or(1 << 20) } else { hard };
+    (want > soft).then_some(want)
+}
+
 /// Samples averaged: the load is the last 5 seconds' CPU.
 const WINDOW: usize = 5;
 /// Samples below the resume level before new work is taken again.
@@ -241,5 +289,21 @@ mod tests {
         .expect("overloaded after 5 busy samples");
         cancel.cancel();
         task.await.unwrap();
+    }
+
+    #[test]
+    fn the_open_file_limit_goes_to_the_hard_maximum() {
+        assert_eq!(nofile_target(1024, 524_288, None), Some(524_288), "a shell's 1,024 goes to the hard limit");
+        assert_eq!(nofile_target(65_535, 65_535, None), None, "already there");
+        assert_eq!(nofile_target(1024, libc::RLIM_INFINITY, Some(1_048_576)), Some(1_048_576), "unlimited: the kernel's nr_open");
+        // The real call: afterwards the soft limit is the hard one (or nr_open).
+        let now = raise_open_files();
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+        assert_eq!(lim.rlim_cur, now);
+        assert!(
+            nofile_target(now, lim.rlim_max, std::fs::read_to_string("/proc/sys/fs/nr_open").ok().and_then(|s| s.trim().parse().ok()))
+                .is_none()
+        );
     }
 }

@@ -2323,6 +2323,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "jiff",
+ "libc",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

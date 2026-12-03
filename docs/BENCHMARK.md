@@ -10,7 +10,7 @@ The same names, labels and histogram buckets the Go engine exports, so one set o
 
 | Metric | Meaning |
 |---|---|
-| `process_cpu_seconds_total`, `process_resident_memory_bytes` / `_peak_bytes`, `process_virtual_memory_bytes`, `process_threads`, `process_open_fds` | process CPU and memory |
+| `process_cpu_seconds_total`, `process_resident_memory_bytes` / `_peak_bytes`, `process_virtual_memory_bytes`, `process_threads`, `process_open_fds`, `process_max_fds` (the limit in force) | process CPU and memory |
 | `process_network_receive_bytes_total` / `_transmit_bytes_total` | every interface of the process's network namespace, loopback included: read from `/proc/self/net/dev` as Go's collector does |
 | `vaani_tokio_alive_tasks` | the Rust analogue of `go_goroutines` (there is no `go_memstats_*`: compare RSS) |
 | `vaani_calls_active`, `vaani_calls_started_total{direction}`, `vaani_media_ports_in_use`, `vaani_calls_setting_up` | calls (started = bridged, as in Go) |
