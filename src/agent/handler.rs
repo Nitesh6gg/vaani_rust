@@ -810,9 +810,15 @@ impl Agent {
             Event::Resume(seq) => self.on_resume_check(seq),
             Event::Idle(seq) => self.on_idle(seq),
             Event::MaxDuration => {
-                tracing::info!(call_id = %self.id, event = "call.max_duration", "max call duration reached; ending the call");
+                tracing::info!(call_id = %self.id, event = "call.max_duration", hung_up_before = self.hung_up, "max call duration reached; ending the call");
                 self.log.ending(calllog::MAX_DURATION);
-                self.end_call("max_call_duration");
+                if self.hung_up {
+                    // The agent hung up already, yet the call is still here: that hangup didn't reach Asterisk
+                    // (Dec 2: refused under load, and these calls stayed up 13 minutes). Send it again.
+                    (self.cfg.hangup)();
+                } else {
+                    self.end_call("max_call_duration");
+                }
             }
             Event::EndCallTool => self.end_call("end_call"),
         }
@@ -856,6 +862,12 @@ impl Agent {
         let ignore = |a: &Self, why: &str| {
             tracing::info!(call_id = %a.id, event = "stt.transcript.ignored", why, text = %text, "transcript ignored");
         };
+
+        if self.hung_up {
+            // The agent said goodbye and hung up; the line is only still open because the hangup hasn't taken
+            // yet. No new turns: on Dec 2 one such call went on for 14 more replies after its goodbye.
+            return ignore(self, "hung_up");
+        }
 
         if self.silence_until.is_some_and(|t| Instant::now() < t) {
             // Arrived too soon after the pause to be what the caller says now:

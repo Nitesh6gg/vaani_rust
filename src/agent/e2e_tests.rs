@@ -838,3 +838,43 @@ async fn a_clump_of_caller_audio_all_reaches_the_stt() {
     assert!(got >= 30, "all 30 frames of the clump were heard at once, got {got}");
     assert!(got <= 40, "and nothing was sent twice, got {got}");
 }
+
+/// Drains the agent's audio (so it never backs up) until `done` holds or `max` passes.
+async fn drain_until(r: &mut Rig, max: Duration, done: impl Fn(&Rig) -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < max && !done(r) {
+        let _ = tokio::time::timeout(Duration::from_millis(10), r.outbound.recv()).await;
+    }
+    done(r)
+}
+
+/// Dec 2: the agent said goodbye to a silent caller and hung up while Asterisk was refusing ARI requests; the hangup
+/// was lost and the calls stayed up 13 minutes, one talking on for 14 replies after its goodbye. Once the agent has
+/// hung up, a transcript starts no turn, and max duration sends the hangup again.
+#[tokio::test]
+async fn after_its_hangup_the_agent_takes_no_turns_and_max_duration_hangs_up_again() {
+    let wf =
+        Workflow { start: 0, nodes: vec![Node { name: "start".into(), prompt: "p".into(), allow_interrupt: true, ..Default::default() }] };
+    let mut r = rig_tuned(
+        wf,
+        5,
+        |_| sse("Hello."),
+        |c| {
+            c.idle_timeout = Duration::from_millis(200);
+            c.max_duration = Duration::from_secs(3);
+        },
+    )
+    .await;
+    // Opening, then silent twice: the goodbye, and the hangup.
+    assert!(drain_until(&mut r, Duration::from_secs(3), |r| r.hangups.load(SeqCst) == 1).await, "silent twice: the agent hangs up");
+    let turns = r.llm_reqs.lock().unwrap().len();
+
+    // The hangup was lost: the caller is still there, and speaks.
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"haan boliye"}}"#.into()).unwrap();
+    drain_until(&mut r, Duration::from_millis(500), |_| false).await;
+    assert_eq!(r.llm_reqs.lock().unwrap().len(), turns, "no turn after the agent's own hangup");
+
+    assert!(drain_until(&mut r, Duration::from_secs(4), |r| r.hangups.load(SeqCst) == 2).await, "max duration hangs up again");
+    r.cancel.cancel();
+    let _ = r.done.await.unwrap();
+}

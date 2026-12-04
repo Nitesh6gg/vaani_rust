@@ -57,6 +57,10 @@ const TRANSFER_ANSWER_SLACK: Duration = Duration::from_secs(5);
 /// How long to wait for Asterisk to open the AudioSocket TCP connection after the bridge is up.
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Past the workflow's max_call_duration, how long the agent gets to say goodbye and hang up before the backstop
+/// tears the call down itself.
+const BACKSTOP_GRACE: Duration = Duration::from_secs(60);
+
 /// `f`, or `AnswerWaitExpired` if `deadline` (when there is one) comes first.
 async fn within<T>(deadline: Option<tokio::time::Instant>, f: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
     match deadline {
@@ -399,17 +403,7 @@ impl Manager {
         }
 
         if self.cfg.max_call_duration > Duration::ZERO {
-            // A backstop against a wedged call burning billable telephony time.
-            let (m, c) = (self.clone(), call.clone());
-            self.tracker.spawn(async move {
-                tokio::select! {
-                    _ = c.cancel.cancelled() => {}
-                    _ = tokio::time::sleep(m.cfg.max_call_duration) => {
-                        tracing::warn!(call_id = %c.info.id, event = "call.max_duration_backstop", "max call duration reached; hanging up");
-                        m.teardown(&c);
-                    }
-                }
-            });
+            self.backstop(&call, self.cfg.max_call_duration);
         }
 
         // The call's trace (a no-op unless OTLP export is on): every line about it carries its trace id.
@@ -595,6 +589,12 @@ impl Manager {
             return None;
         }
 
+        // Without MAX_CALL_DURATION_SECONDS, the workflow's own limit (+ a grace for the goodbye) is the backstop:
+        // the agent ends the call at its limit, and this tears it down if that hangup never took.
+        if self.cfg.max_call_duration.is_zero() && prepared.max_duration() > Duration::ZERO {
+            self.backstop(call, prepared.max_duration() + BACKSTOP_GRACE);
+        }
+
         // The call's place in Dograh's history, created while the agent runs.
         let meta = prepared.run_meta();
         let run = if let Some(run_id) = call.info.run_id {
@@ -626,8 +626,9 @@ impl Manager {
         let hangup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let (ari, hang_id) = (ari.clone(), hang_id.clone());
             tokio::spawn(async move {
-                if let Err(e) = ari.hangup(&hang_id).await {
-                    tracing::debug!(call_id = %hang_id, error = %e, "hangup failed");
+                if let Err(e) = ari.hangup_until_gone(&hang_id).await {
+                    tracing::warn!(call_id = %hang_id, event = "call.hangup_failed", error = %format!("{e:#}"),
+                        "the agent's hangup never reached asterisk; the call stays up until max duration or the caller hangs up");
                 }
             });
         });
@@ -699,6 +700,20 @@ impl Manager {
         self.store.record_cost(id, &end.meta, run_id, &end.summary, end.duration).await;
     }
 
+    /// A backstop against a wedged call burning billable telephony time: tears it down `after` from now.
+    fn backstop(self: &Arc<Self>, call: &Arc<Call>, after: Duration) {
+        let (m, c) = (self.clone(), call.clone());
+        self.tracker.spawn(async move {
+            tokio::select! {
+                _ = c.cancel.cancelled() => {}
+                _ = tokio::time::sleep(after) => {
+                    tracing::warn!(call_id = %c.info.id, event = "call.max_duration_backstop", after_s = after.as_secs(), "max call duration reached; hanging up");
+                    m.teardown(&c);
+                }
+            }
+        });
+    }
+
     /// Idempotent: cancels the call and releases what it holds, each resource
     /// taken exactly once, so a second StasisEnd (the other leg) or a racing
     /// setup can't double-free a port or delete a bridge twice.
@@ -757,8 +772,10 @@ impl Manager {
             {
                 tracing::warn!(call_id = %call.info.id, error = %e, "failed to delete bridge");
             }
-            if let Err(e) = m.ari.hangup(&call.info.id).await {
-                tracing::debug!(call_id = %call.info.id, error = %e, "hangup failed");
+            // Retried: usually a quick 404 (the caller hung up), but when it's Vaani ending the call (the backstop,
+            // a dead media plane) a lost request leaves the caller on the line.
+            if let Err(e) = m.ari.hangup_until_gone(&call.info.id).await {
+                tracing::warn!(call_id = %call.info.id, event = "call.hangup_failed", error = %format!("{e:#}"), "teardown: hanging up the caller failed");
             }
             if ext && let Err(e) = m.ari.hangup(&call.external_id).await {
                 tracing::debug!(call_id = %call.info.id, error = %e, "hangup of externalMedia channel failed");

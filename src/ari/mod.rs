@@ -105,6 +105,10 @@ pub fn events_url(base: &str, app: &str, user: &str, pass: &str) -> Result<Strin
     Ok(format!("{scheme}://{}/events?app={}&api_key={}:{}", rest.trim_end_matches('/'), urlenc(app), urlenc(user), urlenc(pass)))
 }
 
+/// `hangup_until_gone`: tries, and the wait before the first retry (doubling: 0.5, 1, 2 s).
+const HANGUP_ATTEMPTS: u32 = 4;
+const HANGUP_RETRY_WAIT: Duration = Duration::from_millis(500);
+
 /// Idle time before the first keepalive probe on an ARI REST connection.
 const ARI_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
@@ -156,6 +160,25 @@ impl Ari {
 
     pub async fn hangup(&self, channel: &str) -> Result<()> {
         self.send(http().delete(format!("{}/channels/{channel}", self.base)), "hangup").await
+    }
+
+    /// Hangs a channel up, retrying a failed request: Asterisk under load drops ARI connections ("connection
+    /// closed before message completed"), and a call whose one hangup was lost stayed up 13 minutes (Dec 2).
+    /// A 404 is success: the channel is gone already.
+    pub async fn hangup_until_gone(&self, channel: &str) -> Result<()> {
+        let mut wait = HANGUP_RETRY_WAIT;
+        let mut attempt = 1;
+        loop {
+            match self.hangup(channel).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.to_string().starts_with("hangup: 404") => return Ok(()),
+                Err(e) if attempt == HANGUP_ATTEMPTS => return Err(e.context(format!("{attempt} attempts"))),
+                Err(_) => {}
+            }
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+            attempt += 1;
+        }
     }
 
     /// Hangs a channel up with a SIP-visible reason ("congestion" is a 503, "busy" a 486).
@@ -395,6 +418,44 @@ mod tests {
     /// goodbye (Asterisk's host restarted or was frozen, a firewall dropped an idle flow) is noticed by the
     /// kernel instead of at the next request, ten seconds late. Linux shows it in /proc/net/tcp: the timer
     /// field of an established connection is 02 while its keepalive timer runs.
+    /// An ARI that drops the first two hangups unanswered (as Asterisk did under the Dec 2 burst), then accepts:
+    /// the hangup is retried until it lands. A 404 (the channel is gone already) is success at once.
+    #[tokio::test]
+    async fn hangup_is_retried_until_asterisk_takes_it_and_404_counts_as_done() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/ari", lis.local_addr().unwrap());
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = lis.accept().await {
+                let s = s.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = c.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if req.contains("/channels/gone") {
+                            let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}").await;
+                        } else if s.fetch_add(1, SeqCst) < 2 {
+                            return; // closed with no answer: "connection closed before message completed"
+                        } else {
+                            let _ = c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+        let ari = Ari::new(&base, "u", "p", "app");
+        ari.hangup_until_gone("chan-1").await.expect("the third try lands");
+        assert_eq!(seen.load(SeqCst), 3);
+        ari.hangup_until_gone("gone").await.expect("404: the channel is gone, nothing to retry");
+        assert_eq!(seen.load(SeqCst), 3, "a 404 isn't retried");
+    }
+
     #[tokio::test]
     async fn ari_connections_have_tcp_keepalive() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

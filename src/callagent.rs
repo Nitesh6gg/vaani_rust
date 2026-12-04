@@ -89,6 +89,11 @@ impl Prepared {
         self.wf.run_meta()
     }
 
+    /// The workflow's `max_call_duration` (zero: no limit).
+    pub fn max_duration(&self) -> Duration {
+        self.wf.max_duration
+    }
+
     /// Assembles the agent once the media connection is up. `hangup` hangs the
     /// caller's channel up (which fires StasisEnd and the normal teardown).
     pub fn into_agent(
