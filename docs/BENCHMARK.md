@@ -100,6 +100,7 @@ metrics scraped every 10 s. Release build.
 | Rust | **Nov 17 18:16 IST, campaign 26 resumed, 3,365 dials**, engine moved to **192.168.26.88** (32 cores, same network as Asterisk) | 1,435 | 36,921 s (615 min) | **185** (1-min max) | **500** | 1.95 (1-min avg, 6% of the box) | **0.0133** | 964 MB | – | – |
 | Rust | **Dec 1 16:35 IST, campaign 26 resumed, 783 dials in 30 s**, first run routed by CLI over two trunks (`sip_trunks`) | 298 | 5,442 s (91 min) | **135** (1-min max) | **691** | 0.80 (1-min avg, 2.5% of the box) | **0.0142** | 418 MB | – | – |
 | Rust | **Dec 2 19:03 IST, campaign 58 (10K contacts, org limit 1,200 / 80 per s), 2,874 dials accepted + 1,021 refused**; capped by the engine's 1,024 open files | 1,023 | 29,871 s (498 min) | **306** (1-min max) | **957** | 1.87 (1-min avg, 5.8% of the box) | **0.0142** | 1.37 GB | 44 | 2,975 |
+| Rust | **Dec 6 12:30 IST, campaign 58 resumed, 4,691 dials in 3 min (~31/s)**, first run under systemd (65,535 files), Asterisk restarted with `sessionlimit=1000`; **perf-profiled** | 2,043 | 45,832 s (764 min) | **359** (1-min max) | **1,000** | 3.09 (1-min avg, 9.7% of the box) | **0.0096** (peak minute 0.0086) | 1.40 GB | – | 3,775 |
 | Go (for comparison) | Nov 9 19:18 IST, campaign 22, 385 dials, after the event-loop fix | 173 | 4,792 s (80 min) | 72 | 227 | 1.78 (1-min avg) | **0.046** | 548 MB | ~23 | 1,107 goroutines |
 
 ### Per-run detail
@@ -295,6 +296,51 @@ metrics scraped every 10 s. Release build.
 - **What it does not show:** anything above 306 talking (the engine's fd limit, not CPU, stopped it), or Asterisk's own CPU
   headroom (half the box went to `sngrep`). Before the next run: `LimitNOFILE=65535` under systemd (also survives an SSH drop),
   kill the `sngrep` processes, `sessionlimit` in Asterisk's `http.conf`, and ramp the dial rate instead of starting at 80/s.
+
+**Dec 6, 2026 — campaign 58 resumed, ~360 talking, first CPU profile in production**
+
+- Build `05dcf0c` with frame pointers and line tables (`RUSTFLAGS="-C force-frame-pointers=yes"`,
+  `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`), run as the `vaani` systemd service (`LimitNOFILE=65535`). Box 192.168.26.88.
+  Since Dec 2: the two `sngrep` processes were killed and Asterisk was restarted (Dec 4, a forced kill: it hung in shutdown) with
+  `sessionlimit=1000` in `http.conf`.
+- Dials (IST): 12:30 1,012, **12:31 1,883 (~31/s)**, 12:32 1,796, none from 12:33. The logs show no breaker pause, so it was
+  stopped by hand or ran out of contacts (not checked). In flight peaked at **1,000**.
+- Outcomes (4,691 dials): **2,043 answered (43.5%)**, 2,308 no-answer (19), 302 rejected (21), 26 failed (38), 2 cause 16, 2 cause 1,
+  8 busy. `call.summary`: 1,531 user hang-up, **376 qualified**, 136 idle / max duration; average call 22.4 s.
+- **The Dec 2 failures are gone:** 0 ARI request failures, 0 setup timeouts, 2 setup rejects, 1 `media.dead`. Open files peaked at
+  1,238 of 65,535.
+- **CPU: 441.8 CPU-s (12:29–12:38) for 45,832 talk-s = 0.0096 core per talking call**; the peak minute was 3.09 cores at 359
+  talking = **0.0086**. Dec 1 and Dec 2 (0.0142) ran with ARI errors and an exhausted fd table; this is the first clean figure at
+  this load.
+- **Memory:** RSS 14 MB idle → **1.40 GB** peak (≈ 3.9 MB per talking call) → **997 MB after, with 0 calls** (not given back).
+- **Network** per talking call: 42.1 kB/s received, 99.7 kB/s sent (1.93 GB in, 4.57 GB out).
+- **Media:** caller frames dropped **0**, agent frames dropped 0, heard late 141,248. STT audio sent 26,524 s (58% of the talk time).
+- **Latency** (histograms, approx.): STT endpoint p50 99 / p95 192 ms; **LLM first token 794 / 1,583 ms**; TTS first audio
+  777 / 1,553 ms; caller wait 1,396 / 2,896 ms. The LLM is about 2× slower than Nov 17 (288 / 905) and slower than Dec 2's
+  logs (579 / 1,175). The engine was at 9.7% CPU, so this is most likely the LLM provider under load; not proven.
+- Interruptions: 873 pauses, 522 confirmed (60%). LLM fallbacks 0, agent errors 0, Redis errors 0, DB pool timeouts 0.
+  Prompt: 62 `tool.unknown` (`move_to_main_agenda` / `move_to_next_question` called after the node had already moved),
+  15 `tts.clip_missing`.
+- **Asterisk 192.168.26.249:** CPU busy 0.2 cores idle → **1.77 of 4** at the peak (Dec 2: 3.13, with `sngrep` taking 2).
+  ≈ 0.0044 core per talking call above idle. Memory used 0.77 → 1.11 GB → 0.94 GB after. Data server 26.130: 1.29 of 8 cores.
+- **Capacity at 75% CPU** (from these per-call figures): Asterisk ≈ **680** talking calls, the engine ≈ 2,800. **Asterisk is the
+  limit**, about 4× before the engine.
+- **perf profile** (`perf record` 60 s at ~350 talking; 15,389 samples; `perf stat` 30 s: 3.05 CPUs, 15.6K context switches/s,
+  10.4K page faults/s). Share of the engine's CPU:
+
+  | Share | Where | Note |
+  |---|---|---|
+  | **25%** | earshot VAD (`VoteDetector::detect`), every 256-sample hop of caller audio, all calls, all states | Stateful (RNN, sample ring, context frames): skipping silent hops changes its onset |
+  | **~14%** | STT send (`stt.rs` `run`): per 20 ms frame a `serde_json::Value`, base64, a WebSocket message, a TLS record and a `writev` | Two frames per message would halve it |
+  | 8.6% | AudioSocket `send` to Asterisk, one per frame (~17.7K/s) | Invariant #11: one write per frame |
+  | ~9% | tokio scheduling, parking, timers | |
+  | 2.8% | SHA-256 of the recording for the MinIO upload signature (`Storage::request` from `finish_run`) | An unsigned payload would remove it |
+  | 1.8% | page faults (memory churn) | |
+  | < 3% | logging, OTLP export, `serde_json` elsewhere | |
+
+  The raw files (`vaani.perf.data`, `.folded`, `.svg`) are kept outside the repo.
+- **What it does not show:** a sustained run (3 minutes of dialing), behaviour above 359 talking, or Asterisk's limit measured
+  rather than projected.
 
 
 ## Allocator comparison (Nov 14, development sandbox, not production)
