@@ -39,10 +39,10 @@ impl VoteDetector {
         Self { hop, carry: Vec::with_capacity(HOP + 320), history: [false; HISTORY], idx: 0, last_speech: None }
     }
 
-    /// The production detector: Earshot, `threshold` in 0..1 (0.5 is its default).
+    /// The production detector: Earshot 2.0, `threshold` in 0..1 (0.5 is its default).
     pub fn earshot(threshold: f32) -> Self {
-        let mut det = earshot::Detector::default_boxed();
-        Self::new(Box::new(move |hop| det.predict_i16(hop) >= threshold))
+        let mut det = Box::new(earshot::Detector::default());
+        Self::new(Box::new(move |hop| det.predict(hop).as_f32() >= threshold))
     }
 }
 

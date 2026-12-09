@@ -9,7 +9,7 @@ description = "Real-time voice agent: Asterisk ARI + AudioSocket media plane + S
 anyhow = "1"
 base64 = "0.23"
 deadpool-postgres = "0.14"
-earshot = "1.2"
+earshot = "2"
 futures-util = "0.3"
 hmac = "0.13"
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
