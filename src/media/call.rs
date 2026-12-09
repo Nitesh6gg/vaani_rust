@@ -161,10 +161,14 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
         let mut tick = new_ticker();
         let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE]; // reused: no per-frame alloc
         let mut last_tick: Option<time::Instant> = None;
+        let cancelled = cancel.cancelled();
+        let closed_fut = closed_w.cancelled();
+        tokio::pin!(cancelled);
+        tokio::pin!(closed_fut);
         loop {
             let at = tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = closed_w.cancelled() => break,
+                _ = &mut cancelled => break,
+                _ = &mut closed_fut => break,
                 at = tick.tick() => at,
             };
             // How far this tick's interval is from the nominal 20ms (a stall shows as one big miss).
@@ -208,13 +212,19 @@ async fn read_loop(
     closed: CancellationToken,
     stats: Arc<MediaStats>,
 ) {
+    let cancelled = cancel.cancelled();
+    tokio::pin!(cancelled);
+    let has_timeout = !dead_after.is_zero();
+    let deadline = time::sleep(dead_after);
+    tokio::pin!(deadline);
     loop {
-        let read = audiosocket::read_frame(&mut rd);
+        if has_timeout {
+            deadline.as_mut().reset(time::Instant::now() + dead_after);
+        }
         let res = tokio::select! {
-            _ = cancel.cancelled() => break,
-            r = async {
-                if dead_after.is_zero() { Ok(read.await) } else { time::timeout(dead_after, read).await }
-            } => r,
+            _ = &mut cancelled => break,
+            _ = &mut deadline, if has_timeout => Err(()),
+            r = audiosocket::read_frame(&mut rd) => Ok(r),
         };
         let frame = match res {
             Err(_) => {

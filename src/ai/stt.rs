@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 const BASE_URL: &str = "wss://api.sarvam.ai/speech-to-text/ws";
 const SAMPLE_RATE: u32 = 16000;
+/// Coalesce 3 x 20ms frames (60ms = 1,920 bytes) per WebSocket message to cut syscalls, TLS, and NIC PPS 3x.
+const BATCH_FRAMES: usize = 3;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKOFF_MIN: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
@@ -159,10 +161,39 @@ async fn run(
     let (mut sink, mut rd): (Option<Sink>, Option<SplitStream<WsStream>>) = (Some(sink), Some(rd));
     let (mut failures, mut next_dial) = (0u32, Instant::now());
     let mut session_logged = false;
+    let batch_bytes = crate::media::FRAME_SIZE * BATCH_FRAMES;
+    let mut pcm_batch = Vec::<u8>::with_capacity(batch_bytes);
+    let mut json_buf = String::with_capacity((batch_bytes * 4 / 3) + 128);
+    let cancelled = cancel.cancelled();
+    tokio::pin!(cancelled);
+
+    async fn send_audio_batch(
+        sink: &mut Option<Sink>,
+        rd: &mut Option<SplitStream<WsStream>>,
+        pcm_batch: &mut Vec<u8>,
+        json_buf: &mut String,
+    ) -> bool {
+        if pcm_batch.is_empty() {
+            return true;
+        }
+        json_buf.clear();
+        json_buf.push_str(r#"{"audio":{"data":""#);
+        STANDARD.encode_string(&*pcm_batch, json_buf);
+        json_buf.push_str(r#"","sample_rate":16000,"encoding":"audio/wav"}}"#);
+        pcm_batch.clear();
+        if let Some(s) = sink.as_mut()
+            && s.send(Ws::text(json_buf.as_str())).await.is_err()
+        {
+            *sink = None;
+            *rd = None;
+            return false;
+        }
+        true
+    }
 
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = &mut cancelled => break,
             msg = next_msg(&mut rd) => match msg {
                 Some(Ok(Ws::Text(t))) => {
                     if !session_logged && let Some(id) = request_id_in(t.as_str()) {
@@ -174,19 +205,20 @@ async fn run(
                 Some(Ok(Ws::Close(f))) => {
                     let (code, reason) = f.map(|f| (u16::from(f.code), f.reason.to_string())).unwrap_or_default();
                     tracing::warn!(call_id = %call_id, event = "stt.closed", code, reason = %reason, "stt websocket closed by provider");
-                    sink = None; rd = None;
+                    sink = None; rd = None; pcm_batch.clear();
                 }
                 Some(Ok(_)) => {}
                 // Errored or ended: forget the connection; the next frame redials.
                 other => {
                     let error = other.and_then(Result::err).map(|e| e.to_string()).unwrap_or_default();
                     tracing::warn!(call_id = %call_id, event = "stt.closed", error = %error, "stt websocket ended");
-                    sink = None; rd = None;
+                    sink = None; rd = None; pcm_batch.clear();
                 }
             },
             cmd = cmds.recv() => {
                 let Some(cmd) = cmd else { break };
                 if sink.is_none() {
+                    pcm_batch.clear();
                     // One redial per backoff window; frames meanwhile are dropped.
                     if Instant::now() < next_dial { continue; }
                     match ws_connect(&url, "Api-Subscription-Key", &key, DIAL_TIMEOUT).await {
@@ -204,13 +236,21 @@ async fn run(
                         }
                     }
                 }
-                let payload = match cmd {
-                    Cmd::Audio(f) => serde_json::json!({"audio": {
-                        "data": STANDARD.encode(f), "sample_rate": SAMPLE_RATE, "encoding": "audio/wav"}}),
-                    Cmd::Flush => serde_json::json!({"type": "flush"}),
-                };
-                if let Some(s) = sink.as_mut() && s.send(Ws::text(payload.to_string())).await.is_err() {
-                    (sink, rd) = (None, None); // drop this frame; the next one redials
+                match cmd {
+                    Cmd::Audio(f) => {
+                        pcm_batch.extend_from_slice(&f);
+                        if pcm_batch.len() >= batch_bytes {
+                            send_audio_batch(&mut sink, &mut rd, &mut pcm_batch, &mut json_buf).await;
+                        }
+                    }
+                    Cmd::Flush => {
+                        if send_audio_batch(&mut sink, &mut rd, &mut pcm_batch, &mut json_buf).await
+                            && let Some(s) = sink.as_mut()
+                            && s.send(Ws::text(r#"{"type":"flush"}"#)).await.is_err()
+                        {
+                            (sink, rd) = (None, None);
+                        }
+                    }
                 }
             }
         }
