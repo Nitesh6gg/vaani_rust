@@ -313,6 +313,18 @@ metrics scraped every 10 s. Release build.
   talking = **0.0086**. Dec 1 and Dec 2 (0.0142) ran with ARI errors and an exhausted fd table; this is the first clean figure at
   this load.
 - **Memory:** RSS 14 MB idle → **1.40 GB** peak (≈ 3.9 MB per talking call) → **997 MB after, with 0 calls** (not given back).
+  From SigNoz, the engine's own metrics:
+
+  | | Before | Peak | After (0 calls) |
+  |---|---|---|---|
+  | RSS | 13.5–14.2 MB | **1,396.9 MB** | **997 MB, flat for ~72 h** |
+  | Recording buffers (`vaani_recording_bytes`) | 0 | 262.9 MB | 0 |
+  | Tokio tasks | 18 | 3,811 | 94 |
+  | Threads | 37 | 113 | 37 |
+  | Open files | 30 | 1,238 | 106 |
+
+  Tasks and threads came back, so this is freed memory glibc malloc keeps, not a leak (see "Allocator retest (Dec 10)" below).
+  The +76 tasks and files after are most likely idle DB pool connections (pool max 80); not confirmed.
 - **Network** per talking call: 42.1 kB/s received, 99.7 kB/s sent (1.93 GB in, 4.57 GB out).
 - **Media:** caller frames dropped **0**, agent frames dropped 0, heard late 141,248. STT audio sent 26,524 s (58% of the talk time).
 - **Latency** (histograms, approx.): STT endpoint p50 99 / p95 192 ms; **LLM first token 794 / 1,583 ms**; TTS first audio
@@ -359,6 +371,29 @@ Reading: none wins outright. The default has the lowest peak, which is what a bo
 peak memory; jemalloc gives memory back best after a burst for 18% more peak. The default stays. If engine memory after load matters more than
 the peak (a box shared with other work), jemalloc is the one to retest, on the real box and with real providers. Not tested: decay tuning
 (`MALLOC_CONF`), glibc's `MALLOC_ARENA_MAX`/`malloc_trim`, long steady runs.
+
+## Allocator retest (Dec 10, Docker, not production)
+
+After Dec 6 kept 997 MB with no calls, glibc vs `tikv-jemallocator` 0.8 (jemalloc 5.4.0, `background_threads`), built from `neon`
+(`3523dfc`). Docker on a 16-CPU dev machine, the engine and loadgen in one container; 200 concurrent calls of 30 s, ramp 20/s, 120 s
+of dialing (~850 calls per run), `LOG_LEVEL=warn`, load shedding off, then 120 s idle with the engine up. Two rounds, interleaved.
+jemalloc's background thread was checked live, not only compiled in: 4 `jemalloc_bg_thd` threads in the running engine, and its
+stats at exit print `opt.background_thread: true (background_thread: true)`.
+
+| Run | RSS start | Peak RSS | At 0 calls | +10 s | +60 s | +120 s | Core per call | Gaps > 60 ms | Hung up by the engine |
+|---|---|---|---|---|---|---|---|---|---|
+| glibc 1 | 35 MB | 443 MB | 260 MB | 255 MB | 248 MB | 248 MB | 0.00706 | 504 | 0 |
+| jemalloc 1 | 42 MB | 401 MB | 84 MB | 41 MB | 38 MB | 38 MB | 0.00721 (+2%) | 599 | 1 |
+| glibc 2 | 32 MB | 465 MB | 286 MB | 277 MB | 268 MB | 268 MB | 0.00596 | 3 | 0 |
+| jemalloc 2 | 46 MB | 407 MB | 74 MB | 46 MB | 39 MB | 39 MB | 0.00743 (+25%) | 84 | 3 |
+
+Every run: agent audio 1.00, setup failed 0, media lost 0.
+
+Reading: jemalloc gives memory back within ~10 s of the last call and has a 9–12% lower peak (Nov 14: +18%). But its CPU per call
+and its audio gaps were higher in both rounds, and the engine hung up 1 and 3 calls (glibc 0; the cause wasn't found). The shared box
+makes CPU and gaps noisy (glibc alone: 0.00596–0.00706, 3–504 gaps), yet every pairing so far, Nov 14's included, points the same way.
+**glibc stays.** Next: watch two production campaigns on `neon` without a restart, to see whether glibc's retained ~1 GB is reused
+(flat) or grows. Not tested: engine and generator on separate CPUs, `MALLOC_CONF` decay tuning, `malloc_trim`.
 
 ## base64-simd and simd-json vs base64 and serde_json (Nov 14, development sandbox)
 
