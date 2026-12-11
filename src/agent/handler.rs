@@ -310,6 +310,11 @@ struct Agent {
     // barge-in
     paused: bool,
     paused_at: Instant,
+    /// The first STT queue drop in this call was logged.
+    stt_drop_warned: bool,
+    /// The STT's START_SPEECH after the pause began (zero: it already had the caller speaking),
+    /// logged with how the pause ended, to tell real interruptions from noise.
+    stt_speech_after_pause: Option<Duration>,
     speaking_since: Instant,
     speech_run_start: Option<Instant>,
     silence_until: Option<Instant>,
@@ -397,6 +402,8 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
         turn_ttft: None,
         paused: false,
         paused_at: now,
+        stt_speech_after_pause: None,
+        stt_drop_warned: false,
         speaking_since: now,
         speech_run_start: None,
         silence_until: None,
@@ -528,7 +535,7 @@ impl Agent {
         let Some(gate) = self.gate.as_mut() else {
             self.stt_frames += 1;
             if !self.stt.feed(pcm) {
-                self.log.error("stt");
+                self.stt_queue_full();
             }
             return;
         };
@@ -539,7 +546,18 @@ impl Agent {
             tracing::debug!(call_id = %self.id, component = "stt", event = "stt.gate_open", reason = ?why, preroll_ms = 0, "stt gate open");
         }
         if failed {
-            self.log.error("stt");
+            self.stt_queue_full();
+        }
+    }
+
+    /// The STT's queue was full (its sends to Sarvam are stalled): the frame or flush was dropped.
+    /// Counted every time; logged once per call, the rest are in `vaani_agent_errors_total{stage="stt"}`.
+    fn stt_queue_full(&mut self) {
+        self.log.error("stt");
+        if !self.stt_drop_warned {
+            self.stt_drop_warned = true;
+            tracing::warn!(call_id = %self.id, event = "stt.frames_dropped", state = ?self.state,
+                "stt queue full; caller audio dropped (first in this call)");
         }
     }
 
@@ -560,7 +578,7 @@ impl Agent {
         if self.stt.flush() {
             tracing::debug!(call_id = %self.id, event = "stt.flush", quiet_ms = quiet.as_millis() as u64, "stt flush sent");
         } else {
-            self.log.error("stt");
+            self.stt_queue_full();
         }
     }
 
@@ -674,6 +692,7 @@ impl Agent {
             self.log.pauses += 1;
             metrics::AGENT_INTERRUPTION_PAUSES.fetch_add(1, Relaxed);
             self.paused_at = now;
+            self.stt_speech_after_pause = self.caller_speaking.then_some(Duration::ZERO);
             self.cfg.vad.reset();
             self.speech_run_start = None;
             self.silence_until = Some(now + self.cfg.post_cut_silence);
@@ -849,6 +868,9 @@ impl Agent {
             self.speech_end_at = None;
             self.stop_idle_timer();
             self.idle_count = 0;
+            if self.paused && self.stt_speech_after_pause.is_none() {
+                self.stt_speech_after_pause = Some(self.paused_at.elapsed());
+            }
             tracing::debug!(call_id = %self.id, event = "stt.speech_started", state = ?self.state, "stt speech started");
             return;
         }
@@ -1377,7 +1399,8 @@ impl Agent {
         } else {
             "resuming the reply"
         };
-        tracing::info!(call_id = %self.id, generation = self.generation, paused_ms = self.paused_at.elapsed().as_millis() as u64, reason, "{msg}");
+        tracing::info!(call_id = %self.id, generation = self.generation, paused_ms = self.paused_at.elapsed().as_millis() as u64,
+            stt_speech_ms = self.stt_speech_ms(), reason, "{msg}");
     }
 
     /// A transcript arrived while paused: the caller really is talking. Cut the
@@ -1392,8 +1415,14 @@ impl Agent {
         metrics::AGENT_BARGEIN.fetch_add(1, Relaxed);
         self.drop_held("a real interruption followed"); // its words carry the meaning
         tracing::info!(call_id = %self.id, event = "agent.barge_in.confirmed", generation = self.generation,
-            paused_ms = self.paused_at.elapsed().as_millis() as u64, "agent barge-in confirmed; reply cut");
+            paused_ms = self.paused_at.elapsed().as_millis() as u64, stt_speech_ms = self.stt_speech_ms(),
+            "agent barge-in confirmed; reply cut");
         self.cut_reply();
+    }
+
+    /// `stt_speech_after_pause` in ms; absent from the log line when the STT never heard speech.
+    fn stt_speech_ms(&self) -> Option<u64> {
+        self.stt_speech_after_pause.map(|d| d.as_millis() as u64)
     }
 
     /// The cuts: LLM and TTS cancelled, queued audio dropped, only what the

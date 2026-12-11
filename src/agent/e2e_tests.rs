@@ -298,6 +298,43 @@ async fn a_pause_with_no_transcript_resumes_after_about_a_second() {
     assert_eq!((s.barge_ins, s.false_interruptions), (0, 1));
 }
 
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_barge_in_logs_when_the_stt_heard_speech_after_the_pause() {
+    // current_thread runtime: the agent's tasks run on this thread, so this thread's subscriber sees their lines.
+    let buf = LogBuf::default();
+    let w = buf.clone();
+    let _logs = tracing::subscriber::set_default(tracing_subscriber::fmt().with_ansi(false).with_writer(move || w.clone()).finish());
+
+    let mut r = rig(100, true, "One long sentence here.").await; // 2s
+    assert!(collect_tone(&mut r, 5, Duration::from_secs(5)).await >= 5);
+    assert!(pause_by_talking(&mut r).await, "the loud frames paused the reply");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    r.stt_tx.send(r#"{"type":"events","data":{"signal_type":"START_SPEECH"}}"#.into()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"ruko mujhe kuch aur poochna hai"}}"#.into()).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.barge_ins, 1);
+
+    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let line = logs.lines().find(|l| l.contains("agent barge-in confirmed")).expect("the confirmed line is logged");
+    let ms: u64 = line.split("stt_speech_ms=").nth(1).and_then(|v| v.split_whitespace().next()?.parse().ok()).expect(line);
+    assert!(ms >= 150, "START_SPEECH came ~200ms into the pause, logged {ms}ms");
+}
+
 /// Rough capacity probe, not a unit test: `BENCH_CALLS=500 cargo test --release bench_concurrent_agents -- --ignored --nocapture`.
 /// N agents run against shared mock providers (so the figures include the mocks'
 /// own work in this process -- an upper bound). Prints RSS and CPU time per call

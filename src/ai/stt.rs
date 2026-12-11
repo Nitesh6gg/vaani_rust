@@ -29,6 +29,8 @@ const BATCH_FRAMES: usize = 3;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKOFF_MIN: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// A send that waits this long is a stall: the 128-frame queue (2.56 s) is filling behind it.
+const SLOW_SEND: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct SttConfig {
@@ -160,7 +162,8 @@ async fn run(
     let (sink, rd) = ws.split();
     let (mut sink, mut rd): (Option<Sink>, Option<SplitStream<WsStream>>) = (Some(sink), Some(rd));
     let (mut failures, mut next_dial) = (0u32, Instant::now());
-    let mut session_logged = false;
+    // The current session's Sarvam request id (from its first message), for the stall warning.
+    let mut req_id = String::new();
     let batch_bytes = crate::media::FRAME_SIZE * BATCH_FRAMES;
     let mut pcm_batch = Vec::<u8>::with_capacity(batch_bytes);
     let mut json_buf = String::with_capacity((batch_bytes * 4 / 3) + 128);
@@ -172,6 +175,8 @@ async fn run(
         rd: &mut Option<SplitStream<WsStream>>,
         pcm_batch: &mut Vec<u8>,
         json_buf: &mut String,
+        call_id: &str,
+        req_id: &str,
     ) -> bool {
         if pcm_batch.is_empty() {
             return true;
@@ -181,14 +186,20 @@ async fn run(
         STANDARD.encode_string(&*pcm_batch, json_buf);
         json_buf.push_str(r#"","sample_rate":16000,"encoding":"audio/wav"}}"#);
         pcm_batch.clear();
-        if let Some(s) = sink.as_mut()
-            && s.send(Ws::text(json_buf.as_str())).await.is_err()
-        {
+        let Some(s) = sink.as_mut() else { return true };
+        let started = Instant::now();
+        let ok = s.send(Ws::text(json_buf.as_str())).await.is_ok();
+        let took = started.elapsed();
+        if took >= SLOW_SEND {
+            // While this send waits, the loop reads no transcripts and the frame queue fills (drops follow).
+            tracing::warn!(call_id, event = "stt.send_slow", request_id = req_id, took_ms = took.as_millis() as u64, ok,
+                "stt send stalled");
+        }
+        if !ok {
             *sink = None;
             *rd = None;
-            return false;
         }
-        true
+        ok
     }
 
     loop {
@@ -196,9 +207,9 @@ async fn run(
             _ = &mut cancelled => break,
             msg = next_msg(&mut rd) => match msg {
                 Some(Ok(Ws::Text(t))) => {
-                    if !session_logged && let Some(id) = request_id_in(t.as_str()) {
-                        session_logged = true;
+                    if req_id.is_empty() && let Some(id) = request_id_in(t.as_str()) {
                         tracing::info!(call_id = %call_id, event = "stt.session", request_id = %id, "stt provider request id");
+                        req_id = id.to_string();
                     }
                     if let Some(ev) = parse(t.as_str(), &call_id) && events.send(ev).is_err() { break; }
                 }
@@ -225,6 +236,7 @@ async fn run(
                         Ok((ws, _)) => {
                             let (s, r) = ws.split();
                             (sink, rd, failures) = (Some(s), Some(r), 0);
+                            req_id.clear(); // a new session: its first message logs its request id
                             tracing::info!(call_id = %call_id, "stt reconnected");
                         }
                         Err(e) => {
@@ -240,11 +252,11 @@ async fn run(
                     Cmd::Audio(f) => {
                         pcm_batch.extend_from_slice(&f);
                         if pcm_batch.len() >= batch_bytes {
-                            send_audio_batch(&mut sink, &mut rd, &mut pcm_batch, &mut json_buf).await;
+                            send_audio_batch(&mut sink, &mut rd, &mut pcm_batch, &mut json_buf, &call_id, &req_id).await;
                         }
                     }
                     Cmd::Flush => {
-                        if send_audio_batch(&mut sink, &mut rd, &mut pcm_batch, &mut json_buf).await
+                        if send_audio_batch(&mut sink, &mut rd, &mut pcm_batch, &mut json_buf, &call_id, &req_id).await
                             && let Some(s) = sink.as_mut()
                             && s.send(Ws::text(r#"{"type":"flush"}"#)).await.is_err()
                         {
