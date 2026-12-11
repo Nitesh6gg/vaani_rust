@@ -354,6 +354,34 @@ metrics scraped every 10 s. Release build.
 - **What it does not show:** a sustained run (3 minutes of dialing), behaviour above 359 talking, or Asterisk's limit measured
   rather than projected.
 
+**Dec 10, 2026 — campaign 61, `neon` build, 174 talking at the peak, profile compared with Dec 6**
+
+- Build `3523dfc` (`neon`: earshot 2.0, STT 60 ms batching, unsigned MinIO payload, pinned timers) with frame pointers and line
+  tables as on Dec 6, restarted 18:24:29 IST, the `vaani` service on 192.168.26.88. A small, short run: dialing ~18:26–18:29 IST.
+- **1,010 dials, 301 calls completed**, 7,230 talk-s (average 24.0 s). Talking calls peaked at **174** (1-minute average 89).
+- **CPU: 62.1 CPU-s (12:56–13:01 UTC) for 7,230 talk-s = 0.0086 core per talking call** (Dec 6: 0.0096, −10%). At half Dec 6's
+  load and with a different answer rate, so a rough comparison.
+- **Memory:** RSS 14 MB after the restart → **493 MB** peak (≈ 2.8 MB per talking call; Dec 6 ≈ 3.9) → **276 MB after, with 0
+  calls**, flat. glibc kept 56% of the peak, as on Dec 6. The first of two campaigns run without a restart, to see whether that
+  memory is reused or keeps growing.
+- **perf stat** (30 s from 18:27:25 IST, near the peak): 0.995 CPUs; per CPU-second 7.6K context switches (Dec 6: 5.1K) and 6.3K
+  page faults (Dec 6: 3.4K). More faults are expected from a fresh process growing to 493 MB in a minute.
+- **perf profile** (`perf record` 60 s from 18:27:56 IST, ~30 talking, the campaign's tail; 1,443 samples). Per talking call, using
+  the samples' CPU and the talking calls in each window (Dec 6: ~350):
+
+  | Where | Dec 6 (core per call) | Dec 10 | |
+  |---|---|---|---|
+  | earshot VAD | 0.00196 | 0.00075 | **−62%**: earshot 2.0 runs its AVX-512 predictor (Dec 6's top function was the scalar `DefaultPredictor::predict`, 11.7%) |
+  | STT send and receive | 0.00101 | 0.00078 | −23%; at ~30 calls, connection set-up weighs more |
+  | SHA-256 for the MinIO upload | 3.2% of CPU | 0.1% | **gone** (unsigned payload) |
+  | AudioSocket to Asterisk | 0.00052 | 0.00058 | unchanged, as expected (one write per frame) |
+  | tokio scheduling, parking, timers | 0.00130 | 0.00300 | higher at low load: workers park and wake more per unit of work |
+  | All | 0.0074 | 0.0082 | |
+
+  The raw files are kept outside the repo (`profile - 10 dec`).
+- **What it does not show:** the per-call figures at 300+ talking (the profile ran at ~30), STT batching's full effect, or whether
+  glibc's retained memory is reused by the next campaign.
+
 
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
