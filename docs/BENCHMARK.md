@@ -382,6 +382,61 @@ metrics scraped every 10 s. Release build.
 - **What it does not show:** the per-call figures at 300+ talking (the profile ran at ~30), STT batching's full effect, or whether
   glibc's retained memory is reused by the next campaign.
 
+**Dec 11, 2026 — campaign 58 resumed, `neon`, 347 talking, no restart since Dec 10, profile compared with Dec 6 and Dec 10**
+
+- The same process as Dec 10 (PID 3354834, `3523dfc` with frame pointers), not restarted: the second campaign of the glibc
+  memory check. Dialing 12:33–12:37 IST (07:03–07:07 UTC): 1,939 dials in the peak minute (~32/s), in flight capped at **1,000**.
+  The breaker paused the campaign twice in its first minute (07:03:49, 07:04:14 UTC: "5 of 5 calls failed", the first calls
+  rejected with cause 21), about a minute lost.
+- Outcomes (4,171 dials): **1,699 answered (40.7%)**, no-answer (19) 2,153, rejected (21) 269, cause 34 25, failed (38) 14, busy
+  (17) 8, cause 1 3. `call.summary`: 1,291 user hang-up, **277 qualified**, 131 idle / max duration; average call 23.2 s.
+- **CPU: 301.5 CPU-s (06:55–07:14 UTC) for 39,342 talk-s = 0.0077 core per talking call** (Dec 6: 0.0096, −20%). Peak minute
+  2.31 cores at ~320 talking (1-minute average; peak 347) = 0.0072 (Dec 6: 0.0086).
+- **Memory, the glibc question answered:** RSS 276 MB (flat since Dec 10) → **1.38 GB** peak (Dec 6, a fresh process at 359
+  talking: 1.40 GB) → **893 MB after** (Dec 6: 997 MB). The retained memory is reused, not added to: no leak, and no change
+  needed on a 62 GB box. ≈ 3.9 MB per talking call, of which the recording buffers ≈ 0.7 MB (249 MB at the peak).
+- Peak tokio tasks 3,640, threads **51** (Dec 6: 113), open files 1,136; all back to idle (tasks 32, threads 37, files 44).
+- **Health:** agent audio dropped 0 (queue), AudioSocket send errors 0, setup timeouts 0, rejects 0, DB pool timeouts 0, LLM
+  retries and fallbacks 0, `media.dead` 2. Caller frames dropped **151** (Dec 6: 0), heard late 197,100. **STT frames dropped
+  261**, nearly all in 4 calls (117, 68, 65…): the send to Sarvam stalled > 2.5 s (the 128-frame queue filled) without the socket
+  closing; nothing logs it, only `vaani_agent_errors_total{stage="stt"}` counts it.
+- **STT audio sent 28,125 s = 71% of the talk time** (Dec 6: 58%); Sarvam bills by audio sent. Cause not found.
+- **Latency** (histograms, approx., p50 / p95): LLM first token **957 / 1,903 ms** (Dec 6: 794 / 1,583); TTS first audio 546 /
+  1,238 (777 / 1,553); caller wait 1,317 / 2,749 (1,396 / 2,896); STT endpoint 121 / 244 (99 / 192). Pacer drift p99 0.5 ms.
+- **Interruptions:** 916 pauses, 505 confirmed (55%), **360 false**. A false one's pause: median 2.3 s (no transcript), 0.97 s
+  (backchannel), **p95 10 s**: 96 pauses ≥ 3 s, i.e. dead air, as resuming needs 1.2 s of quiet and a noisy line only resumes
+  at the 10 s cap (`FALSE_INTERRUPTION_MAX_PAUSE`). Held speech: 476 held, **159 delivered as the caller's turn**, 175 dropped.
+  Prompt: 41 `tool.unknown`, 2 `tts.clip_missing`.
+- **Asterisk 192.168.26.249:** CPU busy 0.18 cores idle → **1.45 of 4** at ~320 talking (Dec 6: 1.77) ≈ **0.0040 core per
+  talking call** above idle; memory 0.96 → 1.16 → 1.0 GB; network 159 Mbit/s in, 118 Mbit/s out at the peak. Data server 26.130:
+  0.15 → 1.17 of 8 cores.
+- **Capacity at 75% CPU:** Asterisk ≈ **700** talking calls, the engine ≈ 3,100. **Asterisk is still the limit**, about 4×.
+- **perf stat** (30 s from 12:35:40 IST, 07:05:40 UTC): 2.24 CPUs; per CPU-second 6.3K context switches (Dec 6: 5.1K), 4.8K
+  page faults (Dec 6: 3.4K).
+- **perf profile** (`perf record` 60 s from 07:06:07 UTC, ~300 talking; 11,969 samples). Per talking call, in thousandths of a
+  core (Dec 6 at ~350 talking, Dec 10 at ~30):
+
+  | Where | Dec 6 | Dec 10 | Dec 11 | |
+  |---|---|---|---|---|
+  | earshot VAD | 1.96 | 0.75 | **0.63** | **−68%** (AVX-512 predictor) |
+  | STT send and receive | 1.01 | 0.78 | 0.85 | −16% |
+  | SHA-256 for the MinIO upload | 0.24 | ~0 | ~0 | gone |
+  | AudioSocket frames | 0.52 | 0.58 | 0.58 | unchanged |
+  | agent handler (rest) | 0.58 | 0.67 | 0.72 | |
+  | campaign / ARI | 0.34 | 0.29 | 0.37 | |
+  | tokio parking, scheduling, timers | 1.30 | 3.00 | 1.61 | +24% |
+  | kernel and libc not attributed (mostly socket sends) | 1.18 | 1.81 | 1.67 | +41% |
+  | **All** | **7.40** | 8.20 | **6.72** | −9% |
+
+  The kernel's share rose from 32% to 44%: `sendto` 15% (Dec 6: 8.9%), mostly the AudioSocket frames (50 per second per call)
+  through the VM's NIC driver (`vmxnet3_xmit_frame` 8%), and `futex` 7.9% (Dec 6: 6.2%), tokio's 32 workers parking and waking.
+  The raw files are kept outside the repo (`profile - 11 dec`).
+- **Next, from this run:** cap a false interruption's pause well below 10 s; the held-speech and cut-clip fixes; a warning on
+  the first STT drop in a call; merge `neon` into `main`. Engine CPU no longer decides capacity; if wanted, try
+  `TOKIO_WORKER_THREADS=8` against `perf stat`.
+- **What it does not show:** where the extra STT seconds come from, why the per-call `sendto` cost rose, or Asterisk's limit
+  measured rather than projected.
+
 
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
