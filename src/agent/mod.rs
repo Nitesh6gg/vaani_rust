@@ -10,3 +10,5 @@ pub mod workflow;
 
 #[cfg(test)]
 mod e2e_tests;
+#[cfg(test)]
+mod vadcal;

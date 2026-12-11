@@ -41,4 +41,6 @@ lto = "thin"
 codegen-units = 1
 
 [dev-dependencies]
+# The VAD before Dec 9, only for the threshold calibration (src/agent/vadcal.rs); never in the engine binary.
+earshot1 = { package = "earshot", version = "1.2" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
