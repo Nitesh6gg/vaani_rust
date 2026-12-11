@@ -400,7 +400,11 @@ metrics scraped every 10 s. Release build.
   retries and fallbacks 0, `media.dead` 2. Caller frames dropped **151** (Dec 6: 0), heard late 197,100. **STT frames dropped
   261**, nearly all in 4 calls (117, 68, 65…): the send to Sarvam stalled > 2.5 s (the 128-frame queue filled) without the socket
   closing; nothing logs it, only `vaani_agent_errors_total{stage="stt"}` counts it.
-- **STT audio sent 28,125 s = 71% of the talk time** (Dec 6: 58%); Sarvam bills by audio sent. Cause not found.
+- **STT audio sent 28,125 s = 71% of the talk time** (Dec 6: 58%); Sarvam bills by audio sent. Cause not proven. Both runs
+  had `STT_SPEECH_ONLY=1` and **`VAD_THRESHOLD=0.65`** (`.env` unchanged since Nov 28, nothing set in systemd), so the
+  threshold did not change; the VAD model did (earshot 1.2 → 2.0), and the gate opens on its speech verdict. Per talk-minute,
+  pauses rose 24%, false interruptions 40%, confirmed 14%: consistent with 2.0 firing more at the same threshold, on different
+  contacts of the same campaign. To be calibrated offline (`examples/vadcal.rs`) before changing the threshold.
 - **Latency** (histograms, approx., p50 / p95): LLM first token **957 / 1,903 ms** (Dec 6: 794 / 1,583); TTS first audio 546 /
   1,238 (777 / 1,553); caller wait 1,317 / 2,749 (1,396 / 2,896); STT endpoint 121 / 244 (99 / 192). Pacer drift p99 0.5 ms.
 - **Interruptions:** 916 pauses, 505 confirmed (55%), **360 false**. A false one's pause: median 2.3 s (no transcript), 0.97 s
@@ -431,9 +435,11 @@ metrics scraped every 10 s. Release build.
   The kernel's share rose from 32% to 44%: `sendto` 15% (Dec 6: 8.9%), mostly the AudioSocket frames (50 per second per call)
   through the VM's NIC driver (`vmxnet3_xmit_frame` 8%), and `futex` 7.9% (Dec 6: 6.2%), tokio's 32 workers parking and waking.
   The raw files are kept outside the repo (`profile - 11 dec`).
-- **Next, from this run:** cap a false interruption's pause well below 10 s; the held-speech and cut-clip fixes; a warning on
-  the first STT drop in a call; merge `neon` into `main`. Engine CPU no longer decides capacity; if wanted, try
-  `TOKIO_WORKER_THREADS=8` against `perf stat`.
+- **Next, from this run:** shorten the noisy dead air, but not with a flat cap: 130 of 505 confirmed barge-ins (26%) were
+  paused ≥ 3 s, because the transcript only comes once the caller stops (p50 1.5 s, p90 4.9 s, p95 6.5 s); log when Sarvam's
+  START_SPEECH comes during a pause first. Calibrate the VAD threshold for earshot 2.0; the held-speech and cut-clip fixes;
+  log STT stalls (`neon` is merged into `main`). Engine CPU no longer decides capacity; if wanted, try
+  `TOKIO_WORKER_THREADS=16` against `perf stat` (8 would cap the async work near 1,000 talking calls).
 - **What it does not show:** where the extra STT seconds come from, why the per-call `sendto` cost rose, or Asterisk's limit
   measured rather than projected.
 
