@@ -194,7 +194,7 @@ impl Telemetry {
             .with_level(false)
             .with_target(false)
             .with_tracked_inactivity(false);
-        Some(layer.with_filter(filter_fn(|m| m.is_span())).boxed())
+        Some(layer.with_filter(filter_fn(|m| m.is_span()).with_max_level_hint(tracing::metadata::LevelFilter::INFO)).boxed())
     }
 
     pub fn enabled(&self) -> bool {

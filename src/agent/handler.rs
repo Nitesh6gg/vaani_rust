@@ -434,11 +434,15 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
 
     let mut tick = new_ticker();
     let mut backlog: Vec<Frame> = Vec::new(); // reused: allocates only the first time frames arrive late
+    let cancelled = cancel.cancelled();
+    let media_closed = media.closed.cancelled();
+    tokio::pin!(cancelled);
+    tokio::pin!(media_closed);
     loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => break,
-            _ = media.closed.cancelled() => break,
+            _ = &mut cancelled => break,
+            _ = &mut media_closed => break,
             _ = tick.tick() => {
                 // Everything the caller sent since the last tick. Normally one frame; several after the
                 // call's start-up or a clump from Asterisk. The older ones are heard (STT, VAD, recording)
