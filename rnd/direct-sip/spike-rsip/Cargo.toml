@@ -1,0 +1,19 @@
+[package]
+name = "spike-rsip"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not part of the vaani crate: an R&D spike, built on its own.
+[workspace]
+
+[dependencies]
+rsipstack = "=0.8.13"
+rustrtc = "=0.6.17"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+bytes = "1"
+anyhow = "1"
+
+[profile.release]
+debug = 1
