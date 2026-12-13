@@ -53,7 +53,7 @@ Steady state with all calls talking, averaged over 30 s. `core/call` = CPU cores
 | CPU / memory per call | tie (above) | tie |
 | Our code for the same job | 182 lines | **70 lines** |
 | Crates pulled in | **288** | 386 |
-| Clean release build | **~1 min** | 10 min 49 s |
+| Clean release build (4 cores) | **1 min 45 s** | 10 min 49 s |
 | Binary (with debug info) | **123 MB** | 367 MB |
 | `unsafe` blocks in the library | **47** | 95 |
 | Who maintains it | **43 contributors**, a company (miuda.ai) shipping RustPBX and Active Call on it | ~95% one author, v0.5 |
@@ -64,7 +64,7 @@ Steady state with all calls talking, averaged over 30 s. `core/call` = CPU cores
 
 ## Decision: rsipstack + RustRTC
 
-Performance is a tie, so the choice is about risk. rsipstack + RustRTC builds 10× faster, pulls fewer crates,
+Performance is a tie, so the choice is about risk. rsipstack + RustRTC builds 6× faster, pulls fewer crates,
 is maintained by a team that runs it in its own products, and talks to imperfect SIP peers (real carriers are
 imperfect). rvoip's shorter code doesn't make up for one maintainer, missing trunk registration, and rejecting
 a call that rsipstack handled.
