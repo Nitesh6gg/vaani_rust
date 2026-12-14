@@ -1,4 +1,5 @@
-//! vadlab: talk into the laptop mic and watch several barge-in detector setups judge the same audio live.
+//! vadlab: talk into the laptop mic (or replay a recording) and watch several barge-in detector setups judge the
+//! same audio.
 //!
 //!   cd tools/vadlab && cargo run --release      then open http://localhost:8790 (Chrome or Edge)
 //!
@@ -11,6 +12,7 @@ mod vad;
 mod sttgate;
 mod dsp;
 mod lane;
+mod silero;
 
 /// What vad.rs and sttgate.rs use from the engine's media module (src/media/mod.rs), with the same values.
 mod media {
@@ -36,37 +38,31 @@ use axum::{
     response::{Html, IntoResponse},
     routing::get,
 };
-use lane::{Lane, Model};
+use lane::{Lane, LaneCfg};
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering::Relaxed;
 
 const ADDR: &str = "127.0.0.1:8790";
 /// One frame on the wire: a label byte (1 = spacebar down) and 320 LE PCM16 samples at 16 kHz.
 const WIRE_FRAME: usize = 1 + 640;
 
-fn earshot1() -> Model {
-    let mut d = earshot1::Detector::default_boxed();
-    Box::new(move |h| d.predict_i16(h))
-}
-
-fn earshot2() -> Model {
-    let mut d = earshot::Detector::default();
-    Box::new(move |h| d.predict(h).as_f32())
-}
-
-/// The lanes, all fed the same audio. Thresholds can be changed live from the page.
-fn lanes(thr: &[f32]) -> Vec<Lane> {
-    let t = |i: usize, d: f32| thr.get(i).copied().unwrap_or(d);
+/// The lanes a session starts with; the page can change any of them.
+fn defaults() -> Vec<LaneCfg> {
+    let c = |name: &str, model: &str, thr, floor_db, min_ms| LaneCfg { name: name.into(), model: model.into(), thr, floor_db, min_ms, rnnoise: false };
     vec![
-        Lane::new("earshot 1.2 (until Dec 9)", t(0, 0.65), earshot1(), false),
-        Lane::new("earshot 2.0 (production)", t(1, 0.65), earshot2(), false),
-        Lane::new("earshot 2.0, other threshold", t(2, 0.75), earshot2(), false),
-        Lane::new("RNNoise -> earshot 2.0", t(3, 0.65), earshot2(), true),
+        c("Before Dec 9 (Earshot 1.2)", "e12", 0.65, None, 200),
+        c("Production now (Earshot 2.0)", "e20", 0.65, None, 200),
+        c("Production, stricter", "e20", 0.85, None, 200),
+        c("Candidate: 1.2 + loudness floor", "e12", 0.65, Some(-40.0), 300),
+        c("TinySilero", "silero", 0.5, None, 200),
     ]
 }
 
+async fn reply(ws: &mut WebSocket, v: Value) -> bool {
+    ws.send(Message::Text(v.to_string().into())).await.is_ok()
+}
+
 async fn session(mut ws: WebSocket) {
-    let mut lanes = lanes(&[]);
+    let mut lanes: Vec<Lane> = defaults().into_iter().map(Lane::new).collect();
     let mut phone = dsp::PhoneLine::new();
     let mut phone_on = true;
     let mut pcm = vec![0i16; 320];
@@ -77,20 +73,21 @@ async fn session(mut ws: WebSocket) {
                 if let Some(on) = cmd["phone"].as_bool() {
                     phone_on = on;
                 }
-                if let Some(thr) = cmd["thr"].as_array() {
-                    for (l, v) in lanes.iter().zip(thr) {
-                        if let Some(v) = v.as_f64() {
-                            l.thr.store((v as f32).to_bits(), Relaxed);
-                        }
-                    }
+                // A changed setting restarts that lane (its scores belong to one setup).
+                if let (Some(i), Ok(cfg)) = (cmd["set"].as_u64(), serde_json::from_value::<LaneCfg>(cmd["cfg"].clone()))
+                    && let Some(l) = lanes.get_mut(i as usize)
+                {
+                    *l = Lane::new(cfg);
                 }
                 if cmd["reset"].as_bool() == Some(true) {
-                    let thr: Vec<f32> = lanes.iter().map(Lane::threshold).collect();
-                    lanes = self::lanes(&thr);
+                    lanes = lanes.iter().map(|l| Lane::new(l.cfg.clone())).collect();
                     phone = dsp::PhoneLine::new();
                 }
+                if cmd["defaults"].as_bool() == Some(true) {
+                    lanes = defaults().into_iter().map(Lane::new).collect();
+                }
                 let stats: Vec<Value> = lanes.iter().map(Lane::stats_json).collect();
-                if ws.send(Message::Text(json!({"st": stats}).to_string().into())).await.is_err() {
+                if !reply(&mut ws, json!({"st": stats, "phone": phone_on})).await {
                     return;
                 }
             }
@@ -109,8 +106,7 @@ async fn session(mut ws: WebSocket) {
                     labels.push(label);
                 }
                 let stats: Vec<Value> = lanes.iter().map(Lane::stats_json).collect();
-                let reply = json!({"f": frames, "lab": labels, "ev": events, "st": stats});
-                if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                if !reply(&mut ws, json!({"f": frames, "lab": labels, "ev": events, "st": stats})).await {
                     return;
                 }
             }
@@ -125,7 +121,7 @@ async fn main() {
     let app = Router::new()
         .route("/", get(|| async { Html(include_str!("../index.html")) }))
         .route("/ws", get(|ws: WebSocketUpgrade| async { ws.on_upgrade(session).into_response() }));
-    let listener = tokio::net::TcpListener::bind(ADDR).await.expect("bind 127.0.0.1:8790");
+    let listener = tokio::net::TcpListener::bind(ADDR).await.expect("bind 127.0.0.1:8790 (is vadlab already running?)");
     println!("vadlab: open http://localhost:8790 in Chrome or Edge");
     axum::serve(listener, app).await.expect("serve");
 }

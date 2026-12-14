@@ -6,260 +6,581 @@
 <title>VAD Lab</title>
 <style>
   :root {
-    --bg: #f6f7f9; --card: #ffffff; --text: #1c2330; --muted: #637083; --line: #dfe3ea;
-    --prob: #2f6fdb; --thr: #9aa5b5; --real: #1f9d61; --false: #d6452f; --label: #7c4ddb;
+    --bg: #f4f6f9; --card: #ffffff; --text: #1b2230; --muted: #5f6b7d; --line: #dde2ea; --soft: #eef1f6;
+    --accent: #2f6fdb; --prob: #2f6fdb; --thr: #8a96a8; --level: #b8c0cc; --floor: #d98a1c;
+    --good: #1c9a5f; --bad: #d6452f; --warn: #b7791f; --label: #7c4ddb;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #12151b; --card: #1b2029; --text: #e6e9ef; --muted: #98a2b3; --line: #2c3340;
-      --prob: #6ea0ff; --thr: #5d6878; --real: #3fcf8e; --false: #ff6b55; --label: #a98bff;
+      --bg: #10141a; --card: #191e27; --text: #e6e9ef; --muted: #98a2b3; --line: #2b3240; --soft: #222835;
+      --accent: #5b8ff0; --prob: #6ea0ff; --thr: #6b7688; --level: #4a5362; --floor: #f0a640;
+      --good: #3fcf8e; --bad: #ff6b55; --warn: #e6b450; --label: #a98bff;
     }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  .sub { color: var(--muted); margin: 0 0 16px; }
-  .bar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; background: var(--card); border: 1px solid var(--line);
-         border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; }
-  button { font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); cursor: pointer; }
-  button.primary { background: var(--prob); border-color: var(--prob); color: #fff; }
-  button:disabled { opacity: .5; cursor: default; }
-  label.chk { display: flex; gap: 6px; align-items: center; cursor: pointer; }
-  .meter { width: 120px; height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
-  .meter > div { height: 100%; width: 0; background: var(--real); }
-  .talk { margin-left: auto; padding: 6px 12px; border-radius: 8px; border: 1px dashed var(--line); color: var(--muted); }
-  .talk.on { background: var(--label); color: #fff; border-style: solid; border-color: var(--label); }
-  .lane { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px 12px; margin-bottom: 12px; }
-  .lane-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 6px; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1120px; margin: 0 auto; padding: 20px 16px 48px; }
+  h1 { font-size: 22px; margin: 0; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  .sub { color: var(--muted); margin: 2px 0 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+  button, select, input[type=number] { font: inherit; color: var(--text); }
+  button { padding: 7px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  select, input[type=number] { padding: 4px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--soft); }
+  input[type=number] { width: 76px; }
+  label.chk { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  details > summary { cursor: pointer; font-weight: 600; }
+  .steps { margin: 8px 0 0; padding-left: 20px; }
+  .steps li { margin: 4px 0; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+  .tab { border-radius: 8px; padding: 7px 14px; border: 1px solid var(--line); background: var(--soft); cursor: pointer; }
+  .tab.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .hidden { display: none !important; }
+  .meter { width: 140px; height: 8px; background: var(--soft); border-radius: 4px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: var(--good); }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  #talk { padding: 9px 16px; border-radius: 10px; border: 2px dashed var(--line); color: var(--muted); user-select: none; cursor: pointer; min-width: 220px; text-align: center; }
+  #talk.on { background: var(--label); border: 2px solid var(--label); color: #fff; }
+  .progress { flex: 1 1 200px; height: 8px; background: var(--soft); border-radius: 4px; overflow: hidden; }
+  .progress > div { height: 100%; width: 0; background: var(--accent); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  td.num { font-variant-numeric: tabular-nums; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .b-best { background: var(--good); color: #fff; }
+  .b-miss { background: var(--bad); color: #fff; }
+  .b-none { background: var(--soft); color: var(--muted); }
+  .bad { color: var(--bad); font-weight: 600; }
+  .good { color: var(--good); font-weight: 600; }
+  .verdict { margin: 10px 0 0; }
+  .warn { color: var(--warn); margin: 6px 0 0; }
+  .lane-head { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline; margin-bottom: 8px; }
   .lane-head b { font-size: 15px; }
-  .lane-head input { width: 70px; font: inherit; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
-  canvas { width: 100%; height: 90px; display: block; border-radius: 6px; background: var(--bg); }
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 6px 14px; margin-top: 8px; }
-  .stat span { display: block; color: var(--muted); font-size: 12px; }
-  .stat b { font-variant-numeric: tabular-nums; }
-  .stat b.bad { color: var(--false); }
-  .legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--muted); font-size: 12px; margin: 0 0 12px; }
-  .sw { display: inline-block; width: 12px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
-  #log { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; max-height: 180px; overflow: auto;
-         font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
-  #err { color: var(--false); margin: 0 0 10px; }
+  .settings { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; margin-bottom: 8px; font-size: 13px; }
+  .settings label { display: inline-flex; gap: 6px; align-items: center; }
+  canvas { width: 100%; height: 96px; display: block; border-radius: 8px; background: var(--soft); }
+  .mini { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+  .mini b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+  .sw { display: inline-block; width: 14px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 5px; }
+  .dash { display: inline-block; width: 16px; border-top: 2px dashed; vertical-align: 3px; margin-right: 5px; }
+  #log { font: 12px/1.6 ui-monospace, Consolas, monospace; color: var(--muted); max-height: 220px; overflow: auto; margin-top: 8px; }
+  #err { color: var(--bad); font-weight: 600; margin: 0 0 10px; }
+  .glossary dt { font-weight: 600; margin-top: 8px; }
+  .glossary dd { margin: 2px 0 0; color: var(--muted); }
 </style>
 </head>
 <body>
 <main>
   <h1>VAD Lab</h1>
-  <p class="sub">Every lane hears the same mic audio, through the engine's own barge-in code, as if the agent were always talking.
-    <b>Hold Space while you really speak</b>; a pause without it is a false interruption.</p>
+  <p class="sub">Finds the setup that stops the agent for <b>real</b> interruptions but not for office noise. Every lane hears the
+    same audio and runs the engine's own barge-in code, as if the agent were always talking.</p>
   <p id="err"></p>
-  <div class="bar">
-    <button id="start" class="primary">Start mic</button>
-    <button id="stop" disabled>Stop</button>
-    <label class="chk" title="8 kHz mu-law, like a G.711 trunk through Asterisk"><input type="checkbox" id="phone" checked> Phone line</label>
-    <label class="chk" title="The browser's own noise suppression on the input, for all lanes (restarts the mic). Production can't use this."><input type="checkbox" id="bns"> Browser noise suppression</label>
-    <button id="reset">Reset scores</button>
-    <button id="save">Save WAV</button>
-    <div class="meter" title="mic level"><div id="lvl"></div></div>
-    <div id="talk" class="talk">Space: not speaking</div>
+
+  <details class="card" open>
+    <summary>How to test (5 minutes)</summary>
+    <ol class="steps">
+      <li><b>Start the mic</b>, then just work for 2–3 minutes: typing, colleagues talking, AC. Don't speak. Every stop now is a false one.</li>
+      <li><b>Interrupt the "agent" about 20 times:</b> hold <b>Space</b> (or the purple button) <i>while</i> you speak, let go when you stop.
+        Mix short words ("haan", "nahi", "ruko"), full sentences, and some <b>soft</b> speech. Speak close to the mic, like on a phone.</li>
+      <li><b>Read the scoreboard.</b> The best setup catches <b>every</b> real interruption with the <b>fewest</b> false stops.
+        Click <b>Save session</b> to keep the audio and your Space marks; <b>Replay</b> runs the same audio again after you change a setting.</li>
+    </ol>
+  </details>
+
+  <div class="card">
+    <div class="tabs">
+      <div class="tab on" data-tab="live">Live mic</div>
+      <div class="tab" data-tab="replay">Replay a recording</div>
+    </div>
+    <div id="pane-live" class="row">
+      <button id="start" class="primary">Start mic</button>
+      <button id="stop" disabled>Stop</button>
+      <div class="meter" title="Mic level"><div id="lvl"></div></div>
+      <span id="lvlText" class="muted small">-- dBFS</span>
+    </div>
+    <div id="pane-replay" class="row hidden">
+      <input type="file" id="file" accept=".wav,audio/*">
+      <label>Speed <select id="speed"><option value="fast">Fast: scores only</option><option value="live">Real time: hear it, watch it</option></select></label>
+      <button id="run" class="primary" disabled>Replay</button>
+      <button id="halt" disabled>Stop</button>
+      <div class="progress"><div id="prog"></div></div>
+      <span id="fileInfo" class="muted small">Pick a session you saved here, or any 16 kHz call recording.</span>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <div id="talk" title="Hold while you really speak">Hold <b>Space</b> while you really speak</div>
+      <label class="chk" title="Makes the mic sound like a phone call (8 kHz, G.711). Turn OFF for call recordings: they already are phone audio."><input type="checkbox" id="phone" checked> Phone-line sound</label>
+      <button id="reset">Reset scores</button>
+      <button id="defaults">Default lanes</button>
+      <button id="save">Save session</button>
+    </div>
   </div>
+
+  <div class="card">
+    <h2>Scoreboard</h2>
+    <table>
+      <thead><tr>
+        <th>Setup</th>
+        <th title="Of your Space presses, how many made the agent stop. Must be all of them.">Real interruptions caught</th>
+        <th title="Stops with no Space held, per minute. Lower is better.">False stops / min</th>
+        <th title="Total silence caused by false stops.">Dead air</th>
+        <th title="False stops that lasted the full 10 seconds.">Stuck 10 s</th>
+        <th title="Share of the audio that would be sent to Sarvam (its bill).">Sent to STT</th>
+        <th></th>
+      </tr></thead>
+      <tbody id="board"></tbody>
+    </table>
+    <p class="verdict" id="verdict"></p>
+    <div id="warnings"></div>
+  </div>
+
   <div class="legend">
-    <span><i class="sw" style="background:var(--prob)"></i>speech probability</span>
-    <span><i class="sw" style="background:var(--thr)"></i>threshold</span>
-    <span><i class="sw" style="background:var(--real);opacity:.35"></i>paused, real (Space)</span>
-    <span><i class="sw" style="background:var(--false);opacity:.35"></i>paused, FALSE</span>
-    <span><i class="sw" style="background:var(--label)"></i>you held Space</span>
+    <span><i class="sw" style="background:var(--prob)"></i>speech probability (0 to 1)</span>
+    <span><i class="dash" style="border-color:var(--thr)"></i>sensitivity threshold</span>
+    <span><i class="sw" style="background:var(--level)"></i>loudness</span>
+    <span><i class="dash" style="border-color:var(--floor)"></i>loudness floor</span>
+    <span><i class="sw" style="background:var(--good);opacity:.4"></i>stopped, real</span>
+    <span><i class="sw" style="background:var(--bad);opacity:.4"></i>stopped, FALSE</span>
+    <span><i class="sw" style="background:var(--label)"></i>Space held</span>
   </div>
   <div id="lanes"></div>
-  <div id="log">Pause and resume events appear here.</div>
+
+  <details class="card">
+    <summary>What the settings mean</summary>
+    <dl class="glossary">
+      <dt>Model</dt><dd>The speech detector. Earshot 2.0 is in production since Dec 9; Earshot 1.2 was before; TinySilero is a pure-Rust Silero VAD.</dd>
+      <dt>Sensitivity threshold</dt><dd>How sure the model must be (0 to 1) that a sound is speech. Higher = fewer false stops, but soft speech may be missed. Silero is usually run near 0.5.</dd>
+      <dt>Loudness floor</dt><dd>Sound quieter than this (in dBFS) never counts as speech. A caller's own voice is loud on the handset; colleagues in the background are quieter. Watch the grey loudness line while you speak and while others talk, and set the floor between the two.</dd>
+      <dt>Wait before stopping</dt><dd>How long speech must last before the agent stops. Production waits 200 ms. Longer ignores clicks and coughs, but the agent stops a little later.</dd>
+      <dt>Noise removal (RNNoise)</dt><dd>Cleans steady noise (fans, hum) before the model. It keeps voices, so it does not help with colleagues talking.</dd>
+      <dt>Changing a setting</dt><dd>Restarts that lane's scores, so each score belongs to one setup. Use Replay to compare setups on exactly the same audio.</dd>
+    </dl>
+  </details>
+
+  <details class="card">
+    <summary>Event log</summary>
+    <div id="log">Stops and resumes appear here.</div>
+  </details>
 </main>
 <script>
-const SECONDS = 15, FPS = 50, N = SECONDS * FPS, BATCH = 5;
+const SECONDS = 15, N = SECONDS * 50, LIVE_BATCH = 5, FAST_BATCH = 50;
+const MODEL_DEFAULT_THR = {e12: 0.65, e20: 0.65, silero: 0.5};
 const $ = id => document.getElementById(id);
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
-let ws, ctx, stream, node, label = false, pending = [], acc = new Int16Array(320), accN = 0, recorded = [];
-let lanes = [];          // {el, canvas, p[], paused[] (0 no, 1 real, 2 false), real, thr}
-let labels = new Array(N).fill(false), head = 0, drawQueued = false;
+let ws, waiters = [];
+let mic = null;                 // {stream, ctx}
+let replay = null;              // {abort, ctx}
+let loaded = null;              // {samples: Int16Array, labels: Uint8Array|null, name}
+let spaceDown = false, pending = [], acc = new Int16Array(320), accN = 0;
+let rec = [], recLabels = [];   // the live session, for Save
+let lanes = [], cfgs = [];
+let labels = new Uint8Array(N), head = 0, drawQueued = false, lastStats = [];
 
-function laneEl(i, st) {
-  const el = document.createElement('div');
-  el.className = 'lane';
-  el.innerHTML = `<div class="lane-head"><b></b><label>threshold <input type="number" min="0.05" max="0.99" step="0.05"></label></div>
-    <canvas></canvas><div class="stats"></div>`;
-  el.querySelector('b').textContent = st.name;
-  const inp = el.querySelector('input');
-  inp.value = st.threshold.toFixed(2);
-  inp.addEventListener('change', () => {
-    lanes[i].thr = +inp.value;
-    send({thr: lanes.map(l => l.thr)});
-  });
-  $('lanes').appendChild(el);
-  return {el, canvas: el.querySelector('canvas'), stats: el.querySelector('.stats'), p: new Float32Array(N),
-          paused: new Uint8Array(N), real: false, thr: st.threshold};
-}
-
+// ---------------------------------------------------------------- server ---
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 
 function connect() {
   return new Promise((resolve, reject) => {
     ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.binaryType = 'arraybuffer';
     ws.onopen = () => { send({phone: $('phone').checked}); resolve(); };
-    ws.onerror = () => reject(new Error('Cannot reach the vadlab server. Is `cargo run --release` running?'));
+    ws.onerror = () => reject(new Error('Cannot reach the vadlab server. Run `cargo run --release` in tools/vadlab, then reload.'));
+    ws.onclose = () => { $('err').textContent = 'Lost the vadlab server. Restart it and reload this page.'; };
     ws.onmessage = e => onReply(JSON.parse(e.data));
   });
 }
 
+// Waits for the server's reply to the frames just sent (replay flow control).
+function sendFrames(buf) { return new Promise(r => { waiters.push(r); ws.send(buf); }); }
+
 function onReply(m) {
-  if (m.st && !lanes.length) m.st.forEach((s, i) => lanes.push(laneEl(i, s)));
+  if (m.st) {
+    if (!lanes.length || lanes.length !== m.st.length) buildLanes(m.st);
+    // Only when a lane's settings really changed, so a field being edited isn't overwritten.
+    m.st.forEach((s, i) => { if (JSON.stringify(s.cfg) !== JSON.stringify(cfgs[i])) syncCfg(i, s.cfg); });
+    lastStats = m.st;
+  }
   for (const ev of m.ev || []) {
     const l = lanes[ev.lane];
     if (ev.kind === 'pause') l.real = ev.real;
     log(ev.kind === 'pause'
-      ? `${l.el.querySelector('b').textContent}: PAUSE ${ev.real ? '(real, Space held)' : '(FALSE)'}`
-      : `${l.el.querySelector('b').textContent}: resume after ${(ev.ms / 1000).toFixed(1)} s${ev.capped ? ' (10 s cap)' : ''}`);
+      ? `${cfgs[ev.lane].name}: STOP ${ev.real ? '(real, Space held)' : '(FALSE)'}`
+      : `${cfgs[ev.lane].name}: resumed after ${(ev.ms / 1000).toFixed(1)} s${ev.capped ? ' (stuck the full 10 s)' : ''}`);
   }
   (m.f || []).forEach((row, k) => {
-    labels[head] = m.lab[k];
-    row.forEach(([p, , paused], i) => { lanes[i].p[head] = p; lanes[i].paused[head] = paused ? (lanes[i].real ? 1 : 2) : 0; });
+    labels[head] = m.lab[k] ? 1 : 0;
+    row.forEach(([p, db, paused], i) => {
+      const l = lanes[i];
+      l.p[head] = p; l.db[head] = db; l.paused[head] = paused ? (l.real ? 1 : 2) : 0;
+    });
     head = (head + 1) % N;
   });
-  (m.st || []).forEach((s, i) => lanes[i] && renderStats(lanes[i], s));
+  if (m.f && waiters.length) waiters.shift()();
+  renderBoard();
+  lanes.forEach((l, i) => renderMini(l, lastStats[i]));
   if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); }
 }
 
-function renderStats(l, s) {
-  const items = [
-    ['False pauses', s.false_pauses, s.false_pauses > 0],
-    ['False / minute', s.false_per_min.toFixed(1), s.false_per_min > 1],
-    ['False dead air', s.false_dead_air_s.toFixed(1) + ' s', s.false_dead_air_s > 3],
-    ['Longest pause', (s.longest_ms / 1000).toFixed(1) + ' s', s.longest_ms >= 3000],
-    ['Hit 10 s cap', s.capped, s.capped > 0],
-    ['Real speech caught', `${s.caught} / ${s.presses}`, s.caught < s.presses],
-    ['Speech hops', s.speech_pct.toFixed(0) + '%', false],
-    ['Sent to STT', s.gate_pct.toFixed(0) + '%', false],
-    ['Minutes', s.minutes.toFixed(1), false],
-  ];
-  l.stats.innerHTML = items.map(([k, v, bad]) => `<div class="stat"><span>${k}</span><b class="${bad ? 'bad' : ''}">${v}</b></div>`).join('');
+// ----------------------------------------------------------------- lanes ---
+function buildLanes(st) {
+  $('lanes').innerHTML = '';
+  lanes = st.map((s, i) => {
+    const el = document.createElement('div');
+    el.className = 'card';
+    el.innerHTML = `
+      <div class="lane-head"><b></b><span class="muted small">Changing a setting restarts this lane's scores.</span></div>
+      <div class="settings">
+        <label>Model <select data-k="model"><option value="e12">Earshot 1.2</option><option value="e20">Earshot 2.0</option><option value="silero">TinySilero</option></select></label>
+        <label title="0 to 1: how sure the model must be">Sensitivity threshold <input type="number" data-k="thr" min="0.05" max="0.99" step="0.05"></label>
+        <label title="Quieter sound never counts as speech"><input type="checkbox" data-k="floorOn"> Loudness floor <input type="number" data-k="floor_db" min="-80" max="-5" step="1"> dBFS</label>
+        <label>Wait before stopping <select data-k="min_ms">${[100,150,200,250,300,400,500,600].map(v => `<option value="${v}">${v} ms</option>`).join('')}</select></label>
+        <label class="chk"><input type="checkbox" data-k="rnnoise"> Noise removal (RNNoise)</label>
+      </div>
+      <canvas></canvas>
+      <div class="mini"></div>`;
+    $('lanes').appendChild(el);
+    const lane = {el, canvas: el.querySelector('canvas'), mini: el.querySelector('.mini'),
+      p: new Float32Array(N), db: new Float32Array(N).fill(-100), paused: new Uint8Array(N), real: false};
+    el.querySelectorAll('[data-k]').forEach(inp => inp.addEventListener('change', () => onSetting(i, inp)));
+    return lane;
+  });
+  cfgs = [];
+  st.forEach((s, i) => syncCfg(i, s.cfg));
 }
 
-function draw() {
-  drawQueued = false;
-  const colors = {prob: css('--prob'), thr: css('--thr'), real: css('--real'), fals: css('--false'), label: css('--label')};
-  for (const l of lanes) {
-    const c = l.canvas, dpr = devicePixelRatio || 1;
-    const W = c.clientWidth, H = c.clientHeight;
-    if (c.width !== W * dpr) { c.width = W * dpr; c.height = H * dpr; }
-    const g = c.getContext('2d');
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, W, H);
-    const x = i => (i / (N - 1)) * W, top = 8, h = H - top - 2;
-    for (let i = 0; i < N; i++) {
-      const j = (head + i) % N;
-      if (l.paused[j]) { g.fillStyle = l.paused[j] === 1 ? colors.real : colors.fals; g.globalAlpha = .28; g.fillRect(x(i), top, W / N + 1, h); }
-      if (labels[j]) { g.fillStyle = colors.label; g.globalAlpha = 1; g.fillRect(x(i), 0, W / N + 1, 5); }
-    }
-    g.globalAlpha = 1;
-    g.strokeStyle = colors.thr; g.setLineDash([4, 4]); g.beginPath();
-    const ty = top + h * (1 - l.thr); g.moveTo(0, ty); g.lineTo(W, ty); g.stroke(); g.setLineDash([]);
-    g.strokeStyle = colors.prob; g.lineWidth = 1.5; g.beginPath();
-    for (let i = 0; i < N; i++) { const y = top + h * (1 - l.p[(head + i) % N]); i ? g.lineTo(x(i), y) : g.moveTo(x(i), y); }
-    g.stroke();
+function syncCfg(i, cfg) {
+  cfgs[i] = {...cfg};
+  const el = lanes[i].el, q = k => el.querySelector(`[data-k="${k}"]`);
+  el.querySelector('b').textContent = cfg.name;
+  q('model').value = cfg.model;
+  q('thr').value = (+cfg.thr).toFixed(2);
+  q('floorOn').checked = cfg.floor_db !== null && cfg.floor_db !== undefined;
+  q('floor_db').value = q('floorOn').checked ? Math.round(cfg.floor_db) : (q('floor_db').value || -40);
+  q('floor_db').disabled = !q('floorOn').checked;
+  q('min_ms').value = String(cfg.min_ms);
+  q('rnnoise').checked = cfg.rnnoise;
+}
+
+function onSetting(i, inp) {
+  const el = lanes[i].el, q = k => el.querySelector(`[data-k="${k}"]`);
+  const cfg = {...cfgs[i]};
+  if (inp.dataset.k === 'model') { cfg.model = inp.value; cfg.thr = MODEL_DEFAULT_THR[inp.value]; }
+  else cfg.thr = Math.min(0.99, Math.max(0.01, +q('thr').value || cfg.thr));
+  cfg.floor_db = q('floorOn').checked ? Math.min(-1, Math.max(-90, +q('floor_db').value || -40)) : null;
+  cfg.min_ms = +q('min_ms').value;
+  cfg.rnnoise = q('rnnoise').checked;
+  cfg.name = customName(cfg, cfgs[i].name);
+  lanes[i].p.fill(0); lanes[i].db.fill(-100); lanes[i].paused.fill(0);
+  send({set: i, cfg});
+  log(`${cfg.name}: settings changed, scores restarted`);
+}
+
+function customName(cfg, old) {
+  const m = {e12: 'Earshot 1.2', e20: 'Earshot 2.0', silero: 'TinySilero'}[cfg.model];
+  const parts = [`${m} @ ${(+cfg.thr).toFixed(2)}`];
+  if (cfg.floor_db !== null) parts.push(`floor ${cfg.floor_db} dBFS`);
+  if (cfg.min_ms !== 200) parts.push(`wait ${cfg.min_ms} ms`);
+  if (cfg.rnnoise) parts.push('RNNoise');
+  return parts.join(', ');
+}
+
+// ------------------------------------------------------------ scoreboard ---
+function renderBoard() {
+  if (!lastStats.length) return;
+  const presses = Math.max(...lastStats.map(s => s.presses));
+  const minutes = Math.max(...lastStats.map(s => s.minutes));
+  const uneven = lastStats.some(s => s.minutes < minutes - 0.05);
+  const eligible = lastStats.map(s => s.presses === 0 || s.caught === s.presses);
+  let best = -1;
+  lastStats.forEach((s, i) => {
+    if (!eligible[i] || s.minutes < 0.2) return;
+    const b = lastStats[best];
+    if (best < 0 || s.false_per_min < b.false_per_min - 1e-9 || (Math.abs(s.false_per_min - b.false_per_min) < 1e-9 && s.gate_pct < b.gate_pct)) best = i;
+  });
+  $('board').innerHTML = lastStats.map((s, i) => {
+    const caught = s.presses ? `<span class="${s.caught === s.presses ? 'good' : 'bad'}">${s.caught} / ${s.presses}</span>` : '<span class="muted">not tested</span>';
+    const badge = i === best ? '<span class="badge b-best">Best so far</span>'
+      : (!eligible[i] ? '<span class="badge b-miss">Misses real speech</span>' : '');
+    return `<tr><td>${esc(cfgs[i].name)}</td><td class="num">${caught}</td>
+      <td class="num ${s.false_per_min > 1 ? 'bad' : ''}">${s.false_per_min.toFixed(1)} <span class="muted small">(${s.false_pauses})</span></td>
+      <td class="num">${s.false_dead_air_s.toFixed(0)} s</td>
+      <td class="num ${s.capped ? 'bad' : ''}">${s.capped}</td>
+      <td class="num">${s.gate_pct.toFixed(0)}%</td><td>${badge}</td></tr>`;
+  }).join('');
+
+  const w = [];
+  if (uneven) w.push('Some lanes were changed during this test, so they heard less of it. For a fair comparison press Reset scores, or Replay the saved session.');
+  if (minutes < 3) w.push(`Tested ${minutes.toFixed(1)} min so far: test at least 3 minutes.`);
+  if (presses === 0) w.push('No real interruptions yet: hold Space while you speak, or no setup can be judged on missed speech.');
+  else if (presses < 20) w.push(`Only ${presses} real interruption${presses === 1 ? '' : 's'} tested: aim for 20 or more (include soft speech) for a fair result.`);
+  $('warnings').innerHTML = w.map(t => `<p class="warn">${t}</p>`).join('');
+  if (best >= 0) {
+    const s = lastStats[best];
+    $('verdict').innerHTML = `<b>Best so far: ${esc(cfgs[best].name)}</b> — ` +
+      (s.presses ? `caught all ${s.presses} real interruptions` : 'real interruptions not tested yet') +
+      ` with ${s.false_per_min.toFixed(1)} false stops per minute (${s.false_dead_air_s.toFixed(0)} s of dead air).`;
+  } else {
+    $('verdict').textContent = minutes === 0 ? 'Start the mic or replay a recording to see results.'
+      : minutes < 0.2 ? 'Too little audio to pick a winner yet.'
+      : 'Every setup missed at least one real interruption: lower a threshold or a floor.';
   }
 }
 
+function renderMini(l, s) {
+  if (!s) return;
+  l.mini.innerHTML = `Stops <b>${s.pauses}</b> · false <b>${s.false_pauses}</b> · longest stop <b>${(s.longest_ms / 1000).toFixed(1)} s</b> ·
+    heard as speech <b>${s.speech_pct.toFixed(0)}%</b> · minutes <b>${s.minutes.toFixed(1)}</b>`;
+}
+
+function esc(t) { return String(t).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c])); }
+
+// ----------------------------------------------------------------- chart ---
+function draw() {
+  drawQueued = false;
+  const col = {prob: css('--prob'), thr: css('--thr'), level: css('--level'), floor: css('--floor'), good: css('--good'), bad: css('--bad'), label: css('--label')};
+  lanes.forEach((l, li) => {
+    const c = l.canvas, dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+    if (c.width !== Math.round(W * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+    const g = c.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+    const top = 8, h = H - top - 3, bw = W / N + 1, x = i => (i / (N - 1)) * W;
+    const yp = p => top + h * (1 - p), yd = db => top + h * (1 - (Math.max(-70, Math.min(0, db)) + 70) / 70);
+    for (let i = 0; i < N; i++) {
+      const j = (head + i) % N;
+      if (l.paused[j]) { g.globalAlpha = .3; g.fillStyle = l.paused[j] === 1 ? col.good : col.bad; g.fillRect(x(i), top, bw, h); }
+      if (labels[j]) { g.globalAlpha = 1; g.fillStyle = col.label; g.fillRect(x(i), 0, bw, 5); }
+    }
+    g.globalAlpha = 1;
+    // loudness (grey area) and the floor
+    g.fillStyle = col.level; g.globalAlpha = .55; g.beginPath(); g.moveTo(0, top + h);
+    for (let i = 0; i < N; i++) g.lineTo(x(i), yd(l.db[(head + i) % N]));
+    g.lineTo(W, top + h); g.closePath(); g.fill(); g.globalAlpha = 1;
+    const cfg = cfgs[li];
+    g.lineWidth = 1.5; g.setLineDash([5, 4]);
+    if (cfg && cfg.floor_db !== null) { g.strokeStyle = col.floor; g.beginPath(); g.moveTo(0, yd(cfg.floor_db)); g.lineTo(W, yd(cfg.floor_db)); g.stroke(); }
+    if (cfg) { g.strokeStyle = col.thr; g.beginPath(); g.moveTo(0, yp(cfg.thr)); g.lineTo(W, yp(cfg.thr)); g.stroke(); }
+    g.setLineDash([]);
+    g.strokeStyle = col.prob; g.beginPath();
+    for (let i = 0; i < N; i++) { const y = yp(l.p[(head + i) % N]); i ? g.lineTo(x(i), y) : g.moveTo(x(i), y); }
+    g.stroke();
+  });
+}
+
+function clearCharts() { labels.fill(0); lanes.forEach(l => { l.p.fill(0); l.db.fill(-100); l.paused.fill(0); l.real = false; }); }
+
 function log(text) {
-  const t = new Date().toLocaleTimeString();
   const box = $('log');
   if (box.dataset.started !== '1') { box.textContent = ''; box.dataset.started = '1'; }
   const line = document.createElement('div');
-  line.textContent = `${t}  ${text}`;
+  line.textContent = `${new Date().toLocaleTimeString()}  ${text}`;
   box.prepend(line);
-  while (box.childNodes.length > 200) box.lastChild.remove();
+  while (box.childNodes.length > 300) box.lastChild.remove();
 }
 
+// -------------------------------------------------------------- live mic ---
 const WORKLET = `class Tap extends AudioWorkletProcessor {
   process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage(ch.slice(0)); return true; }
 }
 registerProcessor('tap', Tap);`;
 
-async function start() {
+async function startMic() {
   $('err').textContent = '';
   try {
-    if (!ws || ws.readyState !== 1) await connect();
-    stream = await navigator.mediaDevices.getUserMedia({audio: {
-      channelCount: 1, echoCancellation: false, autoGainControl: false, noiseSuppression: $('bns').checked}});
-    ctx = new AudioContext({sampleRate: 16000});
+    stopReplay();
+    const stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: false, autoGainControl: false, noiseSuppression: false}});
+    const ctx = new AudioContext({sampleRate: 16000});
     await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], {type: 'application/javascript'})));
-    node = new AudioWorkletNode(ctx, 'tap');
-    node.port.onmessage = e => onSamples(e.data);
+    const node = new AudioWorkletNode(ctx, 'tap');
+    node.port.onmessage = e => onMicSamples(e.data);
     ctx.createMediaStreamSource(stream).connect(node);
+    mic = {stream, ctx};
     $('start').disabled = true; $('stop').disabled = false;
   } catch (e) {
     $('err').textContent = (e && e.message) || String(e);
-    stop();
+    stopMic();
   }
 }
 
-function stop() {
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  if (ctx) ctx.close();
-  stream = ctx = node = null; accN = 0; pending = [];
-  $('start').disabled = false; $('stop').disabled = true; $('lvl').style.width = '0';
+function stopMic() {
+  if (mic) { mic.stream.getTracks().forEach(t => t.stop()); mic.ctx.close(); }
+  mic = null; accN = 0; pending = [];
+  $('start').disabled = false; $('stop').disabled = true; $('lvl').style.width = '0'; $('lvlText').textContent = '-- dBFS';
 }
 
-function onSamples(f32) {
+function onMicSamples(f32) {
   let peak = 0;
   for (let i = 0; i < f32.length; i++) {
     const s = Math.max(-1, Math.min(1, f32[i]));
     peak = Math.max(peak, Math.abs(s));
     acc[accN++] = s < 0 ? s * 32768 : s * 32767;
     if (accN === 320) {
-      const frame = new Uint8Array(641);
-      frame[0] = label ? 1 : 0;
-      frame.set(new Uint8Array(acc.buffer.slice(0)), 1);
-      recorded.push(acc.slice(0));
-      pending.push(frame); accN = 0;
-      if (pending.length >= BATCH) {
-        const out = new Uint8Array(641 * pending.length);
-        pending.forEach((p, k) => out.set(p, k * 641));
-        if (ws && ws.readyState === 1) ws.send(out);
-        pending = [];
-      }
+      const pcm = acc.slice(0);
+      rec.push(pcm); recLabels.push(spaceDown ? 1 : 0);
+      pending.push(wireFrame(pcm, spaceDown)); accN = 0;
+      if (pending.length >= LIVE_BATCH && ws && ws.readyState === 1) { ws.send(concat(pending)); pending = []; }
+      $('lvlText').textContent = `${dbfs(pcm).toFixed(0)} dBFS`;
     }
   }
   $('lvl').style.width = Math.min(100, peak * 140) + '%';
 }
 
-function saveWav() {
-  const n = recorded.reduce((a, f) => a + f.length, 0);
-  const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+function wireFrame(pcm, label) {
+  const f = new Uint8Array(641);
+  f[0] = label ? 1 : 0;
+  f.set(new Uint8Array(pcm.buffer, pcm.byteOffset, 640), 1);
+  return f;
+}
+function concat(frames) { const out = new Uint8Array(641 * frames.length); frames.forEach((p, k) => out.set(p, k * 641)); return out.buffer; }
+function dbfs(pcm) { let s = 0; for (const v of pcm) s += v * v; const r = Math.sqrt(s / pcm.length) / 32768; return r > 0 ? Math.max(-100, 20 * Math.log10(r)) : -100; }
+
+// ---------------------------------------------------------------- replay ---
+async function loadFile(file) {
+  const buf = await file.arrayBuffer();
+  let parsed = parseWav(buf);
+  if (!parsed.samples) {
+    const ctx = new AudioContext({sampleRate: 16000});
+    const audio = await ctx.decodeAudioData(buf.slice(0));
+    ctx.close();
+    const ch = audio.getChannelData(0), s = new Int16Array(ch.length);
+    for (let i = 0; i < ch.length; i++) { const v = Math.max(-1, Math.min(1, ch[i])); s[i] = v < 0 ? v * 32768 : v * 32767; }
+    parsed.samples = s;
+  }
+  const frames = Math.floor(parsed.samples.length / 320);
+  loaded = {samples: parsed.samples, labels: parsed.labels && parsed.labels.length >= frames ? parsed.labels : null, name: file.name, frames};
+  $('fileInfo').textContent = `${file.name}: ${(frames / 50 / 60).toFixed(1)} min, ` +
+    (loaded.labels ? `${countPresses(loaded.labels)} Space marks saved with it.` : 'no Space marks (every stop counts as false; in Real time you can mark with Space).');
+  $('run').disabled = false;
+}
+
+// Reads 16 kHz mono PCM16 directly (exact samples) and the lab's own "vlab" chunk of Space marks, one byte per frame.
+function parseWav(buf) {
+  const v = new DataView(buf), out = {samples: null, labels: null};
+  if (buf.byteLength < 12 || v.getUint32(0, false) !== 0x52494646 || v.getUint32(8, false) !== 0x57415645) return out;
+  let i = 12, pcm16k = false;
+  while (i + 8 <= buf.byteLength) {
+    const id = String.fromCharCode(v.getUint8(i), v.getUint8(i + 1), v.getUint8(i + 2), v.getUint8(i + 3));
+    const n = v.getUint32(i + 4, true), body = i + 8, end = Math.min(body + n, buf.byteLength);
+    if (id === 'fmt ') pcm16k = v.getUint16(body, true) === 1 && v.getUint16(body + 2, true) === 1 && v.getUint32(body + 4, true) === 16000 && v.getUint16(body + 14, true) === 16;
+    else if (id === 'data' && pcm16k) out.samples = new Int16Array(buf.slice(body, body + ((end - body) & ~1)));
+    else if (id === 'vlab') out.labels = new Uint8Array(buf.slice(body, end));
+    i = body + n + (n & 1);
+  }
+  return out;
+}
+
+function countPresses(l) { let n = 0; for (let i = 0; i < l.length; i++) if (l[i] && !(i && l[i - 1])) n++; return n; }
+
+async function runReplay() {
+  if (!loaded) return;
+  stopMic(); stopReplay();
+  $('err').textContent = '';
+  const state = {aborted: false, ctx: null};
+  replay = state;
+  $('run').disabled = true; $('halt').disabled = false;
+  clearCharts();
+  send({reset: true});
+  log(`replaying ${loaded.name}`);
+  const {samples, frames} = loaded;
+  const frameAt = i => wireFrame(samples.subarray(i * 320, i * 320 + 320).slice(0), loaded.labels ? loaded.labels[i] : (state.ctx ? spaceDown : false));
+  try {
+    if ($('speed').value === 'fast') {
+      for (let i = 0; i < frames && !state.aborted; i += FAST_BATCH) {
+        const batch = [];
+        for (let k = i; k < Math.min(frames, i + FAST_BATCH); k++) batch.push(frameAt(k));
+        await sendFrames(concat(batch));
+        $('prog').style.width = `${(100 * Math.min(frames, i + FAST_BATCH)) / frames}%`;
+      }
+    } else {
+      const ctx = new AudioContext();
+      state.ctx = ctx;
+      const ab = ctx.createBuffer(1, samples.length, 16000), ch = ab.getChannelData(0);
+      for (let i = 0; i < samples.length; i++) ch[i] = samples[i] / 32768;
+      const src = ctx.createBufferSource();
+      src.buffer = ab; src.connect(ctx.destination);
+      const t0 = ctx.currentTime + 0.1;
+      src.start(t0);
+      let sent = 0;
+      while (sent < frames && !state.aborted) {
+        await new Promise(r => setTimeout(r, 50));
+        const due = Math.min(frames, Math.floor((ctx.currentTime - t0) / 0.02));
+        if (due > sent) {
+          const batch = [];
+          for (; sent < due; sent++) batch.push(frameAt(sent));
+          await sendFrames(concat(batch));
+          $('prog').style.width = `${(100 * sent) / frames}%`;
+        }
+      }
+    }
+    if (!state.aborted) log(`replay finished: ${loaded.name}`);
+  } finally {
+    if (state.ctx) state.ctx.close();
+    if (replay === state) replay = null;
+    $('run').disabled = !loaded; $('halt').disabled = true;
+  }
+}
+
+function stopReplay() { if (replay) replay.aborted = true; }
+
+// ------------------------------------------------------------------ save ---
+function saveSession() {
+  const frames = rec.length;
+  if (!frames) { $('err').textContent = 'Nothing recorded yet: Save keeps the live mic session.'; return; }
+  const n = frames * 320, lab = frames, pad = lab & 1;
+  const buf = new ArrayBuffer(44 + n * 2 + 8 + lab + pad), v = new DataView(buf);
   const str = (o, s) => [...s].forEach((ch, i) => v.setUint8(o + i, ch.charCodeAt(0)));
-  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+  str(0, 'RIFF'); v.setUint32(4, buf.byteLength - 8, true); str(8, 'WAVE'); str(12, 'fmt ');
   v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true);
   v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
   let o = 44;
-  for (const f of recorded) for (let i = 0; i < f.length; i++, o += 2) v.setInt16(o, f[i], true);
+  for (const f of rec) for (let i = 0; i < f.length; i++, o += 2) v.setInt16(o, f[i], true);
+  str(o, 'vlab'); v.setUint32(o + 4, lab, true); o += 8;
+  recLabels.forEach((b, i) => v.setUint8(o + i, b));
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([buf], {type: 'audio/wav'}));
-  a.download = `vadlab-${new Date().toISOString().replace(/[:.]/g, '-')}.wav`;
+  a.download = `vadlab-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.wav`;
   a.click();
+  log(`saved ${(frames / 50 / 60).toFixed(1)} min with ${countPresses(recLabels)} Space marks`);
 }
 
-function setLabel(on) {
-  label = on;
+// ------------------------------------------------------------------ wire ---
+function setSpace(on) {
+  spaceDown = on;
   $('talk').classList.toggle('on', on);
-  $('talk').textContent = on ? 'Space: SPEAKING' : 'Space: not speaking';
+  $('talk').innerHTML = on ? 'SPEAKING (real interruption)' : 'Hold <b>Space</b> while you really speak';
 }
 
-$('start').onclick = start;
-$('stop').onclick = stop;
-$('reset').onclick = () => { send({reset: true}); recorded = []; labels.fill(false); lanes.forEach(l => { l.p.fill(0); l.paused.fill(0); }); log('scores reset'); };
-$('save').onclick = saveWav;
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === t));
+  $('pane-live').classList.toggle('hidden', t.dataset.tab !== 'live');
+  $('pane-replay').classList.toggle('hidden', t.dataset.tab !== 'replay');
+});
+$('start').onclick = startMic;
+$('stop').onclick = stopMic;
+$('file').onchange = e => e.target.files[0] && loadFile(e.target.files[0]).catch(err => $('err').textContent = `Could not read that file: ${err.message}`);
+$('run').onclick = runReplay;
+$('halt').onclick = stopReplay;
 $('phone').onchange = () => send({phone: $('phone').checked});
-$('bns').onchange = () => { if (stream) { stop(); start(); } };
-addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat && e.target.tagName !== 'INPUT') { e.preventDefault(); setLabel(true); } });
-addEventListener('keyup', e => { if (e.code === 'Space') { e.preventDefault(); setLabel(false); } });
-addEventListener('blur', () => setLabel(false));
+$('reset').onclick = () => { send({reset: true}); rec = []; recLabels = []; clearCharts(); log('scores reset'); };
+$('defaults').onclick = () => { send({defaults: true}); clearCharts(); log('default lanes restored, scores reset'); };
+$('save').onclick = saveSession;
+const talk = $('talk');
+talk.addEventListener('pointerdown', e => { e.preventDefault(); talk.setPointerCapture(e.pointerId); setSpace(true); });
+talk.addEventListener('pointerup', () => setSpace(false));
+talk.addEventListener('pointercancel', () => setSpace(false));
+addEventListener('keydown', e => {
+  // Space never clicks a focused button or ticks a checkbox here; only typing in a number field or a list keeps it.
+  if (e.code === 'Space' && !e.target.matches('input[type=number], select')) { e.preventDefault(); if (!e.repeat) setSpace(true); }
+});
+addEventListener('keyup', e => { if (e.code === 'Space' && !e.target.matches('input[type=number], select')) { e.preventDefault(); setSpace(false); } });
+addEventListener('blur', () => setSpace(false));
+addEventListener('resize', () => requestAnimationFrame(draw));
 connect().then(() => send({})).catch(e => $('err').textContent = e.message);
 </script>
 </body>
