@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VAD Lab</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1c2330; --muted: #637083; --line: #dfe3ea;
+    --prob: #2f6fdb; --thr: #9aa5b5; --real: #1f9d61; --false: #d6452f; --label: #7c4ddb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1b2029; --text: #e6e9ef; --muted: #98a2b3; --line: #2c3340;
+      --prob: #6ea0ff; --thr: #5d6878; --real: #3fcf8e; --false: #ff6b55; --label: #a98bff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 16px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; background: var(--card); border: 1px solid var(--line);
+         border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; }
+  button { font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--prob); border-color: var(--prob); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  label.chk { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  .meter { width: 120px; height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: var(--real); }
+  .talk { margin-left: auto; padding: 6px 12px; border-radius: 8px; border: 1px dashed var(--line); color: var(--muted); }
+  .talk.on { background: var(--label); color: #fff; border-style: solid; border-color: var(--label); }
+  .lane { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px 12px; margin-bottom: 12px; }
+  .lane-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 6px; }
+  .lane-head b { font-size: 15px; }
+  .lane-head input { width: 70px; font: inherit; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  canvas { width: 100%; height: 90px; display: block; border-radius: 6px; background: var(--bg); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 6px 14px; margin-top: 8px; }
+  .stat span { display: block; color: var(--muted); font-size: 12px; }
+  .stat b { font-variant-numeric: tabular-nums; }
+  .stat b.bad { color: var(--false); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--muted); font-size: 12px; margin: 0 0 12px; }
+  .sw { display: inline-block; width: 12px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
+  #log { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; max-height: 180px; overflow: auto;
+         font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
+  #err { color: var(--false); margin: 0 0 10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>VAD Lab</h1>
+  <p class="sub">Every lane hears the same mic audio, through the engine's own barge-in code, as if the agent were always talking.
+    <b>Hold Space while you really speak</b>; a pause without it is a false interruption.</p>
+  <p id="err"></p>
+  <div class="bar">
+    <button id="start" class="primary">Start mic</button>
+    <button id="stop" disabled>Stop</button>
+    <label class="chk" title="8 kHz mu-law, like a G.711 trunk through Asterisk"><input type="checkbox" id="phone" checked> Phone line</label>
+    <label class="chk" title="The browser's own noise suppression on the input, for all lanes (restarts the mic). Production can't use this."><input type="checkbox" id="bns"> Browser noise suppression</label>
+    <button id="reset">Reset scores</button>
+    <button id="save">Save WAV</button>
+    <div class="meter" title="mic level"><div id="lvl"></div></div>
+    <div id="talk" class="talk">Space: not speaking</div>
+  </div>
+  <div class="legend">
+    <span><i class="sw" style="background:var(--prob)"></i>speech probability</span>
+    <span><i class="sw" style="background:var(--thr)"></i>threshold</span>
+    <span><i class="sw" style="background:var(--real);opacity:.35"></i>paused, real (Space)</span>
+    <span><i class="sw" style="background:var(--false);opacity:.35"></i>paused, FALSE</span>
+    <span><i class="sw" style="background:var(--label)"></i>you held Space</span>
+  </div>
+  <div id="lanes"></div>
+  <div id="log">Pause and resume events appear here.</div>
+</main>
+<script>
+const SECONDS = 15, FPS = 50, N = SECONDS * FPS, BATCH = 5;
+const $ = id => document.getElementById(id);
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+let ws, ctx, stream, node, label = false, pending = [], acc = new Int16Array(320), accN = 0, recorded = [];
+let lanes = [];          // {el, canvas, p[], paused[] (0 no, 1 real, 2 false), real, thr}
+let labels = new Array(N).fill(false), head = 0, drawQueued = false;
+
+function laneEl(i, st) {
+  const el = document.createElement('div');
+  el.className = 'lane';
+  el.innerHTML = `<div class="lane-head"><b></b><label>threshold <input type="number" min="0.05" max="0.99" step="0.05"></label></div>
+    <canvas></canvas><div class="stats"></div>`;
+  el.querySelector('b').textContent = st.name;
+  const inp = el.querySelector('input');
+  inp.value = st.threshold.toFixed(2);
+  inp.addEventListener('change', () => {
+    lanes[i].thr = +inp.value;
+    send({thr: lanes.map(l => l.thr)});
+  });
+  $('lanes').appendChild(el);
+  return {el, canvas: el.querySelector('canvas'), stats: el.querySelector('.stats'), p: new Float32Array(N),
+          paused: new Uint8Array(N), real: false, thr: st.threshold};
+}
+
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function connect() {
+  return new Promise((resolve, reject) => {
+    ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.onopen = () => { send({phone: $('phone').checked}); resolve(); };
+    ws.onerror = () => reject(new Error('Cannot reach the vadlab server. Is `cargo run --release` running?'));
+    ws.onmessage = e => onReply(JSON.parse(e.data));
+  });
+}
+
+function onReply(m) {
+  if (m.st && !lanes.length) m.st.forEach((s, i) => lanes.push(laneEl(i, s)));
+  for (const ev of m.ev || []) {
+    const l = lanes[ev.lane];
+    if (ev.kind === 'pause') l.real = ev.real;
+    log(ev.kind === 'pause'
+      ? `${l.el.querySelector('b').textContent}: PAUSE ${ev.real ? '(real, Space held)' : '(FALSE)'}`
+      : `${l.el.querySelector('b').textContent}: resume after ${(ev.ms / 1000).toFixed(1)} s${ev.capped ? ' (10 s cap)' : ''}`);
+  }
+  (m.f || []).forEach((row, k) => {
+    labels[head] = m.lab[k];
+    row.forEach(([p, , paused], i) => { lanes[i].p[head] = p; lanes[i].paused[head] = paused ? (lanes[i].real ? 1 : 2) : 0; });
+    head = (head + 1) % N;
+  });
+  (m.st || []).forEach((s, i) => lanes[i] && renderStats(lanes[i], s));
+  if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); }
+}
+
+function renderStats(l, s) {
+  const items = [
+    ['False pauses', s.false_pauses, s.false_pauses > 0],
+    ['False / minute', s.false_per_min.toFixed(1), s.false_per_min > 1],
+    ['False dead air', s.false_dead_air_s.toFixed(1) + ' s', s.false_dead_air_s > 3],
+    ['Longest pause', (s.longest_ms / 1000).toFixed(1) + ' s', s.longest_ms >= 3000],
+    ['Hit 10 s cap', s.capped, s.capped > 0],
+    ['Real speech caught', `${s.caught} / ${s.presses}`, s.caught < s.presses],
+    ['Speech hops', s.speech_pct.toFixed(0) + '%', false],
+    ['Sent to STT', s.gate_pct.toFixed(0) + '%', false],
+    ['Minutes', s.minutes.toFixed(1), false],
+  ];
+  l.stats.innerHTML = items.map(([k, v, bad]) => `<div class="stat"><span>${k}</span><b class="${bad ? 'bad' : ''}">${v}</b></div>`).join('');
+}
+
+function draw() {
+  drawQueued = false;
+  const colors = {prob: css('--prob'), thr: css('--thr'), real: css('--real'), fals: css('--false'), label: css('--label')};
+  for (const l of lanes) {
+    const c = l.canvas, dpr = devicePixelRatio || 1;
+    const W = c.clientWidth, H = c.clientHeight;
+    if (c.width !== W * dpr) { c.width = W * dpr; c.height = H * dpr; }
+    const g = c.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+    const x = i => (i / (N - 1)) * W, top = 8, h = H - top - 2;
+    for (let i = 0; i < N; i++) {
+      const j = (head + i) % N;
+      if (l.paused[j]) { g.fillStyle = l.paused[j] === 1 ? colors.real : colors.fals; g.globalAlpha = .28; g.fillRect(x(i), top, W / N + 1, h); }
+      if (labels[j]) { g.fillStyle = colors.label; g.globalAlpha = 1; g.fillRect(x(i), 0, W / N + 1, 5); }
+    }
+    g.globalAlpha = 1;
+    g.strokeStyle = colors.thr; g.setLineDash([4, 4]); g.beginPath();
+    const ty = top + h * (1 - l.thr); g.moveTo(0, ty); g.lineTo(W, ty); g.stroke(); g.setLineDash([]);
+    g.strokeStyle = colors.prob; g.lineWidth = 1.5; g.beginPath();
+    for (let i = 0; i < N; i++) { const y = top + h * (1 - l.p[(head + i) % N]); i ? g.lineTo(x(i), y) : g.moveTo(x(i), y); }
+    g.stroke();
+  }
+}
+
+function log(text) {
+  const t = new Date().toLocaleTimeString();
+  const box = $('log');
+  if (box.dataset.started !== '1') { box.textContent = ''; box.dataset.started = '1'; }
+  const line = document.createElement('div');
+  line.textContent = `${t}  ${text}`;
+  box.prepend(line);
+  while (box.childNodes.length > 200) box.lastChild.remove();
+}
+
+const WORKLET = `class Tap extends AudioWorkletProcessor {
+  process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage(ch.slice(0)); return true; }
+}
+registerProcessor('tap', Tap);`;
+
+async function start() {
+  $('err').textContent = '';
+  try {
+    if (!ws || ws.readyState !== 1) await connect();
+    stream = await navigator.mediaDevices.getUserMedia({audio: {
+      channelCount: 1, echoCancellation: false, autoGainControl: false, noiseSuppression: $('bns').checked}});
+    ctx = new AudioContext({sampleRate: 16000});
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], {type: 'application/javascript'})));
+    node = new AudioWorkletNode(ctx, 'tap');
+    node.port.onmessage = e => onSamples(e.data);
+    ctx.createMediaStreamSource(stream).connect(node);
+    $('start').disabled = true; $('stop').disabled = false;
+  } catch (e) {
+    $('err').textContent = (e && e.message) || String(e);
+    stop();
+  }
+}
+
+function stop() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  stream = ctx = node = null; accN = 0; pending = [];
+  $('start').disabled = false; $('stop').disabled = true; $('lvl').style.width = '0';
+}
+
+function onSamples(f32) {
+  let peak = 0;
+  for (let i = 0; i < f32.length; i++) {
+    const s = Math.max(-1, Math.min(1, f32[i]));
+    peak = Math.max(peak, Math.abs(s));
+    acc[accN++] = s < 0 ? s * 32768 : s * 32767;
+    if (accN === 320) {
+      const frame = new Uint8Array(641);
+      frame[0] = label ? 1 : 0;
+      frame.set(new Uint8Array(acc.buffer.slice(0)), 1);
+      recorded.push(acc.slice(0));
+      pending.push(frame); accN = 0;
+      if (pending.length >= BATCH) {
+        const out = new Uint8Array(641 * pending.length);
+        pending.forEach((p, k) => out.set(p, k * 641));
+        if (ws && ws.readyState === 1) ws.send(out);
+        pending = [];
+      }
+    }
+  }
+  $('lvl').style.width = Math.min(100, peak * 140) + '%';
+}
+
+function saveWav() {
+  const n = recorded.reduce((a, f) => a + f.length, 0);
+  const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const str = (o, s) => [...s].forEach((ch, i) => v.setUint8(o + i, ch.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true);
+  v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+  let o = 44;
+  for (const f of recorded) for (let i = 0; i < f.length; i++, o += 2) v.setInt16(o, f[i], true);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([buf], {type: 'audio/wav'}));
+  a.download = `vadlab-${new Date().toISOString().replace(/[:.]/g, '-')}.wav`;
+  a.click();
+}
+
+function setLabel(on) {
+  label = on;
+  $('talk').classList.toggle('on', on);
+  $('talk').textContent = on ? 'Space: SPEAKING' : 'Space: not speaking';
+}
+
+$('start').onclick = start;
+$('stop').onclick = stop;
+$('reset').onclick = () => { send({reset: true}); recorded = []; labels.fill(false); lanes.forEach(l => { l.p.fill(0); l.paused.fill(0); }); log('scores reset'); };
+$('save').onclick = saveWav;
+$('phone').onchange = () => send({phone: $('phone').checked});
+$('bns').onchange = () => { if (stream) { stop(); start(); } };
+addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat && e.target.tagName !== 'INPUT') { e.preventDefault(); setLabel(true); } });
+addEventListener('keyup', e => { if (e.code === 'Space') { e.preventDefault(); setLabel(false); } });
+addEventListener('blur', () => setLabel(false));
+connect().then(() => send({})).catch(e => $('err').textContent = e.message);
+</script>
+</body>
+</html>
