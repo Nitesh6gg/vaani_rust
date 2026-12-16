@@ -3,6 +3,10 @@ use std::sync::Arc;
 
 // Constants
 const CHUNK_SIZE: usize = 512;
+/// Silero's own 16 kHz wrapper puts the previous chunk's last 64 samples in front of each chunk and reflect-pads 64
+/// on the right: 640 samples, 4 STFT frames. The port fed the bare 512 (3 frames) and missed quiet speech entirely.
+const CONTEXT: usize = 64;
+const FRAMES: usize = 4;
 const HIDDEN_SIZE: usize = 128;
 const STFT_WINDOW_SIZE: usize = 256;
 const STFT_STRIDE: usize = 128;
@@ -456,6 +460,8 @@ pub struct TinySilero {
     buf_lstm_input: Vec<f32>, // [HIDDEN_SIZE]
     buf_chunk_f32: Vec<f32>,  // [CHUNK_SIZE]
 
+    ctx: [f32; CONTEXT],
+    buf_in: Vec<f32>, // [CONTEXT + CHUNK_SIZE + CONTEXT]
 }
 
 impl TinySilero {
@@ -493,16 +499,18 @@ impl TinySilero {
             buf_fft_output: vec![realfft::num_complex::Complex::new(0.0, 0.0); fft_output_len],
             buf_fft_scratch: vec![realfft::num_complex::Complex::new(0.0, 0.0); fft_scratch_len],
 
-            buf_enc0_out: vec![0.0; 128 * 3],
+            buf_enc0_out: vec![0.0; 128 * FRAMES],
             buf_enc1_out: vec![0.0; 64 * 2],
             buf_enc2_out: vec![0.0; 64 * 1],
             buf_enc3_out: vec![0.0; 128 * 1],
 
-            buf_mag: vec![0.0; 129 * 3],
+            buf_mag: vec![0.0; 129 * FRAMES],
             buf_gates: vec![0.0; 4 * HIDDEN_SIZE],
             buf_lstm_input: vec![0.0; HIDDEN_SIZE],
             buf_chunk_f32: vec![0.0; CHUNK_SIZE],
 
+            ctx: [0.0; CONTEXT],
+            buf_in: vec![0.0; CONTEXT + CHUNK_SIZE + CONTEXT],
         };
 
         vad.load_weights().expect("the bundled weights load");
@@ -596,6 +604,15 @@ impl TinySilero {
     }
 
     pub fn predict(&mut self, audio: &[f32]) -> f32 {
+        // 0. Context and padding, as Silero's wrapper does (see CONTEXT)
+        let n = CONTEXT + CHUNK_SIZE;
+        self.buf_in[..CONTEXT].copy_from_slice(&self.ctx);
+        self.buf_in[CONTEXT..n].copy_from_slice(&audio[..CHUNK_SIZE]);
+        for j in 0..CONTEXT {
+            self.buf_in[n + j] = self.buf_in[n - 2 - j];
+        }
+        self.ctx.copy_from_slice(&audio[CHUNK_SIZE - CONTEXT..CHUNK_SIZE]);
+
         // 1. STFT via FFT
         // Input: [512]
         // Output: [129, 3] (Magnitude)
@@ -605,13 +622,13 @@ impl TinySilero {
         // Frame 1: 128..384
         // Frame 2: 256..512
 
-        for t in 0..3 {
+        for t in 0..FRAMES {
             let start = t * STFT_STRIDE;
             // Copy and Window
             // self.buf_fft_input.copy_from_slice(&audio[start..end]); // Can't do this directly if we want to window
 
             for i in 0..STFT_WINDOW_SIZE {
-                self.buf_fft_input[i] = audio[start + i] * self.window[i];
+                self.buf_fft_input[i] = self.buf_in[start + i] * self.window[i];
             }
 
             // FFT
@@ -633,17 +650,17 @@ impl TinySilero {
 
                 // Store in interleaved format [Channels, Time]
                 // Index = Channel * Time_Dim + Time_Index
-                self.buf_mag[i * 3 + t] = mag;
+                self.buf_mag[i * FRAMES + t] = mag;
             }
         }
 
         // 2. Encoder
-        // Enc0: [129, 3] -> [128, 3]
-        self.enc0.forward(&self.buf_mag, 3, &mut self.buf_enc0_out);
+        // Enc0: [129, 4] -> [128, 4]
+        self.enc0.forward(&self.buf_mag, FRAMES, &mut self.buf_enc0_out);
 
-        // Enc1: [128, 3] -> [64, 2]
+        // Enc1: [128, 4] -> [64, 2]
         self.enc1
-            .forward(&self.buf_enc0_out, 3, &mut self.buf_enc1_out);
+            .forward(&self.buf_enc0_out, FRAMES, &mut self.buf_enc1_out);
 
         // Enc2: [64, 2] -> [64, 1]
         self.enc2

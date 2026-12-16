@@ -6,6 +6,7 @@
 //! The detector code is the engine's own (src/agent/vad.rs and sttgate.rs, compiled in here unchanged).
 
 #[path = "../../../src/agent/vad.rs"]
+#[allow(dead_code)] // the engine's file; the lab picks its own models
 mod vad;
 #[path = "../../../src/agent/sttgate.rs"]
 #[allow(dead_code)] // the engine's file; the lab doesn't use all of it
@@ -47,13 +48,22 @@ const WIRE_FRAME: usize = 1 + 640;
 
 /// The lanes a session starts with; the page can change any of them.
 fn defaults() -> Vec<LaneCfg> {
-    let c = |name: &str, model: &str, thr, floor_db, min_ms| LaneCfg { name: name.into(), model: model.into(), thr, floor_db, min_ms, rnnoise: false };
+    let c = |name: &str, model: &str, thr, floor_db, snr_db, min_ms| LaneCfg {
+        name: name.into(),
+        model: model.into(),
+        thr,
+        floor_db,
+        snr_db,
+        min_ms,
+        rnnoise: false,
+    };
     vec![
-        c("Before Dec 9 (Earshot 1.2)", "e12", 0.65, None, 200),
-        c("Production now (Earshot 2.0)", "e20", 0.65, None, 200),
-        c("Production, stricter", "e20", 0.85, None, 200),
-        c("Candidate: 1.2 + loudness floor", "e12", 0.65, Some(-40.0), 300),
-        c("TinySilero", "silero", 0.5, None, 200),
+        c("Before Dec 9 (Earshot 1.2)", "e12", 0.65, None, None, 200),
+        c("Production now (Earshot 2.0)", "e20", 0.65, None, None, 200),
+        c("Production, stricter", "e20", 0.85, None, None, 200),
+        c("Candidate: 1.2 + loudness floor", "e12", 0.65, Some(-40.0), None, 300),
+        c("Candidate: 1.2 + gap over background", "e12", 0.65, None, Some(12.0), 300),
+        c("TinySilero (fixed)", "silero", 0.5, None, None, 200),
     ]
 }
 
@@ -101,7 +111,7 @@ async fn session(mut ws: WebSocket) {
                     if phone_on {
                         phone.process(&mut pcm);
                     }
-                    let row: Vec<[f32; 3]> = lanes.iter_mut().enumerate().map(|(i, l)| l.frame(&pcm, label, i, &mut events)).collect();
+                    let row: Vec<[f32; 4]> = lanes.iter_mut().enumerate().map(|(i, l)| l.frame(&pcm, label, i, &mut events)).collect();
                     frames.push(row);
                     labels.push(label);
                 }

@@ -9,7 +9,7 @@ use crate::{
     media::{FRAME_INTERVAL, Frame},
     silero::{CHUNK, TinySilero},
     sttgate::{GateConfig, SttGate},
-    vad::{BargeInDetector, VoteDetector},
+    vad::{BargeInDetector, Loudness, VoteDetector, dbfs},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,6 +41,9 @@ pub struct LaneCfg {
     pub thr: f32,
     /// If set, a hop also has to be at least this loud (dBFS) to count as speech.
     pub floor_db: Option<f32>,
+    /// If set, a hop also has to be this many dB above the line's background (the engine's VAD_MIN_SNR_DB).
+    #[serde(default)]
+    pub snr_db: Option<f32>,
     /// How long speech has to last before the agent pauses.
     pub min_ms: u32,
     /// RNNoise in front of the model.
@@ -72,13 +75,6 @@ fn model(name: &str) -> Model {
     }
 }
 
-/// Loudness of some samples in dBFS (0 = full scale; -100 for silence).
-pub fn dbfs(pcm: &[i16]) -> f32 {
-    let sum: f64 = pcm.iter().map(|s| f64::from(*s).powi(2)).sum();
-    let rms = (sum / pcm.len().max(1) as f64).sqrt() / 32768.0;
-    if rms > 0.0 { (20.0 * rms.log10()).max(-100.0) as f32 } else { -100.0 }
-}
-
 #[derive(Default)]
 pub struct Stats {
     pub frames: u64,
@@ -96,8 +92,8 @@ pub struct Stats {
 pub struct Lane {
     pub cfg: LaneCfg,
     min_run: usize,
-    /// Each hop's (probability, loud enough) since the last frame.
-    hops: Arc<Mutex<Vec<(f32, bool)>>>,
+    /// Each hop's model probability since the last frame (the verdicts come from `vad.frame_hops()`).
+    probs: Arc<Mutex<Vec<f32>>>,
     vad: VoteDetector,
     denoise: Option<Denoiser>,
     gate: SttGate,
@@ -119,21 +115,22 @@ impl Lane {
     }
 
     pub fn with_model(cfg: LaneCfg, mut model: Model) -> Self {
-        let hops = Arc::new(Mutex::new(Vec::new()));
-        let (h, thr, floor) = (hops.clone(), cfg.thr, cfg.floor_db);
+        let probs = Arc::new(Mutex::new(Vec::new()));
+        let (p, thr) = (probs.clone(), cfg.thr);
+        // The engine's detector and loudness rule; only the model is the lab's choice.
         let vad = VoteDetector::new(Box::new(move |hop| {
             let prob = model(hop);
-            let loud = floor.is_none_or(|f| dbfs(hop) >= f);
-            h.lock().unwrap().push((prob, loud));
-            prob >= thr && loud
-        }));
+            p.lock().unwrap().push(prob);
+            prob >= thr
+        }))
+        .with_loudness(Loudness { floor_db: cfg.floor_db, snr_db: cfg.snr_db });
         let t0 = Instant::now();
         Self {
             // The handler pauses once a run has lasted min_ms, timed from its first frame: 200 ms = the 11th frame.
             min_run: (cfg.min_ms / 20) as usize + 1,
             denoise: cfg.rnnoise.then(Denoiser::new),
             cfg,
-            hops,
+            probs,
             vad,
             gate: SttGate::new(GATE, t0),
             t0,
@@ -149,8 +146,8 @@ impl Lane {
     }
 
     /// One 20 ms frame; `label` = the spacebar is down (really speaking). Returns [highest hop probability, the
-    /// frame's loudness in dBFS, paused] for the display, and pushes pause/resume events.
-    pub fn frame(&mut self, pcm: &[i16], label: bool, lane: usize, events: &mut Vec<Value>) -> [f32; 3] {
+    /// frame's loudness in dBFS, paused, the line's background in dBFS] for the display, and pushes pause/resume events.
+    pub fn frame(&mut self, pcm: &[i16], label: bool, lane: usize, events: &mut Vec<Value>) -> [f32; 4] {
         let now = self.t0 + FRAME_INTERVAL * self.idx;
         self.idx += 1;
         let mut samples = pcm.to_vec();
@@ -164,10 +161,10 @@ impl Lane {
 
         let detected = self.vad.detect(&frame);
         let mut pmax = 0.0f32;
-        for (p, loud) in self.hops.lock().unwrap().drain(..) {
+        for (p, hop) in self.probs.lock().unwrap().drain(..).zip(self.vad.frame_hops()) {
             pmax = pmax.max(p);
             self.stats.hops += 1;
-            if p >= self.cfg.thr && loud {
+            if hop.speech {
                 self.stats.speech_hops += 1;
                 self.last_speech = Some(now);
             }
@@ -226,7 +223,7 @@ impl Lane {
 
         let why = self.gate.cfg().voiced(self.last_speech, now, &frame);
         self.gate.frame(&frame, why, now, &mut |_| {});
-        [pmax, crate::lane::dbfs(&samples), self.paused_at.is_some() as u8 as f32]
+        [pmax, dbfs(&samples), self.paused_at.is_some() as u8 as f32, self.vad.background()]
     }
 
     pub fn stats_json(&self) -> Value {
@@ -254,7 +251,7 @@ mod tests {
     use super::*;
 
     fn cfg(floor_db: Option<f32>, min_ms: u32) -> LaneCfg {
-        LaneCfg { name: String::new(), model: "test".into(), thr: 0.5, floor_db, min_ms, rnnoise: false }
+        LaneCfg { name: String::new(), model: "test".into(), thr: 0.5, floor_db, snr_db: None, min_ms, rnnoise: false }
     }
 
     /// A stand-in model: any non-silent hop is speech.
@@ -311,7 +308,7 @@ mod tests {
     fn every_model_runs() {
         let mut ev = vec![];
         for m in ["e12", "e20", "silero"] {
-            let mut l = Lane::new(LaneCfg { name: m.into(), model: m.into(), thr: 0.5, floor_db: None, min_ms: 200, rnnoise: true });
+            let mut l = Lane::new(LaneCfg { name: m.into(), model: m.into(), thr: 0.5, floor_db: None, snr_db: None, min_ms: 200, rnnoise: true });
             feed(&mut l, 0, false, 30, &mut ev);
             assert_eq!(l.stats.hops, 30 * 320 / 256, "{m}");
         }
