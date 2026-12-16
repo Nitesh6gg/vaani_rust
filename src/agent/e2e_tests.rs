@@ -333,6 +333,8 @@ async fn a_confirmed_barge_in_logs_when_the_stt_heard_speech_after_the_pause() {
     let line = logs.lines().find(|l| l.contains("agent barge-in confirmed")).expect("the confirmed line is logged");
     let ms: u64 = line.split("stt_speech_ms=").nth(1).and_then(|v| v.split_whitespace().next()?.parse().ok()).expect(line);
     assert!(ms >= 150, "START_SPEECH came ~200ms into the pause, logged {ms}ms");
+    let db = |k: &str| -> f64 { line.split(&format!(" {k}=")).nth(1).and_then(|v| v.split_whitespace().next()?.parse().ok()).expect(line) };
+    assert!(db("speech_db") > -100.0 && db("background_db") <= db("speech_db"), "the pause's levels are logged: {line}");
 }
 
 /// Rough capacity probe, not a unit test: `BENCH_CALLS=500 cargo test --release bench_concurrent_agents -- --ignored --nocapture`.
@@ -389,7 +391,7 @@ async fn bench_concurrent_agents() {
                 voice: "v".into(),
                 language: "hi-IN".into(),
             },
-            vad: Box::new(VoteDetector::earshot(0.5)),
+            vad: Box::new(VoteDetector::earshot(Default::default(), 0.5)),
             barge_in_enabled: true,
             barge_in_min_speech: Duration::from_millis(200),
             barge_in_guard: Duration::from_millis(300),

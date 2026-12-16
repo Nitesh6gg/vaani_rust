@@ -315,6 +315,9 @@ struct Agent {
     /// The STT's START_SPEECH after the pause began (zero: it already had the caller speaking),
     /// logged with how the pause ended, to tell real interruptions from noise.
     stt_speech_after_pause: Option<Duration>,
+    /// At the pause: the loudest speech hop that triggered it and the line's background (dBFS),
+    /// logged with how the pause ended, to set a loudness rule from real calls.
+    pause_levels: (f32, f32),
     speaking_since: Instant,
     speech_run_start: Option<Instant>,
     silence_until: Option<Instant>,
@@ -403,6 +406,7 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
         paused: false,
         paused_at: now,
         stt_speech_after_pause: None,
+        pause_levels: (-100.0, -100.0),
         stt_drop_warned: false,
         speaking_since: now,
         speech_run_start: None,
@@ -693,11 +697,14 @@ impl Agent {
             metrics::AGENT_INTERRUPTION_PAUSES.fetch_add(1, Relaxed);
             self.paused_at = now;
             self.stt_speech_after_pause = self.caller_speaking.then_some(Duration::ZERO);
+            self.pause_levels = self.cfg.vad.levels();
             self.cfg.vad.reset();
             self.speech_run_start = None;
             self.silence_until = Some(now + self.cfg.post_cut_silence);
             self.empty_ticks = 0;
-            tracing::info!(call_id = %self.id, event = "agent.barge_in.detected", "agent barge-in detected; pausing the reply");
+            let (speech_db, background_db) = self.pause_dbs();
+            tracing::info!(call_id = %self.id, event = "agent.barge_in.detected", speech_db, background_db,
+                "agent barge-in detected; pausing the reply");
             self.schedule_resume_check(FALSE_INTERRUPTION);
             return None;
         }
@@ -1399,8 +1406,9 @@ impl Agent {
         } else {
             "resuming the reply"
         };
+        let (speech_db, background_db) = self.pause_dbs();
         tracing::info!(call_id = %self.id, generation = self.generation, paused_ms = self.paused_at.elapsed().as_millis() as u64,
-            stt_speech_ms = self.stt_speech_ms(), reason, "{msg}");
+            stt_speech_ms = self.stt_speech_ms(), speech_db, background_db, reason, "{msg}");
     }
 
     /// A transcript arrived while paused: the caller really is talking. Cut the
@@ -1414,10 +1422,17 @@ impl Agent {
         self.log.barge_ins += 1;
         metrics::AGENT_BARGEIN.fetch_add(1, Relaxed);
         self.drop_held("a real interruption followed"); // its words carry the meaning
+        let (speech_db, background_db) = self.pause_dbs();
         tracing::info!(call_id = %self.id, event = "agent.barge_in.confirmed", generation = self.generation,
             paused_ms = self.paused_at.elapsed().as_millis() as u64, stt_speech_ms = self.stt_speech_ms(),
-            "agent barge-in confirmed; reply cut");
+            speech_db, background_db, "agent barge-in confirmed; reply cut");
         self.cut_reply();
+    }
+
+    /// `pause_levels` rounded to 0.1 dB for the logs.
+    fn pause_dbs(&self) -> (f64, f64) {
+        let r = |x: f32| (f64::from(x) * 10.0).round() / 10.0;
+        (r(self.pause_levels.0), r(self.pause_levels.1))
     }
 
     /// `stt_speech_after_pause` in ms; absent from the log line when the STT never heard speech.
