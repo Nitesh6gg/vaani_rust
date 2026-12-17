@@ -150,7 +150,10 @@ fn vadcal() {
     let minutes = reference.frames as f64 * 0.02 / 60.0;
     let pct = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
     println!("\n{used} recordings, {minutes:.1} min of audio; skipped {}: {skipped:?}", skipped.len());
-    println!("gate: preroll {:?}, hangover {:?}, rms floor {}; pause after {min_run} detected frames\n", gate_cfg.preroll, gate_cfg.hangover, gate_cfg.rms_floor);
+    println!(
+        "gate: preroll {:?}, hangover {:?}, rms floor {}; pause after {min_run} detected frames\n",
+        gate_cfg.preroll, gate_cfg.hangover, gate_cfg.rms_floor
+    );
     println!("model  thr   speech hops  onsets/min  gate sent  speech where 1.2 heard none  silence where 1.2 heard speech");
     let line = |name: &str, t: f32, r: &Row| {
         println!(
