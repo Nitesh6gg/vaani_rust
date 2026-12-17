@@ -122,7 +122,7 @@ impl Prepared {
                 voice: s.tts.voice.clone(),
                 language: s.tts.language.clone(),
             },
-            vad: Box::new(VoteDetector::earshot(cfg.vad_threshold)),
+            vad: Box::new(VoteDetector::earshot(cfg.vad_model, cfg.vad_threshold).with_loudness(cfg.vad_loudness)),
             barge_in_enabled: cfg.barge_in_enabled,
             barge_in_min_speech: cfg.barge_in_min_speech,
             barge_in_guard: cfg.barge_in_guard,

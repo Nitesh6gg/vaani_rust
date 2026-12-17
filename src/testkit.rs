@@ -82,7 +82,12 @@ pub(crate) async fn mock_stt() -> (String, mpsc::UnboundedSender<String>, Arc<At
             tokio::select! {
                 m = ws.next() => match m {
                     Some(Ok(Ws::Text(t))) => {
-                        if t.as_str().contains("\"audio\"") { a.fetch_add(1, SeqCst); }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_str())
+                            && let Some(b64) = v["audio"]["data"].as_str()
+                            && let Ok(raw) = STANDARD.decode(b64)
+                        {
+                            a.fetch_add((raw.len() / crate::media::FRAME_SIZE).max(1), SeqCst);
+                        }
                         if t.as_str().contains("\"flush\"") { f.fetch_add(1, SeqCst); }
                     }
                     Some(Ok(_)) => {}

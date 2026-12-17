@@ -78,6 +78,9 @@ Same names as the Go server.
 | `BARGE_IN_POST_CUT_SILENCE_MS` | `1200` | |
 | `BARGE_IN_ACK_FILTER` / `ACK_END_MARGIN_MS` | `1` / `300` | "जी"/"हाँ" resume instead of cut |
 | `VAD_THRESHOLD` | `0.5` | Earshot speech probability |
+| `VAD_MODEL` | `earshot2` | `earshot12`: the VAD before Dec 9 (fewer false stops on office noise in tools/vadlab) |
+| `VAD_MIN_SNR_DB` | unset (off) | barge-in speech must be this many dB above the line's background (learned per call) |
+| `VAD_MIN_DBFS` | unset (off) | barge-in speech must be at least this loud |
 | `MAX_CALL_DURATION_SECONDS` | `0` | backstop; 0 = off |
 | `MEDIA_DEAD_TIMEOUT_SECONDS` | `30` | no inbound audio at all |
 | `STT_FLUSH_AFTER_MS` | `400` | ask Sarvam to finalize once the VAD heard this much quiet after the caller (0 = off); replies ~0.2-0.3s sooner |

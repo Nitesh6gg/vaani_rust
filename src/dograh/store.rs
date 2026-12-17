@@ -21,7 +21,7 @@ use tokio_postgres::{NoTls, Row, types::ToSql};
 #[cfg(test)]
 pub const DB_WAIT: Duration = Duration::from_secs(5);
 /// Connections opened at start.
-const WARM: usize = 4;
+const WARM: usize = 16;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_DURATION: Duration = Duration::from_secs(300);
 

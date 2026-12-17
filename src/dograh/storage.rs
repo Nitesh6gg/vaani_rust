@@ -24,7 +24,12 @@ pub struct Storage {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    use std::fmt::Write;
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = write!(&mut s, "{x:02x}");
+    }
+    s
 }
 
 fn hmac(key: &[u8], data: &str) -> Vec<u8> {
@@ -56,10 +61,15 @@ impl Storage {
     /// authorization)`. Signs content-type, host, x-amz-content-sha256 and
     /// x-amz-date -- what the MinIO Python client (minio/signer.py) signs for the
     /// same request.
+    #[cfg(test)]
     fn sign(&self, method: &str, path: &str, content_type: &str, body: &[u8], now: Timestamp) -> (String, String, String) {
+        let payload_hash = hex(&Sha256::digest(body));
+        self.sign_with_hash(method, path, content_type, &payload_hash, now)
+    }
+
+    fn sign_with_hash(&self, method: &str, path: &str, content_type: &str, payload_hash: &str, now: Timestamp) -> (String, String, String) {
         let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
         let day = now.strftime("%Y%m%d").to_string();
-        let payload_hash = hex(&Sha256::digest(body));
 
         const SIGNED: &str = "content-type;host;x-amz-content-sha256;x-amz-date";
         let canonical = format!(
@@ -78,12 +88,12 @@ impl Storage {
             self.access_key,
             hex(&hmac(&key, &to_sign))
         );
-        (amz_date, payload_hash, auth)
+        (amz_date, payload_hash.to_string(), auth)
     }
 
-    fn request(&self, method: reqwest::Method, key: &str, content_type: &str, body: &[u8]) -> reqwest::RequestBuilder {
+    fn request_with_hash(&self, method: reqwest::Method, key: &str, content_type: &str, payload_hash: &str) -> reqwest::RequestBuilder {
         let (url, path) = self.url(key);
-        let (date, hash, auth) = self.sign(method.as_str(), &path, content_type, body, Timestamp::now());
+        let (date, hash, auth) = self.sign_with_hash(method.as_str(), &path, content_type, payload_hash, Timestamp::now());
         llm::http()
             .request(method, url)
             .header("Content-Type", content_type)
@@ -93,9 +103,18 @@ impl Storage {
     }
 
     /// Uploads `body` as object `key` (path-style URL, as the MinIO client does).
+    /// On private-LAN HTTP MinIO (`!secure`), uses `UNSIGNED-PAYLOAD` so multi-MB recordings
+    /// do not burn Tokio worker CPU on SHA-256. On HTTPS, offloads hashing to `spawn_blocking`.
     pub async fn put(&self, key: &str, content_type: &str, body: Vec<u8>) -> Result<()> {
+        let (payload_hash, body) = if self.secure {
+            tokio::task::spawn_blocking(move || (hex(&Sha256::digest(&body)), body))
+                .await
+                .map_err(|e| anyhow::anyhow!("minio put {key}: hash task: {e}"))?
+        } else {
+            ("UNSIGNED-PAYLOAD".to_string(), body)
+        };
         let resp = self
-            .request(reqwest::Method::PUT, key, content_type, &body)
+            .request_with_hash(reqwest::Method::PUT, key, content_type, &payload_hash)
             .body(body)
             .send()
             .await
@@ -110,9 +129,11 @@ impl Storage {
 
     /// Downloads object `key`, at most `max_bytes` of it.
     pub async fn get(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        // SHA-256 of empty payload.
+        const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         // sign() signs content-type, so a GET sends one too.
         let resp = self
-            .request(reqwest::Method::GET, key, "application/octet-stream", &[])
+            .request_with_hash(reqwest::Method::GET, key, "application/octet-stream", EMPTY_SHA256)
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("minio get {key}: {e}"))?;

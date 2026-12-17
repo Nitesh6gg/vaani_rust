@@ -1,0 +1,185 @@
+# VAD lab results
+
+Every lab session, to pick the barge-in settings. Laptop mic, Phone-line sound on, unless noted. All lanes judge the
+same audio. A stop with no Space held counts as false.
+
+- **Dead air:** silence caused by false stops.
+- **Stuck:** a false stop that lasted the full 10 s.
+- **STT:** the share of the audio that would be sent to Sarvam (its bill).
+- **Lane names:** "1.2" = Earshot 1.2 (before Dec 9), "2.0" = Earshot 2.0 (production since Dec 9). Threshold 0.65 and
+  wait 200 ms unless noted. "Floor −40" and "gap 12" lanes wait 300 ms.
+
+## Leader (Dec 16, after the 24-interruption test and the sweep): Earshot 1.2 @ 0.65, 200 ms wait
+
+- It caught **24/24** real interruptions.
+- Against production (2.0 @ 0.65) on the Dec 14 office noise:
+  - false stops: 23 vs 33;
+  - dead air: 60 s vs 188 s;
+  - stuck: 0 vs 9.
+- A floor (−44 on this mic) shaves a little more. Floor and gap values are mic-specific, so production's must come from
+  the engine's `speech_db` / `background_db` logs.
+- **Revised Dec 16:** the earlier leader, "floor −40 + 300 ms wait", caught only 18/24, and the 300 ms wait alone loses
+  4 of 24 (see "Sweep"). Keep production's 200 ms.
+
+## Sweep · Dec 16
+The two saved sessions were replayed through 61 lane setups (`tools/vadlab/sweep.mjs`, same server code). The lab
+lanes reproduced the screenshot's numbers exactly.
+
+- **A:** `vadlab-2026-12-16-10-09-29.wav`, session 7, 24 marked interruptions.
+- **B:** `vadlab-2026-12-14T08-05-46-969Z.wav`, 5 min of office noise, unmarked. All its stops count as false, so B is an
+  upper bound.
+
+| Setup | A: caught | A: false | B: false | B: dead air | B: stuck | B: STT |
+|---|---|---|---|---|---|---|
+| 2.0 @ 0.65, 200 ms (production) | 24/24 | 7 | 33 | 188 s | 9 | 83% |
+| 2.0 @ 0.75, 200 ms | 24/24 | 5 | 32 | 157 s | 5 | 79% |
+| 2.0 @ 0.8, 200 ms | 24/24 | 3 | 32 | 133 s | 3 | 74% |
+| 2.0 @ 0.85, 200 ms | 23/24 | 1 | 30 | 105 s | 1 | 66% |
+| **1.2 @ 0.65, 200 ms** | **24/24** | 4 | 23 | 60 s | **0** | 46% |
+| **1.2 @ 0.65, 200 ms, floor −44** | **24/24** | 4 | 20 | 52 s | **0** | 46% |
+| 1.2 @ 0.65, 200 ms, floor −42 | 23/24 | 4 | 17 | 39 s | 0 | 45% |
+| 1.2 @ 0.6, 200 ms, floor −42 | 24/24 | 6 | 17 | 53 s | 1 | 50% |
+| 1.2 @ 0.7, 200 ms | 22/24 | 1 | 13 | 31 s | 0 | 43% |
+| 1.2 @ 0.65, 250 ms | 22/24 | 3 | 19 | 50 s | 0 | 46% |
+| 1.2 @ 0.65, 300 ms | 20/24 | 2 | 16 | 43 s | 0 | 46% |
+| 1.2 @ 0.65, 300 ms, floor −40 | 18/24 | 2 | 8 | 17 s | 0 | 43% |
+| 1.2 @ 0.65, 300 ms, gap 8 / 10 / 12 / 15 | 20 / 16 / 9 / 6 of 24 | 2 / 2 / 1 / 1 | 15 / 14 / 14 / 7 | – | 0 | 46% |
+| 1.2 @ 0.65, 200 ms, gap 6 / 8 / 10 | 23 / 22 / 22 of 24 | 4 | 23 / 23 / 21 | – | 0 | 46% |
+| TinySilero 0.5, 200 ms | 23/24 | 8 | 24 | 92 s | 2 | 54% |
+
+**What it shows**
+- **The model matters most.** On B, 2.0 has 30–33 false stops at any threshold that still catches the speech, while 1.2
+  has 20–23, with no stuck stops.
+- **The wait costs real speech.** The 24 presses lasted 0.7–2.8 s, but the VAD's speech runs inside them break up, so
+  250 ms loses 2 and 300 ms loses 4.
+- **On this laptop mic the voice is only about 6–8 dB above the room** (background about −49 dBFS, presses average −29 to
+  −39 dBFS).
+  - A gap of 6 already loses one press, and gap 20 caught 0/24.
+  - A floor above about −44 starts to lose presses.
+  - A handset puts the mouth centimetres from the mic, so phone calls should allow a much larger gap. That is what the
+    engine logs are for.
+
+## Sessions
+
+### 7 · Dec 16 · 1.9 min · office, 24 real interruptions (Space held)
+Room background −49 dBFS. Saved as `vadlab-2026-12-16-10-09-29.wav`. The gap lane was set to 20 dB.
+
+| Lane | Caught | False stops | Dead air | Stuck | STT |
+|---|---|---|---|---|---|
+| 2.0 (production) | 24/24 | 7 | 34 s | 1 | 91% |
+| 2.0 @ 0.85 | 23/24 | 1 | 3 s | 0 | 90% |
+| **1.2** | **24/24** | 4 | 12 s | 0 | 90% |
+| 1.2 + floor −40, 300 ms | **18/24** | 2 | 8 s | 0 | 90% |
+| 1.2 + gap 20 dB, 300 ms | **0/24** | 1 | 3 s | 0 | 89% |
+| TinySilero (fixed) | 23/24 | 8 | 34 s | 0 | 92% |
+
+### 6 · Dec 16 · 1.9 min · office, colleagues talking (quietly at first, then louder), tester silent
+Room background −54 dBFS, much noisier than session 5's −69. Every stop is false.
+
+| Lane | False stops | Dead air | Stuck | Longest stop | Heard as speech | STT |
+|---|---|---|---|---|---|---|
+| 2.0 (production) | 10 | 39 s | 2 | 10.0 s | 24% | 65% |
+| 2.0 @ 0.85 | 7 | 29 s | 0 | 6.0 s | 11% | 49% |
+| 1.2 | 5 | 13 s | 0 | 5.4 s | 8% | 42% |
+| **1.2 + gap 12 dB** | **3** | 10 s | 0 | 3.9 s | 6% | 42% |
+| **1.2 + floor −40** | **3** | **8 s** | 0 | 3.2 s | 4% | 42% |
+| TinySilero (fixed) | 4 | 25 s | 2 | 10.0 s | 18% | 45% |
+
+- **The gap rule adapted to the room.** Here background + 12 dB is about −42, the same as the floor, so both lanes stopped
+  3 times. In session 5's quiet room the same 12 dB only asked for −57.
+- **The floor and gap lanes' 3 stops came from the louder colleagues.** On a laptop mic, a colleague talking loudly
+  nearby reaches the mic about as loud as the tester, so no loudness rule can separate them. On a handset the caller's
+  mouth is centimetres from the mic, so the separation is much larger. Only the engine logs can show by how much.
+- **TinySilero hears colleagues' speech well** (18% heard as speech, 2 stuck): it is a speech detector, not a
+  background filter.
+
+### 5 · Dec 15 · 2.0 min · YouTube video 1 m from the laptop, nobody speaking
+Room background −69 dBFS. Every stop is false: the video is background speech.
+
+| Lane | False stops | Dead air | Stuck | Heard as speech | STT |
+|---|---|---|---|---|---|
+| 2.0 (production) | 12 | **110 s of 120** | **11** | 83% | 100% |
+| 2.0 @ 0.85 | 12 | 107 s | 10 | 59% | 100% |
+| 1.2 | 2 | 11 s | 0 | 6% | 68% |
+| 1.2 + gap 12 dB | 2 | 10 s | 0 | 6% | 68% |
+| **1.2 + floor −40** | **0** | **0 s** | 0 | 0% | **9%** |
+| TinySilero (fixed) | 3 | 7 s | 0 | 3% | 32% |
+
+- **Finding:** a video playing near the caller keeps production paused almost the whole time, and a stricter threshold
+  doesn't help.
+- In a quiet room, "gap 12" only asks for −57 dBFS, which the video reaches. Here a gap would need about 25 dB to match
+  the −40 floor.
+
+### 4 · Dec 15 · 4.0 min · silence, cough, clap, video 1 m away, then a human voice · 3 Space marks
+
+| Lane | Caught | False stops | Dead air | Stuck | STT |
+|---|---|---|---|---|---|
+| 2.0 (production) | 3/3 | 17 | 74 s | 3 | 57% |
+| 2.0 @ 0.85 | 3/3 | 16 | 56 s | 3 | 48% |
+| 1.2 | 3/3 | 11 | 27 s | 0 | 31% |
+| 1.2 + gap 12 dB | 3/3 | 9 | 24 s | 0 | 31% |
+| **1.2 + floor −40** | **3/3** | **5** | **10 s** | 0 | 25% |
+| TinySilero (fixed) | **2/3** | 0 | 0 s | 0 | 23% |
+
+The last 15 s held two long speech blocks with no Space held. Every Earshot lane stopped on them and counted it as
+false, so if that was the tester's voice, each Earshot lane's false count is about 2 too high.
+
+### 3 · Dec 14 · 1.5 min · office noise · 2 Space marks (earlier lab: no gap lane, TinySilero not yet fixed)
+
+| Lane | Caught | False stops | Dead air |
+|---|---|---|---|
+| 2.0 (production) | – | 10 | 43 s (already paused by noise when the tester spoke) |
+| 2.0 @ 0.85 | – | 11 | – |
+| 1.2 | – | 9 | 16 s |
+| **1.2 + floor −40** | **2/2** | **6** | **11 s** |
+| TinySilero (before the fix) | 0/2 | – | – |
+
+### 1–2 · Dec 14 · 5.0 min · office (typing, colleagues talking) · no Space marks
+File: `vadlab-2026-12-14T08-05-46-969Z.wav`.
+
+The table is a replay on Dec 15 through the current lab. Every stop counts as false, including any of the tester's own
+speech.
+
+| Lane | False stops | Dead air | Stuck |
+|---|---|---|---|
+| 2.0 (production) | 33 | 188 s | 9 |
+| 2.0 @ 0.85 | 30 | 105 s | 1 |
+| 1.2 | 23 | 60 s | 0 |
+| 1.2 + gap 12 dB | 14 | 32 s | 0 |
+| **1.2 + floor −40** | **8** | **17 s** | 0 |
+| TinySilero (fixed) | 24 | 92 s | 2 |
+
+The live run on Dec 14 gave:
+- 1.2: 20 false stops, 48 s.
+- 2.0: 31 false stops, 177 s, 9 stuck.
+- 2.0 @ 0.75: 31 false stops, 147 s.
+- RNNoise in front of 2.0: 41 false stops, 232 s. RNNoise keeps voices, so it makes this worse.
+
+### Known voice · Dec 15 · synthetic
+A TTS sentence, played loud and then 20 dB quieter (both marked), with 3 s of white noise before it (unmarked).
+
+| Lane | 1.2 | 2.0 | 2.0 @ 0.85 | 1.2 + floor −40 | 1.2 + gap 12 | TinySilero (fixed) |
+|---|---|---|---|---|---|---|
+| Caught | 2/2 | 2/2 | 2/2 | **1/2** (missed the quiet one) | 2/2 | 2/2 |
+| False stops | 1 | 0 | 0 | 1 | 1 | 0 |
+
+A fixed floor can miss a soft voice. That's what the 20-press test with soft speech has to settle.
+
+## What each change does (so far)
+- **Earshot 2.0 → 1.2:** 2–6× fewer false stops in every session, and no missed real speech.
+- **Stricter threshold on 2.0 (0.85):** little or no gain.
+- **Loudness floor:** the biggest gain against background voices and video. It risks missing soft speech, and its value
+  depends on the line's level.
+- **Gap over background:** adapts to the room and the line. In a noisy room (session 6), 12 dB matched the −40 floor.
+  In a quiet room (session 5) it was too small: try 20–25 dB there.
+- **300 ms wait:** ignores coughs and claps, but loses about 1 real interruption in 6 (session 7). Keep 200 ms.
+- **RNNoise:** worse (it keeps voices).
+- **TinySilero:** fixed (it heard no quiet speech before). On the laptop mic it still hears too little: it missed 1 of 3
+  real interruptions in session 4.
+
+## Next tests
+1. Production: one campaign on the Dec 15 build with `VAD_MODEL=earshot12`, `VAD_THRESHOLD=0.65` and
+   `BARGE_IN_MIN_SPEECH_MS=200`, with no floor or gap. Then compare `speech_db` and `background_db` on false vs confirmed
+   pauses, and set `VAD_MIN_SNR_DB` / `VAD_MIN_DBFS` from them.
+2. Lab: save every session, so the sweep can replay it. A session with a video playing *and* Space presses is still
+   missing.

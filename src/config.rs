@@ -2,6 +2,7 @@
 //! any parent is loaded first; real env vars win). Same variable names as the
 //! Go server. Model/provider settings are NOT here: they come from Dograh.
 
+use crate::agent::vad::{Loudness, VadModel};
 use anyhow::{Context, Result, bail};
 use std::{env, time::Duration};
 
@@ -27,6 +28,11 @@ pub struct Config {
     pub ack_end_margin: Duration,
     /// Earshot's speech probability threshold (0..1).
     pub vad_threshold: f32,
+    /// Which model judges barge-in speech (VAD_MODEL: earshot2, the default, or earshot12).
+    pub vad_model: VadModel,
+    /// A hop the model calls speech must also be this loud (VAD_MIN_DBFS) and/or this far above the line's
+    /// background (VAD_MIN_SNR_DB); unset = off.
+    pub vad_loudness: Loudness,
     /// Ask the STT to finalize once the VAD has heard this much quiet after the caller
     /// spoke, instead of waiting for Sarvam's own end-of-speech (~0.6-0.7s). 0 = off.
     pub stt_flush_after: Duration,
@@ -115,6 +121,10 @@ where
         None => Ok(default),
         Some(v) => v.trim().parse().with_context(|| format!("config: {key}={v:?} is not a valid number")),
     }
+}
+
+fn opt_num(key: &str) -> Result<Option<f32>> {
+    env::var(key).ok().filter(|v| !v.is_empty()).map(|_| get_num(key, 0.0)).transpose()
 }
 
 fn ms(key: &str, default: u64) -> Result<Duration> {
@@ -211,6 +221,8 @@ impl Config {
             stt_ws_url: get("SARVAM_STT_WS_URL", ""),
             tts_ws_url: get("SARVAM_TTS_WS_URL", ""),
             vad_threshold: get_num("VAD_THRESHOLD", 0.5)?,
+            vad_model: get("VAD_MODEL", "earshot2").parse().map_err(anyhow::Error::msg)?,
+            vad_loudness: Loudness { floor_db: opt_num("VAD_MIN_DBFS")?, snr_db: opt_num("VAD_MIN_SNR_DB")? },
             stt_flush_after: ms("STT_FLUSH_AFTER_MS", 400)?,
             stt_speech_only: get("STT_SPEECH_ONLY", "0") == "1",
             stt_preroll: ms("STT_PREROLL_MS", 1000)?,
@@ -344,6 +356,8 @@ impl Config {
             stt_ws_url: String::new(),
             tts_ws_url: String::new(),
             vad_threshold: 0.5,
+            vad_model: VadModel::Earshot2,
+            vad_loudness: Loudness::default(),
             stt_flush_after: Duration::ZERO,
             stt_speech_only: false,
             stt_preroll: Duration::from_millis(1000),
