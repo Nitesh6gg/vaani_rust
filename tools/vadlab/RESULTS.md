@@ -12,14 +12,84 @@ same audio. A stop with no Space held counts as false.
 ## Leader (Dec 16, after the 24-interruption test and the sweep): Earshot 1.2 @ 0.65, 200 ms wait
 
 - It caught **24/24** real interruptions.
-- Against production (2.0 @ 0.65) on the Dec 14 office noise:
-  - false stops: 23 vs 33;
-  - dead air: 60 s vs 188 s;
-  - stuck: 0 vs 9.
+- Against production as it really ran until Dec 17 (2.0 @ 0.65, **500 ms** wait, from the server's `.env`): caught 24
+  vs 19 of 24; on the Dec 14 office noise, false stops 23 vs 25, dead air 60 s vs 134 s, stuck 0 vs 7.
 - A floor (−44 on this mic) shaves a little more. Floor and gap values are mic-specific, so production's must come from
   the engine's `speech_db` / `background_db` logs.
 - **Revised Dec 16:** the earlier leader, "floor −40 + 300 ms wait", caught only 18/24, and the 300 ms wait alone loses
-  4 of 24 (see "Sweep"). Keep production's 200 ms.
+  4 of 24 (see "Sweep").
+- **Dec 17:** the server's `.env` has `BARGE_IN_MIN_SPEECH_MS=500` (the code default is 200). Earshot 1.2 needs the
+  200 ms wait: at 500 ms it catches only 10/24. Set both together (see "Wait sweep · Dec 17").
+
+## Production check · Dec 17 (first call on Earshot 1.2 @ 0.65, 200 ms wait)
+Run 37828, 56 s, phone handset. The caller tried close to the mic, loud, and 1 m away.
+
+| Time (IST) | What the caller said | `speech_db` | `background_db` | Result |
+|---|---|---|---|---|
+| 22:40:49 | "ठीक है" over the agent | −20.1 | −69.6 | paused 683 ms, held as an acknowledgement, reply resumed |
+| 22:41:01 | "महंगाई है मैम" over the agent | −7.3 | −67.8 | confirmed, reply cut after 1192 ms paused |
+
+- On a real phone line the background sits near −70 dBFS (the tracker's floor), and the handset voice is **50–60 dB above
+  it**. On the laptop mic it was only 6–8 dB above. A gap rule can be far stricter on calls than the lab allows.
+- Only two pauses were logged. The pause lines are the only place loudness is logged, so if the 1 m test was spoken over the agent,
+  Earshot 1.2 did not pause for it.
+
+Run 37829 (22:47–22:49 IST, 84 s): the caller talked over the agent close to the mic and from 1 m.
+
+| Time (IST) | What the caller said | `speech_db` | `background_db` | Paused before cut |
+|---|---|---|---|---|
+| 22:48:07 | "लेकिन मैम, एक चीज़ और मुझे जाननी है" | −24.9 | −70.0 | 2692 ms |
+| 22:48:11 | "कि मुझे अपना पूरा नाम बताना पड़ेगा…" | −14.8 | −68.9 | 3433 ms |
+| 22:48:39 | "मेरा नाम नितेश कुमार है" | −25.2 | −68.6 | 1517 ms |
+| 22:48:47 | "कौन सी वर्तमान सरकार मैम?" | −25.0 | −68.6 | 1783 ms |
+| 22:49:01 | "मैम वैसे तो देखिए अगर" | −27.0 | −68.1 | 3136 ms |
+| 22:49:05 | "कहा जाए कि अगर आप" | −25.1 | −68.5 | 976 ms |
+
+- 6 pauses, all 6 confirmed by a transcript, 0 false interruptions.
+- Close to the mic and 1 m away logged almost the same level (−25 to −27 dBFS; one −15). The phone's own gain control
+  evens out distance, so the loudness rule cannot tell a near caller from a far one. A rule could still sit well below
+  −27 dBFS, about 40 dB over this line's background, and keep every real interruption seen so far.
+- `speech_db` is the loudest hop in the vote window when the pause starts (the first ~0.2 s of speech), not the
+  whole utterance.
+- `paused_ms` is the caller's phrase plus the STT's reply. The agent is already silent during it.
+
+Run 37830 (22:56–22:57 IST, 64 s): a YouTube news video played on a laptop 1–1.5 m from the phone. The caller also
+spoke at times.
+
+| Time (IST) | Transcript that confirmed the pause | Source | `speech_db` | `background_db` |
+|---|---|---|---|---|
+| 22:57:05 | "कांग्रेस के नेताओं को सुनेंगे" | video | −72.2 | −70.0 |
+| 22:57:09 | "जी, आपको मैं" | caller | −11.2 | −65.8 |
+| 22:57:11 | "जी, आपको मेरा नाम क्यों चाहिए?" | caller | −14.6 | −65.9 |
+| 22:57:14 | "सरकारी स्कूल के हॉस्टल में 39 छात्रों… हेलो" | video + caller | −25.4 | −66.7 |
+| 22:57:47 | "गेहूं घोटाला सामने आया" | video | −25.3 | −66.1 |
+| 22:57:49 | "मुश्किल में डाल दिया। कई विपक्षी दल…" | video | −22.6 | −68.5 |
+
+- The video reached the line at the caller's own level (−22 to −25 dBFS, the same as the caller's 1 m voice in run 37829);
+  the phone's gain control lifts it. Sarvam transcribed it word for word, so every video pause was "confirmed" and cut
+  the reply. Video lines also became caller turns, and the agent ended the call on one.
+- No floor or gap separates it. A floor above −25 would also block real callers (−25 to −27 in run 37829).
+- The VAD did its job: this is clear speech. Talk from a TV is a conversation-level problem, for the transcript filter or the
+  prompt, not the VAD.
+- One pause started on hops at −72 dBFS, at the line's background. Earshot 1.2 called near-silence speech and Sarvam
+  still heard words in it. A floor around −50 dBFS would only stop pauses like this one.
+The same two sessions (A: 24 marks; B: 5 min office noise, all stops false), at the waits production could use.
+
+| Setup | A: caught | A: false | B: false | B: dead air | B: stuck |
+|---|---|---|---|---|---|
+| 2.0 @ 0.65, 500 ms (production until Dec 17) | 19/24 | 1 | 25 | 134 s | 7 |
+| 2.0 @ 0.65, 400 ms | 22/24 | 3 | 29 | 157 s | 9 |
+| 2.0 @ 0.65, 300 ms | 23/24 | 7 | 31 | 171 s | 9 |
+| 2.0 @ 0.8, 500 ms | 11/24 | 0 | 18 | 81 s | 2 |
+| 1.2 @ 0.65, 500 ms | **10/24** | 2 | 8 | 22 s | 0 |
+| 1.2 @ 0.65, 400 ms | 14/24 | 2 | 10 | 32 s | 0 |
+| 1.2 @ 0.65, 250 ms | 22/24 | 3 | 19 | 50 s | 0 |
+| **1.2 @ 0.65, 200 ms** | **24/24** | 4 | 23 | 60 s | **0** |
+| 1.2 @ 0.5, 500 ms | 21/24 | 3 | 22 | 88 s | 1 |
+| 1.2 @ 0.5, 400 ms | 24/24 | 4 | 29 | 105 s | 2 |
+| 1.2 @ 0.5, 300 ms | 24/24 | 5 | 33 | 121 s | 2 |
+
+Earshot 1.2's speech score dips between syllables, so its runs are short: a long wait throws real speech away.
 
 ## Sweep · Dec 16
 The two saved sessions were replayed through 61 lane setups (`tools/vadlab/sweep.mjs`, same server code). The lab
