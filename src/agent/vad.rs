@@ -85,6 +85,7 @@ pub fn dbfs(pcm: &[i16]) -> f32 {
 
 /// One hop of the last frame: its loudness and the final verdict (model and loudness rule).
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)] // tools/vadlab reads the fields
 pub struct Hop {
     pub db: f32,
     pub speech: bool,
