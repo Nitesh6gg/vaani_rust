@@ -22,17 +22,11 @@ use super::{
     uuid_v4,
 };
 use crate::{
-    agent::{
-        calllog, extract,
-        handler::{self, ConnectFn, TransferFn},
-    },
-    callagent::{self, CallInfo},
+    agent::handler::{self, ConnectFn, TransferFn},
+    callagent::{self, CallEnd, CallInfo, PostCall, log_summary},
     campaign::runner::Probe,
     config::Config,
-    dograh::{
-        Store,
-        run::{RunCall, RunEnd, RunMeta},
-    },
+    dograh::{Store, run::RunCall},
     media::{call as media_call, ports::PortAllocator},
     metrics,
 };
@@ -112,45 +106,6 @@ struct Call {
     res: Mutex<Res>,
 }
 
-/// What a finished call hands to `record_run`.
-struct CallEnd {
-    meta: RunMeta,
-    run: tokio::task::JoinHandle<anyhow::Result<i64>>,
-    summary: calllog::Summary,
-    finisher: extract::Finisher,
-    duration: Duration,
-}
-
-/// The call's one summary line: what to chart and alert on (duration, turns,
-/// reply latency, interruptions, errors, outcome).
-fn log_summary(id: &str, duration: Duration, s: &calllog::Summary, stats: &media_call::MediaStats) {
-    let (p50, p95) = percentiles(&s.reply_latencies_ms);
-    let (w50, w95) = percentiles(&s.caller_waits_ms);
-    let audio = stats.caller_audio();
-    tracing::info!(call_id = %id, component = "agent", event = "call.summary", duration_s = duration.as_secs_f64().round() as u64,
-        disposition = s.end_reason.unwrap_or(calllog::USER_HANGUP), user_turns = s.user_turns, agent_replies = s.agent_replies,
-        bargeins = s.barge_ins, pauses = s.pauses, false_interruptions = s.false_interruptions,
-        held_speech = s.held_speech, held_delivered = s.held_delivered, nodes = ?s.nodes_visited,
-        recording_bytes = s.recording.pcm_len(), stt_audio_s = (s.stt_seconds * 10.0).round() / 10.0,
-        reply_latency_p50_ms = p50, reply_latency_p95_ms = p95,
-        caller_wait_p50_ms = w50, caller_wait_p95_ms = w95, errors = ?s.errors,
-        packets_in = stats.packets_in.load(Relaxed), packets_out = stats.packets_out.load(Relaxed),
-        silence_out = stats.silence_out.load(Relaxed), inbound_dropped = stats.inbound_dropped.load(Relaxed),
-        caller_audio = audio.shape(), first_caller_frame_ms = audio.first_ms, max_caller_gap_ms = audio.max_gap_ms,
-        caller_audio_end_gap_ms = audio.end_gap_ms, "call summary");
-}
-
-/// 50th and 95th percentile (nearest rank) of `v`, `None` when empty.
-fn percentiles(v: &[u64]) -> (Option<u64>, Option<u64>) {
-    if v.is_empty() {
-        return (None, None);
-    }
-    let mut s = v.to_vec();
-    s.sort_unstable();
-    let rank = |p: f64| s[((p * s.len() as f64).ceil() as usize).saturating_sub(1).min(s.len() - 1)];
-    (Some(rank(0.50)), Some(rank(0.95)))
-}
-
 pub struct Manager {
     pub(super) ari: Ari,
     cfg: Arc<Config>,
@@ -167,8 +122,8 @@ pub struct Manager {
     overloaded: OnceLock<Probe<bool>>,
     setup_sem: Arc<Semaphore>,
     prepare_sem: Arc<Semaphore>,
-    /// Ended calls finishing their Dograh record at once (`POST_CALL_WORKERS`).
-    post_call_sem: Arc<Semaphore>,
+    /// Ended calls finishing their Dograh record (`POST_CALL_WORKERS` at once).
+    pub(super) post: PostCall,
 }
 
 /// What happened to a ringing transfer destination.
@@ -181,10 +136,10 @@ enum TransferSignal {
 impl Manager {
     pub fn new(ari: Ari, cfg: Arc<Config>, store: Store) -> Arc<Self> {
         let ports = PortAllocator::new(cfg.media_port_base, cfg.media_port_count);
-        let (post_call_workers, setup_concurrency, prepare_concurrency) =
-            (cfg.post_call_workers, cfg.setup_concurrency, cfg.prepare_concurrency);
+        let (setup_concurrency, prepare_concurrency) = (cfg.setup_concurrency, cfg.prepare_concurrency);
         Arc::new(Self {
             ari,
+            post: PostCall::new(cfg.clone(), store.clone()),
             cfg,
             ports,
             store,
@@ -195,7 +150,6 @@ impl Manager {
             overloaded: OnceLock::new(),
             setup_sem: Arc::new(Semaphore::new(setup_concurrency)),
             prepare_sem: Arc::new(Semaphore::new(prepare_concurrency)),
-            post_call_sem: Arc::new(Semaphore::new(post_call_workers)),
         })
     }
 
@@ -547,7 +501,7 @@ impl Manager {
             self.teardown(&call);
         }
         if let Some(end) = ended {
-            self.record_run(id, end).await;
+            self.post.record(id, end).await;
         }
         crate::telemetry::forget_call(id);
     }
@@ -646,58 +600,6 @@ impl Manager {
 
         log_summary(&id, duration, &summary, &stats);
         Some(CallEnd { meta, run, summary, finisher, duration })
-    }
-
-    /// Completes the call's run in Dograh: conversation, usage, disposition, and
-    /// the recording and transcript uploaded to MinIO. Failures are logged; the
-    /// call itself is never affected. Runs AFTER teardown, so a slow upload never holds the call's port.
-    /// Writes the ended call's Dograh record, at most `POST_CALL_WORKERS` calls at a time: a burst of hang-ups
-    /// would otherwise open an extraction, a pair of uploads and several statements for every one of them at
-    /// once. A call waiting for a worker keeps its recording in memory (`vaani_post_call_waiting`).
-    async fn record_run(&self, id: &str, end: CallEnd) {
-        let waiting = metrics::Counted::new(&metrics::POST_CALL_WAITING);
-        let queued = std::time::Instant::now();
-        let Ok(_permit) = self.post_call_sem.acquire().await else { return };
-        drop(waiting);
-        let _running = metrics::Counted::new(&metrics::POST_CALL_RUNNING);
-        if queued.elapsed() >= Duration::from_secs(5) {
-            tracing::info!(call_id = %id, event = "post_call.queued", waited_ms = queued.elapsed().as_millis() as u64, "this call's record waited for a post-call worker");
-        }
-        self.record_run_now(id, end).await;
-    }
-
-    async fn record_run_now(&self, id: &str, mut end: CallEnd) {
-        // Dograh's end-of-call extraction, now that the call is torn down.
-        end.finisher.finish(&mut end.summary).await;
-        let run_id = match end.run.await {
-            Ok(Ok(run_id)) => run_id,
-            Ok(Err(e)) => {
-                tracing::error!(call_id = %id, component = "dograh", event = "run.create_failed", error = %format!("{e:#}"), "dograh run: not created; this call won't appear in Dograh");
-                return;
-            }
-            Err(_) => return,
-        };
-        crate::telemetry::set_run(id, run_id);
-        tracing::info!(call_id = %id, component = "dograh", event = "run.created", run_id, workflow_id = end.meta.workflow_id, "dograh run created");
-
-        if end.summary.recording_truncated {
-            tracing::warn!(call_id = %id, component = "media", event = "recording.truncated", "call recording hit its size cap; the end of the call is missing from it");
-        }
-        let recording = std::mem::take(&mut end.summary.recording).into_wav();
-        let recording_bytes = recording.len();
-        let storage = self.cfg.storage();
-        let run_end = RunEnd { summary: &end.summary, duration: end.duration, recording };
-        match self.store.finish_run(&end.meta, run_id, run_end, storage.as_ref()).await {
-            Ok(()) => tracing::info!(call_id = %id, component = "dograh", event = "run.completed", run_id,
-                disposition = end.summary.end_reason.unwrap_or(calllog::USER_HANGUP), events = end.summary.events.len(),
-                recording_bytes, minio = storage.is_some(), "dograh run completed"),
-            Err(e) => {
-                tracing::error!(call_id = %id, component = "dograh", event = "run.complete_failed", run_id, error = %format!("{e:#}"), "dograh run: completing it failed");
-                return;
-            }
-        }
-        // Dograh's cost job, likewise never triggered for Vaani's calls.
-        self.store.record_cost(id, &end.meta, run_id, &end.summary, end.duration).await;
     }
 
     /// A backstop against a wedged call burning billable telephony time: tears it down `after` from now.
@@ -912,6 +814,8 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{calllog, extract};
+    use crate::dograh::run::RunMeta;
     use crate::{
         ari::{Channel, Event},
         media::{FRAME_SIZE, audiosocket},
@@ -1722,18 +1626,18 @@ mod tests {
         let jobs: Vec<_> = (1..=6)
             .map(|i| {
                 let m = mgr.clone();
-                tokio::spawn(async move { m.record_run(&format!("c{i}"), call_end(i)).await })
+                tokio::spawn(async move { m.post.record(&format!("c{i}"), call_end(i)).await })
             })
             .collect();
         tokio::time::sleep(Duration::from_millis(150)).await;
-        assert_eq!(mgr.post_call_sem.available_permits(), 0, "both workers are busy while four calls wait");
+        assert_eq!(mgr.post.sem.available_permits(), 0, "both workers are busy while four calls wait");
         for j in jobs {
             j.await.unwrap();
         }
         assert_eq!(puts.lock().unwrap().len(), 6, "every call's recording was uploaded");
         assert!(peak.load(Relaxed) <= 2, "at most 2 uploads at once, saw {}", peak.load(Relaxed));
         assert!(started.elapsed() >= Duration::from_millis(1100), "six 400 ms uploads, two at a time: {:?}", started.elapsed());
-        assert_eq!(mgr.post_call_sem.available_permits(), 2, "the workers are free again");
+        assert_eq!(mgr.post.sem.available_permits(), 2, "the workers are free again");
         let rows = mgr
             .store
             .db()
@@ -1755,7 +1659,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let run = tokio::spawn(mgr.clone().run(ev_rx, cancel.clone()));
         let m = mgr.clone();
-        mgr.tracker.spawn(async move { m.record_run("c1", call_end(1)).await });
+        mgr.tracker.spawn(async move { m.post.record("c1", call_end(1)).await });
         tokio::time::sleep(Duration::from_millis(150)).await; // the upload is under way
         cancel.cancel();
         run.await.unwrap();
@@ -1778,7 +1682,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let run = tokio::spawn(mgr.clone().run(ev_rx, cancel.clone()));
         let m = mgr.clone();
-        mgr.tracker.spawn(async move { m.record_run("c1", call_end(1)).await });
+        mgr.tracker.spawn(async move { m.post.record("c1", call_end(1)).await });
         tokio::time::sleep(Duration::from_millis(150)).await;
         let started = std::time::Instant::now();
         cancel.cancel();
