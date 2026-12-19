@@ -124,6 +124,18 @@ WebSocket, no Asterisk in the call. Inbound calls and transfers stay on an ARI e
   up (BYE) and their records written, within `SHUTDOWN_WAIT_SECONDS`.
 - **Switch back:** `TELEPHONY=ari` (or unset) and restart; nothing else changes.
 
+### Before the first SIP campaign: the real-calls checklist
+
+Tick these on .88, in order; write what you measured in `BENCHMARK.md` ("Direct SIP calls").
+- [ ] Both peers allow 192.168.26.88 for SIP and RTP; heplify on .88 shows our SIP in Homer.
+- [ ] 10–20 test calls to voice_agent_230 (`OUTBOUND_TEST_CALL`), then to server225: the INVITEs in Homer match
+  `src/sip/fixtures/*.invite`; audio both ways; the peer's BYE ends the call at once; each Dograh run completes
+  (recording, transcript, `telephony` for the ones that did not connect).
+- [ ] The audio check: 20 Dec 11 recordings converted to µ-law and played into calls over the SIP path, and the same
+  over Asterisk, with the real STT; transcripts side by side. Pass: the SIP path's no worse.
+- [ ] One small campaign with `TELEPHONY=sip`: its statuses (busy / no-answer / rejected / failed), pause lengths and
+  CPU next to an ARI campaign's.
+
 ## Known limits (see `TECH_DEBT.md`, `SYSTEM_DESIGN.md`)
 
 - No drain mode; a stop drops live calls.
