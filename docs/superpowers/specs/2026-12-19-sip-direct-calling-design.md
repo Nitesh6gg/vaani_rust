@@ -20,6 +20,9 @@ transfers. The agent, Dograh records, recordings, call history and the campaign 
   dispositions as today (busy, no-answer, rejected, failed), call history, recording, transcript and cost.
 - Each peer receives an INVITE matching Asterisk's for that peer (section 5.4), checked by golden fixtures.
 - No peer is sent INVITEs faster than its cap (default 20/s).
+- **Every call's exact SIP result is kept** (section 5.8): the SIP code, the Q.850 cause and how it ended, in the
+  call's Dograh record and its logs, beside the unchanged status. Asterisk never gave us this.
+- **Encryption can be switched on later** without a rewrite (section 5.9).
 - SIP + RTP at most ~0.002 core per call at 1,000 calls (the R&D measured 0.0013–0.0018).
 - `TELEPHONY=ari` (the default) keeps today's behaviour, unchanged.
 
@@ -28,7 +31,9 @@ transfers. The agent, Dograh records, recordings, call history and the campaign 
 - Registration of any kind. **The engine never sends REGISTER**, least of all as `voice_agent`: Asterisk's
   registration carries Dograh's inbound organizations.
 - Digest authentication: neither peer has challenged an INVITE (0 of 5,246). A 401/407 is a dial failure with a clear log.
-- Session timers, re-INVITE/UPDATE initiated by us, SRTP/TLS, Opus, DTMF collection, GSM.
+- Session timers (the 30 s dead-media check already ends a dead call faster), re-INVITE/UPDATE initiated by us,
+  Opus, DTMF collection, GSM.
+- Turning encryption on now: the peers would need certificates, and their onward legs are plain anyway (5.9).
 - Our own RTP module: only if profiling shows RustRTC's per-frame `Bytes` matters (milestone 5).
 
 **Anti-goals (a failure even if calls connect)**
@@ -196,8 +201,8 @@ the dialer (org rate and concurrency limits, retries, breaker, routing by CLI), 
 
 ### 5.7 Logs, metrics, traces
 
-- Events: `sip.invite` (peer, number, SIP Call-ID), `sip.early_media`, `sip.answered`, `sip.failed` (code, cause,
-  status, after_cancel), `sip.cancel`, `sip.bye` (who), `sip.peer_unknown`, `sip.rate_wait` (DEBUG), `rtp.first_packet`,
+- Events: `sip.invite` (peer, number, SIP Call-ID), `sip.early_media`, `sip.answered`, `sip.failed` (sip_code,
+  cause, status, detail), `sip.cancel`, `sip.bye` (who), `sip.peer_unknown`, `sip.rate_wait` (DEBUG), `rtp.first_packet`,
   `rtp.dropped_pt`, `rtp.gaps`.
 - Metrics: `vaani_sip_responses_total{peer,code}`, `vaani_sip_invites_total{peer}`, `vaani_sip_rate_wait_seconds`,
   `vaani_rtp_dropped_total{why}`; the existing call and media metrics keep their names.
@@ -205,11 +210,45 @@ the dialer (org rate and concurrency limits, retries, breaker, routing by CLI), 
 - Homer: the engine's SIP is captured on .88 by a HEP agent (heplify, no code), so it appears in the same Homer 11 as
   Asterisk's today.
 
+### 5.8 The exact SIP result, kept with every call
+
+Today's status stays the one the dialer and Dograh use (`busy`, `no-answer`, …). Beside it, every SIP call keeps what
+actually happened:
+
+- `Outcome` (`src/ari/outbound.rs`) gains `sip_code: u16` (0 = none: the ARI path, or no response) and
+  `detail: &'static str` (`""`, `"ring_timeout"` when we CANCELed, `"no_response"` after Timer B). It stays `Copy`.
+- The dialer's `campaign.not_connected` log line adds `sip_code` and `detail`.
+- `mark_not_connected` (`src/dograh/outbound.rs`) adds one key to the run's `gathered_context`:
+  `"telephony": {"sip_code": 480, "q850_cause": 19, "detail": "ring_timeout"}`. Absent values are `null`: over ARI it
+  is `{"sip_code": null, "q850_cause": <Asterisk's cause>, "detail": null}`, so both backends can be compared. The
+  existing `call_tags` and `call_disposition` are unchanged.
+- A connected call logs the 200 on `sip.answered` and who sent the BYE on `sip.bye` (`by = "peer" | "agent"`).
+- `vaani_sip_responses_total{peer,code}` counts every final response.
+
+Example: a no-answer that today is just `NO_ANSWER` now also says whether the peer sent 480 or we gave up at 30 s,
+so "nobody picked up" can be told apart from "the peer refused to try".
+
+### 5.9 Encryption, ready for later
+
+Plain UDP SIP and RTP now (both peers are on the local network; their onward legs are unencrypted). Both libraries
+support encryption (rsipstack: SIP over TLS; rustrtc: SRTP), and the code keeps the places that would change to four:
+
+| Turning on | Where | What changes |
+|---|---|---|
+| SIP over TLS | `SipStack::start` (the transport) and the peer entry (`"transport": "tls"`) | a TLS listener/connection instead of UDP |
+| SRTP | `invite::sdp_offer` (`RTP/SAVP` + `a=crypto`), `media::Depacketizer::push` / `Packetizer::packet` | decrypt after receive, encrypt before send |
+
+No setting is added until a peer can do it (a switch with one possible value is dead code). When one can: add
+`transport` and `srtp` to that peer's entry, implement the four places, and test against the peer with TLS/SRTP on.
+
 ## 6. Testing
 
 - **Unit:** G.711 round-trip; the FIR (a 1 kHz tone through 8→16→8 within 0.5 dB; a 6 kHz tone cut ≥ 40 dB going
   16→8); repacketizing (30 ms and ptime-less packets into 20 ms frames); PT 101 dropped; the status table for every
   code above and the after-CANCEL rule.
+- **SIP result kept:** a not-connected run's `gathered_context.telephony` holds the code, cause and detail (480 →
+  `{480, 19, null}`, ring timeout → `{487, 19, "ring_timeout"}`, no response → `{null, null, "no_response"}`), and over
+  ARI `{null, <cause>, null}`; `call_tags`/`call_disposition` unchanged.
 - **Golden fixtures:** the two INVITEs of 5.4, built by `invite.rs`, compared byte for byte after masking.
 - **Protocol (testkit):** an in-process mock peer on rsipstack, for: answered → talked to → hung up by each side (the
   peer's BYE ends the call within one tick); 183 + early RTP then 200; each of 480, 603, 487, 408, 503, 500, 486, 404,
@@ -227,7 +266,7 @@ the dialer (org rate and concurrency limits, retries, breaker, routing by CLI), 
 1. **Skeleton + media (mock peer):** `TELEPHONY=sip` starts the endpoint; a call to the mock peer hears the agent and
    the agent hears the peer. *Done:* the answered-call protocol test passes; frames both ways; invariants hold.
 2. **Outbound + statuses + fixtures + rate cap:** the dialer places calls over SIP; every outcome maps to its status
-   once; both golden INVITEs match; the cap holds. *Done:* those tests pass, plus the runner tests with the SIP placer.
+   once and its SIP result is kept (5.8); both golden INVITEs match; the cap holds. *Done:* those tests pass, plus the runner tests with the SIP placer.
 3. **Load + audio check:** 1,000 calls at ≤ 0.002 core per call for SIP + RTP; transcripts no worse than Asterisk's.
    *Done:* numbers in `docs/BENCHMARK.md`.
 4. **Real calls:** voice_agent_230, then server225, then one campaign. *Done:* a campaign's numbers next to an ARI
@@ -236,7 +275,7 @@ the dialer (org rate and concurrency limits, retries, breaker, routing by CLI), 
 
 ## 8. Future
 
-Inbound over SIP (answer-when-ready, 503 refusal); transfer (REFER or engine bridge); overload back-off on a peer's 503
+Inbound over SIP (answer-when-ready, 503 refusal); transfer (REFER or engine bridge); TLS/SRTP per peer (5.9); overload back-off on a peer's 503
 (pause that peer briefly); our own RTP module.
 
 ## 9. Left to the builder
