@@ -2,3 +2,4 @@
 #![allow(dead_code)]
 
 pub mod g711;
+pub mod peers;

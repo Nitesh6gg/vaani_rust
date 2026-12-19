@@ -45,4 +45,5 @@ lto = "thin"
 codegen-units = 1
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

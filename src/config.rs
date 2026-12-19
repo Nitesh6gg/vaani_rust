@@ -4,6 +4,7 @@
 
 use crate::agent::vad::{Loudness, VadModel};
 use anyhow::{Context, Result, bail};
+use std::net::{IpAddr, SocketAddr};
 use std::{env, time::Duration};
 
 #[derive(Debug, Clone)]
@@ -107,6 +108,37 @@ pub struct Config {
     pub llm_retry_max_wait: Duration,
     pub llm_max_failed_turns: u32,
     pub llm_fallback_text: String,
+    /// How calls are placed (TELEPHONY): `ari` (Asterisk, the default) or `sip` (Vaani's outbound calls straight to the SIP peers).
+    pub telephony: Telephony,
+    /// The SIP listen address (SIP_BIND, default 0.0.0.0:5060).
+    #[allow(dead_code)] // read by sip::SipStack::start
+    pub sip_bind: SocketAddr,
+    /// The address put in Via/Contact and in the SDP (SIP_PUBLIC_IP; required with TELEPHONY=sip).
+    pub sip_public_ip: Option<IpAddr>,
+    /// The RTP port range (RTP_PORT_MIN/RTP_PORT_MAX, default 20000-40000).
+    pub rtp_port_min: u16,
+    pub rtp_port_max: u16,
+    /// The peers file (SIP_PEERS, JSON; required with TELEPHONY=sip).
+    pub sip_peers_path: String,
+    /// INVITEs per second to one peer (SIP_PEER_INVITE_RATE, default 20); a peer's `invite_rate` overrides it.
+    pub sip_peer_invite_rate: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Telephony {
+    Ari,
+    Sip,
+}
+
+impl std::str::FromStr for Telephony {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ari" => Ok(Telephony::Ari),
+            "sip" => Ok(Telephony::Sip),
+            _ => bail!("config: TELEPHONY must be ari or sip, got {s:?}"),
+        }
+    }
 }
 
 fn get(key: &str, default: &str) -> String {
@@ -234,6 +266,16 @@ impl Config {
             llm_retry_max_wait: ms("LLM_RETRY_MAX_WAIT_MS", 2000)?,
             llm_max_failed_turns: get_num("LLM_MAX_FAILED_TURNS", 3)?,
             llm_fallback_text: get("LLM_FALLBACK_TEXT", ""),
+            telephony: get("TELEPHONY", "ari").parse()?,
+            sip_bind: get("SIP_BIND", "0.0.0.0:5060").parse().context("config: SIP_BIND must be ip:port")?,
+            sip_public_ip: match get("SIP_PUBLIC_IP", "") {
+                v if v.is_empty() => None,
+                v => Some(v.parse().with_context(|| format!("config: SIP_PUBLIC_IP={v:?} is not an IP address"))?),
+            },
+            rtp_port_min: get_num("RTP_PORT_MIN", 20000)?,
+            rtp_port_max: get_num("RTP_PORT_MAX", 40000)?,
+            sip_peers_path: get("SIP_PEERS", ""),
+            sip_peer_invite_rate: get_num("SIP_PEER_INVITE_RATE", 20)?,
         };
         c.validate()?;
         Ok(c)
@@ -300,6 +342,20 @@ impl Config {
         }
         if self.dograh_db_max_conns == 0 {
             bail!("config: DOGRAH_DB_MAX_CONNS must be at least 1");
+        }
+        if self.telephony == Telephony::Sip {
+            if self.sip_public_ip.is_none() {
+                bail!("config: TELEPHONY=sip needs SIP_PUBLIC_IP (the address the peers send SIP and RTP to)");
+            }
+            if self.sip_peers_path.is_empty() {
+                bail!("config: TELEPHONY=sip needs SIP_PEERS (the peers file)");
+            }
+            if self.rtp_port_min < 1024 || self.rtp_port_min >= self.rtp_port_max {
+                bail!("config: RTP_PORT_MIN must be >= 1024 and below RTP_PORT_MAX, got {}-{}", self.rtp_port_min, self.rtp_port_max);
+            }
+            if self.sip_peer_invite_rate < 1 {
+                bail!("config: SIP_PEER_INVITE_RATE must be at least 1");
+            }
         }
         Ok(())
     }
@@ -369,6 +425,13 @@ impl Config {
             llm_retry_max_wait: Duration::from_millis(50),
             llm_max_failed_turns: 3,
             llm_fallback_text: String::new(),
+            telephony: Telephony::Ari,
+            sip_bind: "127.0.0.1:0".parse().unwrap(),
+            sip_public_ip: None,
+            rtp_port_min: 20000,
+            rtp_port_max: 40000,
+            sip_peers_path: String::new(),
+            sip_peer_invite_rate: 20,
         }
     }
 }
@@ -409,5 +472,28 @@ mod tests {
         }
         (c.post_call_workers, c.shutdown_wait, c.redis_pool_size) = (8, Duration::from_secs(120), 64);
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn sip_needs_a_public_ip_and_peers() {
+        let mut c = valid();
+        assert_eq!(c.telephony, Telephony::Ari);
+        assert_eq!("sip".parse::<Telephony>().unwrap(), Telephony::Sip);
+        assert_eq!("ari".parse::<Telephony>().unwrap(), Telephony::Ari);
+        assert!("pjsip".parse::<Telephony>().is_err());
+        c.telephony = Telephony::Sip;
+        c.sip_peers_path = "/etc/vaani/peers.json".into();
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("SIP_PUBLIC_IP"), "{err}");
+        c.sip_public_ip = Some("192.168.26.88".parse().unwrap());
+        assert!(c.validate().is_ok());
+        c.sip_peers_path.clear();
+        assert!(c.validate().unwrap_err().to_string().contains("SIP_PEERS"));
+        c.sip_peers_path = "p.json".into();
+        (c.rtp_port_min, c.rtp_port_max) = (40000, 20000);
+        assert!(c.validate().is_err());
+        (c.rtp_port_min, c.rtp_port_max) = (20000, 40000);
+        c.sip_peer_invite_rate = 0;
+        assert!(c.validate().is_err());
     }
 }
