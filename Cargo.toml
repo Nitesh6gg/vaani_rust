@@ -8,6 +8,7 @@ description = "Real-time voice agent: Asterisk ARI + AudioSocket media plane + S
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
+bytes = "1"
 deadpool-postgres = "0.14"
 earshot = "2"
 # The VAD before Dec 9, selectable with VAD_MODEL=earshot12.
@@ -23,6 +24,7 @@ redis = { version = "1.8.1", features = ["tokio-comp", "connection-manager", "sc
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "query", "stream"] }
 libc = "0.2"
+rsipstack = "=0.8.13"
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

@@ -13,6 +13,7 @@ mod dograh;
 mod load;
 mod media;
 mod metrics;
+mod sip;
 mod telemetry;
 #[cfg(test)]
 mod testkit;

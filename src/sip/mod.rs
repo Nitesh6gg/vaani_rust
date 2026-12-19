@@ -1,0 +1,4 @@
+// The module is wired into main in Task 11 (TELEPHONY=sip); until then most of it is unused by the binary.
+#![allow(dead_code)]
+
+pub mod g711;
