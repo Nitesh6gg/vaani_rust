@@ -720,7 +720,7 @@ mod tests {
         store.mark_run_running(run).await.unwrap();
         assert!(store.stale_runs(later, false, &[]).await.unwrap().is_empty(), "a running call isn't stale unless after a restart");
         assert_eq!(store.stale_runs(later, true, &[]).await.unwrap()[0].state, "running");
-        store.mark_not_connected(run, 3, "busy").await.unwrap();
+        store.mark_not_connected(run, 3, &crate::ari::outbound::Outcome::unanswered("busy", 17)).await.unwrap();
         let r = db.query_one("SELECT is_completed, state, gathered_context::text FROM workflow_runs WHERE id = $1", &[&run]).await.unwrap();
         assert_eq!((r.get::<_, bool>(0), r.get::<_, String>(1).as_str()), (true, "completed"));
         let g: Value = serde_json::from_str(&r.get::<_, String>(2)).unwrap();

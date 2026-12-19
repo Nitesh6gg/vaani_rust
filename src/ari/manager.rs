@@ -1336,7 +1336,7 @@ mod tests {
             assert!(line.contains("appArgs=outbound%2C77") && line.contains("timeout=30") && line.contains("callerId=0739999"), "{line}");
             mgr.on_event(Event::ChannelDestroyed { channel: channel(&id), cause, cause_txt: "x".into() });
             mgr.on_event(Event::ChannelDestroyed { channel: channel(&id), cause: 16, cause_txt: "again".into() });
-            assert_eq!(done.recv().await.unwrap(), Outcome { connected: false, status, cause });
+            assert_eq!(done.recv().await.unwrap(), Outcome::unanswered(status, cause));
             assert!(done.try_recv().is_err(), "Done is called exactly once");
             assert!(mgr.outbound.lock().unwrap().is_empty());
         }
@@ -1449,10 +1449,7 @@ mod tests {
 
         // Hangup: the call is over -> Done(connected); the agent completes the SAME run.
         mgr.on_event(Event::StasisEnd { channel: channel(&id) });
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), done.recv()).await.unwrap().unwrap(),
-            Outcome { connected: true, status: "", cause: 0 }
-        );
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), done.recv()).await.unwrap().unwrap(), Outcome::connected());
         wait_for("the run to complete", || mgr.calls.lock().unwrap().is_empty()).await;
         let mut row = None;
         for _ in 0..200 {

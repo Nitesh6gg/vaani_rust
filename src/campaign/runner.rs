@@ -475,7 +475,7 @@ impl Runner {
             self.track(run_id, false);
             metrics::campaign_outcome(STATUS_FAILED);
             self.record_outcome(c, true).await;
-            self.mark_not_connected(c, run_id, STATUS_FAILED).await;
+            self.mark_not_connected(c, run_id, &Outcome::unanswered(STATUS_FAILED, 0)).await;
             return self.give_back(&q, &slot).await;
         }
 
@@ -544,8 +544,8 @@ impl Runner {
         }
     }
 
-    async fn mark_not_connected(&self, c: &Campaign, run_id: i64, status: &str) {
-        if let Err(e) = self.store.mark_not_connected(run_id, c.organization_id, status).await {
+    async fn mark_not_connected(&self, c: &Campaign, run_id: i64, out: &Outcome) {
+        if let Err(e) = self.store.mark_not_connected(run_id, c.organization_id, out).await {
             tracing::error!(component = "campaign", event = "campaign.run_update_failed", run_id, error = %format!("{e:#}"), "campaign: completing an unconnected call's run failed");
         }
     }
@@ -619,6 +619,8 @@ impl Runner {
             run_id,
             status = out.status,
             cause = out.cause,
+            sip_code = out.sip_code,
+            detail = out.detail,
             "campaign call did not connect"
         );
 
@@ -639,7 +641,7 @@ impl Runner {
                 tracing::error!(component = "campaign", event = "campaign.retry_failed", campaign_id = c.id, queued_run_id = q.id, error = %format!("{e:#}"), "campaign: retry bookkeeping failed");
             }
         }
-        self.mark_not_connected(c, run_id, out.status).await;
+        self.mark_not_connected(c, run_id, &out).await;
     }
 
     /// Completes campaign `c` when nothing is left to do: no contact queued (a retry due later counts),
@@ -704,7 +706,7 @@ impl Runner {
             let res = if run.state == "running" {
                 self.store.mark_interrupted(run.id, run.org_id).await
             } else {
-                self.store.mark_not_connected(run.id, run.org_id, STATUS_FAILED).await
+                self.store.mark_not_connected(run.id, run.org_id, &Outcome::unanswered(STATUS_FAILED, 0)).await
             };
             match res {
                 Ok(()) => {
@@ -854,7 +856,7 @@ mod tests {
     }
 
     fn out(connected: bool, status: &'static str, cause: i64) -> Outcome {
-        Outcome { connected, status, cause }
+        Outcome { connected, status, cause, sip_code: 0, detail: "" }
     }
 
     #[tokio::test]

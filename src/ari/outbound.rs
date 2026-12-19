@@ -33,13 +33,21 @@ pub struct Outcome {
     /// no-answer, rejected, failed), for the caller to complete the run.
     pub connected: bool,
     pub status: &'static str,
-    /// Asterisk's hangup cause, if there was one.
+    /// The Q.850 hangup cause (Asterisk's, or mapped from the SIP response as chan_sip does), 0 if none.
     pub cause: i64,
+    /// The SIP final response of a call we placed over SIP ourselves, 0 if none (ARI calls, no response).
+    pub sip_code: u16,
+    /// "" or why a SIP call ended without a usable response: "ring_timeout" (we cancelled), "no_response".
+    pub detail: &'static str,
 }
 
 impl Outcome {
-    fn unanswered(status: &'static str, cause: i64) -> Self {
-        Self { connected: false, status, cause }
+    pub fn unanswered(status: &'static str, cause: i64) -> Self {
+        Self { connected: false, status, cause, sip_code: 0, detail: "" }
+    }
+
+    pub fn connected() -> Self {
+        Self { connected: true, status: "", cause: 0, sip_code: 0, detail: "" }
     }
 }
 
@@ -216,7 +224,7 @@ impl Manager {
     pub(super) fn finish_outbound(&self, call_id: &str, oc: &OutboundCall) {
         self.outbound.lock().unwrap().remove(call_id);
         if oc.state.lock().unwrap().agent_started {
-            oc.finish(Outcome { connected: true, status: "", cause: 0 });
+            oc.finish(Outcome::connected());
         } else {
             oc.finish(Outcome::unanswered(STATUS_FAILED, 0));
         }
