@@ -414,7 +414,7 @@ pub fn parse_proc(stat: &str, status: &str) -> ProcStats {
     }
 }
 
-fn proc_stats() -> ProcStats {
+pub fn proc_stats() -> ProcStats {
     let read = |p| std::fs::read_to_string(p).unwrap_or_default();
     parse_proc(&read("/proc/self/stat"), &read("/proc/self/status"))
 }

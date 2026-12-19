@@ -444,6 +444,33 @@ metrics scraped every 10 s. Release build.
   measured rather than projected.
 
 
+## Direct SIP calls (`TELEPHONY=sip`), Dec 19, development sandbox, not production
+
+What the SIP path costs per call: SIP dialog + RTP in, G.711 decode and 8→16 kHz, the 20 ms writer with 16→8 kHz and
+encode, RTP out. `bench_sip_calls` (`src/sip/bench.rs`) places N calls through the placer's own pieces (endpoint,
+INVITE, answer parse, `media::spawn`) against SIPp peers on loopback (`rnd/direct-sip/sipp/uas_pcmu.xml`: 183 + 200
+with SDP, then real speech streamed until the BYE), 20 calls/s, with the agent replaced by an echo of the newest caller
+frame each tick. Process CPU and RSS over a 30 s window after a 10 s settle. The box: 4 cores, 15 GB, and the SIPp peers
+(one per 90 calls) on the same cores.
+
+`BENCH_CALLS=1000 cargo test --release bench_sip_calls -- --ignored --nocapture`
+
+| Calls | Cores | Core per call | RSS | Caller frames dropped | Ticks late > 5 ms | RTP dropped (pt / malformed) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 0.18 | 0.00092 | 39 MB | 0 | 0 of 300k | 0 / 0 |
+| 500 | 0.53 | 0.00105 | 78 MB | 0 | 0 of 751k | 0 / 0 |
+| 1,000 | 0.90 | **0.00090** | 139 MB | 0 | 151 of 1.5M (0.01%) | 0 / 0 |
+
+- Pass mark was ≤ 0.002 core per call at 1,000 with no dropped frames: met. The late ticks at 1,000 are the shared box
+  (twelve SIPp processes streaming 1,000 calls beside the engine), as in the R&D's run (125 at 1,000 on the same box).
+- For scale: the whole engine costs 0.0077 core per talking call over ARI (Dec 11) and Asterisk 0.0040 on its own box;
+  the SIP path in-process is ~0.001, about a quarter of Asterisk's, with no second machine. Half the R&D spike's RSS
+  (139 vs 248 MB at 1,000): fixed 640-byte frames and one UDP socket per call, no RustRTC.
+- Own RTP module vs RustRTC (plan Task 12 step 2): not needed. RustRTC was never used: the media plane was written as
+  our own small RTP module from the start (plan Task 6 ruling), so there is no per-frame `Bytes` to profile.
+- Not yet measured: the audio check (20 Dec 11 recordings through the SIP path vs through Asterisk, real STT,
+  transcripts side by side). It needs the recordings, Sarvam keys and the Asterisk box; it is on the real-calls checklist.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.

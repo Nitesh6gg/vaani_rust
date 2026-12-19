@@ -1,5 +1,7 @@
 //! Direct SIP calling (`TELEPHONY=sip`): Vaani's outbound calls go straight to the SIP peers, no Asterisk.
 
+#[cfg(test)]
+mod bench;
 pub mod dial;
 pub mod g711;
 pub mod invite;
