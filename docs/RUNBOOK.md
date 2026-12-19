@@ -9,7 +9,8 @@ exist yet. Settings are in the `README.md` environment table, measured numbers i
   (`DOGRAH_DB_URL`), MinIO settings, Sarvam keys through Dograh, and Redis only if campaigns are enabled. One process connects one ARI
   WebSocket under `ARI_APP`; **no two engines may share an app name** (Asterisk sends a Stasis app's events only to the most
   recently connected client).
-- **Health:** `GET :9091/healthz` is 200 only while the ARI WebSocket is connected (503 `ari disconnected` otherwise).
+- **Health:** `GET :9091/healthz` is 200 only while the ARI WebSocket is connected (503 `ari disconnected` otherwise;
+  with `TELEPHONY=sip`, 200 while the process is up).
   `GET :9091/metrics` is Prometheus text. The address is `METRICS_ADDR`.
 - **Stop (SIGTERM or Ctrl-C):** **every call in progress is hung up at once** (there is no drain mode: not built), then the
   process waits up to `SHUTDOWN_WAIT_SECONDS` (60) for ended calls to finish writing their Dograh records and exits as soon as
@@ -92,6 +93,36 @@ story of one call.
   line noise that ran to the 10 s cap (`TECH_DEBT.md` #23).
 - **Asterisk looks busy:** read per-thread CPU, not the `htop` process row (which sums all threads); the monitor script
   and what to read in it are in `ASTERISK.md` section 6.
+
+## Running Vaani's outbound over SIP
+
+`TELEPHONY=sip` sends the engine's outbound (campaign and `OUTBOUND_TEST_CALL`) calls straight to the SIP peers: no ARI
+WebSocket, no Asterisk in the call. Inbound calls and transfers stay on an ARI engine.
+
+- **Settings:** `SIP_BIND` (UDP, `0.0.0.0:5060`), `SIP_PUBLIC_IP` (our address in Via, Contact and SDP: 192.168.26.88),
+  `RTP_PORT_MIN`/`RTP_PORT_MAX` (one even port per call), `SIP_PEERS`, `SIP_PEER_INVITE_RATE` (README table).
+- **The peers file** (`SIP_PEERS`), one entry per peer, named as the dialer names it (`sip_trunks.asterisk_peer`, the
+  org's `outbound_trunk`); `host` must be an IP:
+  ```json
+  {
+    "server225":       { "host": "192.168.26.225", "port": 50660 },
+    "voice_agent_230": { "host": "192.168.26.230", "port": 5080, "from_user": "voice_agent",
+                         "from_host": "192.168.26.230:5080", "contact_user": "voice_agent" }
+  }
+  ```
+  A peer the dialer names but the file lacks fails the dial (`sip.peer_unknown`) and the contact is requeued.
+- **The allow-list:** the peers trust by source IP and never see a REGISTER from us (the engine never sends one); each peer
+  must allow .88 for SIP (its SIP port) and RTP (`RTP_PORT_MIN..MAX`, UDP).
+- **Homer:** run a HEP agent on .88 (`heplify -i any -hs <homer>:9060 -m SIP`), so the engine's SIP shows in Homer 11
+  beside Asterisk's.
+- **Health:** in SIP mode `/healthz` is 200 while the process is up (there is no ARI connection to watch); read
+  `vaani_sip_responses_total{peer,code}` (a peer answering only `timeout` is unreachable or not allowing us),
+  `vaani_sip_invites_total{peer}`, `vaani_sip_rate_wait_seconds`, `vaani_rtp_dropped_total{why}`.
+- **Logs:** `sip.invite` → `sip.early_media` → `sip.answered` → `sip.bye` (`who`: peer, agent, vaani), or `sip.cancel` /
+  `sip.failed` (`sip_code`, `cause`, `status`). Dograh's run keeps `telephony.sip_code`/`q850_cause` for calls that did not connect.
+- **Stop:** no new dials; ringing calls are CANCELled (each reported `failed`, retried as over ARI), answered calls are hung
+  up (BYE) and their records written, within `SHUTDOWN_WAIT_SECONDS`.
+- **Switch back:** `TELEPHONY=ari` (or unset) and restart; nothing else changes.
 
 ## Known limits (see `TECH_DEBT.md`, `SYSTEM_DESIGN.md`)
 

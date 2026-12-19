@@ -69,18 +69,29 @@ async fn main() -> Result<()> {
     metrics::init_series();
     tokio::spawn(metrics::serve(cfg.metrics_addr.clone()));
 
-    let ari = ari::Ari::new(&cfg.ari_url, &cfg.ari_user, &cfg.ari_pass, &cfg.ari_app);
-    let url = ari::events_url(&cfg.ari_url, &cfg.ari_app, &cfg.ari_user, &cfg.ari_pass).context("ari")?;
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let (conn_tx, mut conn_rx) = watch::channel(false);
-    tokio::spawn(ari::run_events(url, ev_tx, conn_tx, cancel.clone()));
-    tokio::spawn(async move {
-        while conn_rx.changed().await.is_ok() {
-            metrics::ARI_CONNECTED.store(*conn_rx.borrow(), std::sync::atomic::Ordering::Relaxed);
+    // TELEPHONY=sip: outbound calls straight to the SIP peers, no Asterisk (inbound stays on ARI's deployment);
+    // otherwise ARI, as always.
+    let (manager, sip_placer, placer): (_, _, Arc<dyn campaign::runner::CallPlacer>) = match cfg.telephony {
+        config::Telephony::Ari => {
+            let ari = ari::Ari::new(&cfg.ari_url, &cfg.ari_user, &cfg.ari_pass, &cfg.ari_app);
+            let url = ari::events_url(&cfg.ari_url, &cfg.ari_app, &cfg.ari_user, &cfg.ari_pass).context("ari")?;
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let (conn_tx, mut conn_rx) = watch::channel(false);
+            tokio::spawn(ari::run_events(url, ev_tx, conn_tx, cancel.clone()));
+            tokio::spawn(async move {
+                while conn_rx.changed().await.is_ok() {
+                    metrics::ARI_CONNECTED.store(*conn_rx.borrow(), std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            let manager = ari::manager::Manager::new(ari, cfg.clone(), store.clone());
+            (Some((manager.clone(), ev_rx)), None, Arc::new(manager) as _)
         }
-    });
-
-    let manager = ari::manager::Manager::new(ari, cfg.clone(), store.clone());
+        config::Telephony::Sip => {
+            metrics::SIP_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let placer = sip::start(cfg.clone(), store.clone()).await?;
+            (None, Some(placer.clone()), Arc::new(placer) as _)
+        }
+    };
 
     // Over LOAD_SHED_CPU_PERCENT: no new calls, in or out (calls up are kept).
     let guard = load::Guard::new(cfg.load_shed_cpu_percent, cfg.load_resume_percent).map(Arc::new);
@@ -92,8 +103,8 @@ async fn main() -> Result<()> {
             async move { g.run(cancel).await }
         });
     }
-    if let Some(f) = overloaded.clone() {
-        manager.set_overloaded(f);
+    if let (Some(f), Some((m, _))) = (overloaded.clone(), &manager) {
+        m.set_overloaded(f);
     }
     let runner = if cfg.campaigns_enabled {
         let lim = campaign::limiter::Limiter::connect_with(&cfg.redis_url, cfg.outbound_max_calls, cfg.redis_pool_size).await?;
@@ -103,13 +114,13 @@ async fn main() -> Result<()> {
             ring_timeout: cfg.outbound_ring_timeout,
             workers: cfg.campaign_dial_workers,
             overloaded,
-            setting_up: Some({
-                let m = manager.clone();
+            // SIP calls take no setup turn at Asterisk.
+            setting_up: manager.as_ref().map(|(m, _)| {
+                let m = m.clone();
                 Arc::new(move || m.setting_up()) as campaign::runner::Probe<usize>
             }),
             max_setting_up: cfg.outbound_max_setup,
         };
-        let placer: Arc<dyn campaign::runner::CallPlacer> = Arc::new(manager.clone());
         let runner = campaign::runner::Runner::new(store.clone(), lim, placer.clone(), rcfg, cancel.clone());
         tracing::info!(
             poll_s = cfg.campaign_poll.as_secs(),
@@ -130,14 +141,23 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let run = tokio::spawn(manager.run(ev_rx, cancel.clone()));
+    let run = manager.map(|(m, ev_rx)| tokio::spawn(m.run(ev_rx, cancel.clone())));
 
-    tracing::info!(ari = %cfg.ari_url, app = %cfg.ari_app, media_ip = %cfg.media_ip,
-        ports = format!("{}..{}", cfg.media_port_base, cfg.media_port_base + cfg.media_port_count), "vaani ready");
+    match cfg.telephony {
+        config::Telephony::Ari => tracing::info!(ari = %cfg.ari_url, app = %cfg.ari_app, media_ip = %cfg.media_ip,
+            ports = format!("{}..{}", cfg.media_port_base, cfg.media_port_base + cfg.media_port_count), "vaani ready"),
+        config::Telephony::Sip => tracing::info!(telephony = "sip", sip_bind = %cfg.sip_bind, peers = %cfg.sip_peers_path,
+            rtp_ports = format!("{}..{}", cfg.rtp_port_min, cfg.rtp_port_max), "vaani ready"),
+    }
     shutdown_signal().await;
     tracing::info!("shutting down");
     cancel.cancel();
-    run.await.context("manager")?;
+    if let Some(run) = run {
+        run.await.context("manager")?;
+    }
+    if let Some(p) = sip_placer {
+        p.shutdown().await;
+    }
     if let Some(r) = runner {
         r.await.context("campaign runner")?;
     }

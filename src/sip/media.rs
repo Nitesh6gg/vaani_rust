@@ -85,10 +85,12 @@ impl Depacketizer {
     pub fn push(&mut self, rtp: &[u8], stats: &MediaStats, out: &mut impl FnMut(Frame)) {
         let Some((pt, seq, payload)) = parse(rtp) else {
             stats.malformed.fetch_add(1, Relaxed);
+            metrics::RTP_DROPPED[metrics::RTP_DROPPED_MALFORMED].fetch_add(1, Relaxed);
             return;
         };
         if pt != self.codec.payload_type() {
             stats.rtp_dropped_pt.fetch_add(1, Relaxed);
+            metrics::RTP_DROPPED[metrics::RTP_DROPPED_PT].fetch_add(1, Relaxed);
             return;
         }
         if self.last_seq.is_some_and(|last| seq != last.wrapping_add(1)) {
@@ -322,8 +324,10 @@ mod tests {
         let stats = MediaStats::default();
         let mut d = Depacketizer::new(Codec::Pcmu);
         let packets: Vec<_> = (0..7).map(|i| rtp(101, i, &[0; 160])).collect();
+        let before = metrics::RTP_DROPPED[metrics::RTP_DROPPED_PT].load(Relaxed);
         assert!(frames(&mut d, &stats, &packets).is_empty());
         assert_eq!(stats.rtp_dropped_pt.load(Relaxed), 7);
+        assert!(metrics::RTP_DROPPED[metrics::RTP_DROPPED_PT].load(Relaxed) >= before + 7, "vaani_rtp_dropped_total{{why=\"pt\"}}");
     }
 
     #[test]
@@ -339,9 +343,14 @@ mod tests {
         ext[0] |= 0x10; // an extension header that isn't there
         let mut csrc = rtp(0, 4, &[0xff; 4]);
         csrc[0] |= 0x0f; // 15 CSRCs in 4 bytes
+        let before = metrics::RTP_DROPPED[metrics::RTP_DROPPED_MALFORMED].load(Relaxed);
         let got = frames(&mut d, &stats, &[vec![0x80, 0, 0, 1, 2], v1, padded, ext, csrc, vec![]]);
         assert!(got.is_empty());
         assert_eq!(stats.malformed.load(Relaxed), 6);
+        assert!(
+            metrics::RTP_DROPPED[metrics::RTP_DROPPED_MALFORMED].load(Relaxed) >= before + 6,
+            "vaani_rtp_dropped_total{{why=\"malformed\"}}"
+        );
         // an odd payload length is fine: G.711 is a byte a sample
         assert!(frames(&mut d, &stats, &[rtp(0, 5, &[0xff; 161])]).len() == 1);
     }
