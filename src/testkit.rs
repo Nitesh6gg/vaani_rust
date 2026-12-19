@@ -295,7 +295,7 @@ pub(crate) const CAMPAIGN_SCHEMA: &str = r#"
         created_at timestamptz, recording_url text, transcript_url text, storage_backend text, campaign_id int, queued_run_id int);
 "#;
 
-/// Captures the log lines of calls whose id starts with `cap-`, so a test can assert on what the engine logged (its `event`
+/// Captures the log lines of calls whose id starts with `cap-` (or `vaani-sip-`, a SIP call), so a test can assert on what the engine logged (its `event`
 /// and fields). The subscriber is global and installed once; other tests are unaffected.
 pub(crate) mod logs {
     use std::{collections::BTreeMap, fmt::Debug, sync::Mutex, sync::Once};
@@ -324,7 +324,7 @@ pub(crate) mod logs {
         fn on_event(&self, e: &Event<'_>, _: Context<'_, S>) {
             let mut v = Fields::default();
             e.record(&mut v);
-            if v.0.get("call_id").is_some_and(|c| c.starts_with("cap-")) {
+            if v.0.get("call_id").is_some_and(|c| c.starts_with("cap-") || c.starts_with("vaani-sip-")) {
                 EVENTS.lock().unwrap().push(v.0);
             }
         }

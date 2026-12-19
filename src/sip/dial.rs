@@ -1,15 +1,19 @@
 //! The dialer's SIP placer: one outbound call from the INVITE to its outcome (or to the agent, once answered).
 
 use super::SipStack;
-use super::invite::{cli10, invite_option, parse_endpoint, sdp_offer};
+use super::invite::{cli10, invite_option, parse_answer, parse_endpoint, sdp_offer};
+use super::media;
 use super::peers::Peers;
 use super::status::{Final, outcome_for};
+use crate::agent::handler;
 use crate::ari::outbound::{DialRequest, Done, Outcome};
-use crate::callagent::PostCall;
+use crate::callagent::{self, CallEnd, CallInfo, PostCall, log_summary};
 use crate::campaign::runner::CallPlacer;
 use crate::config::Config;
 use crate::dograh::Store;
+use crate::dograh::outbound::STATUS_FAILED;
 use crate::media::ports::PortAllocator;
+use crate::metrics;
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
 use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver};
@@ -21,7 +25,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+
+/// After the workflow's max duration, how long the agent's own goodbye may take before the call is torn down (as ARI's).
+const BACKSTOP_GRACE: Duration = Duration::from_secs(60);
 
 /// Places Vaani's outbound calls straight to the SIP peers (`TELEPHONY=sip`).
 pub struct SipPlacer {
@@ -155,15 +163,176 @@ impl SipPlacer {
         done(outcome);
     }
 
-    /// The callee answered.
-    async fn run_answered(self: Arc<Self>, call: SipCall, _answer_sdp: &str, done: Done) {
-        // The agent comes in the next change; until then an answered call is hung up as failed.
-        let _ = call.dialog.hangup().await;
-        self.stack.dialog_layer().remove_dialog(&call.dialog.id());
-        self.ports.free(call.port_index);
-        let _ = (&self.store, &self.post, &call.socket, &call.req.run_id);
-        done(Outcome::unanswered(crate::dograh::outbound::STATUS_FAILED, 0));
+    /// The callee answered: the agent runs the call on the dialer's run, then its record is written.
+    async fn run_answered(self: Arc<Self>, mut call: SipCall, answer_sdp: &str, done: Done) {
+        let id = call.id.clone();
+        let cancel = CancellationToken::new();
+        tracing::info!(call_id = %id, component = "sip", event = "sip.answered", run_id = call.req.run_id, "call answered");
+        // The peer's BYE (Terminated) ends the call at once; in-dialog re-INVITE/UPDATE/OPTIONS get 200.
+        let ended_by_peer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let states = tokio::spawn(serve_dialog(
+            id.clone(),
+            std::mem::replace(&mut call.states, tokio::sync::mpsc::unbounded_channel().1),
+            answer_offer(&self, call.port_index),
+            cancel.clone(),
+            ended_by_peer.clone(),
+        ));
+
+        let info = CallInfo {
+            id: id.clone(),
+            caller_number: call.req.caller_id.clone(),
+            called_number: call.req.called.clone(),
+            direction: "outbound",
+            workflow_id: Some(call.req.workflow_id),
+            run_id: Some(call.req.run_id),
+            variables: std::mem::take(&mut call.req.variables),
+        };
+        let ready = match parse_answer(answer_sdp) {
+            Ok(media) => callagent::prepare(&self.cfg, &self.store, &info, &cancel).await.map(|p| (media, p)),
+            Err(e) => Err(e),
+        };
+        let ((remote, codec), prepared) = match ready {
+            Ok(v) if !cancel.is_cancelled() => v,
+            other => {
+                if let Err(e) = other {
+                    tracing::error!(call_id = %id, component = "sip", event = "call.setup_failed", error = %format!("{e:#}"), "answered, but the agent can't start; hanging up");
+                }
+                self.end(&call.id, &call.dialog, call.port_index, &cancel, &ended_by_peer, states).await;
+                return done(Outcome::unanswered(STATUS_FAILED, 0));
+            }
+        };
+        crate::telemetry::start_call(&id, &[("direction", "outbound".to_string())], Some(call.req.run_id));
+        metrics::call_started("outbound");
+
+        // Without MAX_CALL_DURATION_SECONDS, the workflow's own limit (+ a grace for the goodbye) is the backstop.
+        if self.cfg.max_call_duration.is_zero() && prepared.max_duration() > Duration::ZERO {
+            let (after, c, d) = (prepared.max_duration() + BACKSTOP_GRACE, cancel.clone(), call.dialog.clone());
+            let call_id = id.clone();
+            self.tracker.spawn(async move {
+                tokio::select! {
+                    _ = c.cancelled() => {}
+                    _ = tokio::time::sleep(after) => {
+                        tracing::warn!(call_id = %call_id, event = "call.max_duration_backstop", after_s = after.as_secs(), "max call duration reached; hanging up");
+                        let _ = d.hangup().await;
+                        c.cancel();
+                    }
+                }
+            });
+        }
+
+        let meta = prepared.run_meta();
+        let (store, run_id) = (self.store.clone(), call.req.run_id);
+        let run = tokio::spawn(async move { store.mark_run_running(run_id).await.map(|()| run_id) });
+
+        // Early media (the 183's RTP) must never reach the agent: drop whatever is queued before the media starts.
+        let socket = std::mem::replace(&mut call.socket, UdpSocket::bind("127.0.0.1:0").await.expect("loopback"));
+        let discarded = discard_queued(&socket);
+        let media = media::spawn(id.clone(), socket, remote, codec, self.cfg.media_dead_timeout, cancel.child_token());
+        tracing::info!(call_id = %id, component = "media", event = "media.started", remote = %remote, codec = ?codec, early_discarded = discarded, "RTP media running");
+        let stats = media.stats.clone();
+
+        let (d, c, hang_id) = (call.dialog.clone(), cancel.clone(), id.clone());
+        let hangup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let (d, c, hang_id) = (d.clone(), c.clone(), hang_id.clone());
+            tokio::spawn(async move {
+                tracing::info!(call_id = %hang_id, component = "sip", event = "sip.bye", who = "agent", "agent hung up: BYE");
+                if d.hangup().await.is_err() && d.hangup().await.is_err() {
+                    tracing::warn!(call_id = %hang_id, event = "call.hangup_failed", "the BYE failed twice; the max duration backstop ends the call");
+                    return;
+                }
+                c.cancel();
+            });
+        });
+        let (agent_cfg, io) = prepared.into_agent(&self.cfg, &id, media, hangup, None);
+        let started = std::time::Instant::now();
+        let (summary, finisher) = handler::run(agent_cfg, io, cancel.clone()).await;
+        let duration = started.elapsed();
+        self.end(&call.id, &call.dialog, call.port_index, &cancel, &ended_by_peer, states).await;
+        crate::telemetry::end_call(&id);
+        log_summary(&id, duration, &summary, &stats);
+        done(Outcome::connected());
+        self.post.record(&id, CallEnd { meta, run, summary, finisher, duration }).await;
+        crate::telemetry::forget_call(&id);
     }
+
+    /// The answered call is over: BYE unless the peer (or the agent) already ended the dialog, then release it all.
+    /// (`SipCall` isn't `Sync`, so its parts are borrowed one by one.)
+    async fn end(
+        &self,
+        id: &str,
+        dialog: &InviteDialog,
+        port_index: u16,
+        cancel: &CancellationToken,
+        ended_by_peer: &std::sync::atomic::AtomicBool,
+        states: tokio::task::JoinHandle<()>,
+    ) {
+        let already = cancel.is_cancelled();
+        cancel.cancel();
+        if !already && !ended_by_peer.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(call_id = %id, component = "sip", event = "sip.bye", who = "vaani", "call over: BYE");
+            let _ = dialog.hangup().await;
+        }
+        states.abort();
+        self.stack.dialog_layer().remove_dialog(&dialog.id());
+        self.ports.free(port_index);
+    }
+}
+
+/// Our SDP for an in-dialog re-INVITE: the same offer, same port.
+fn answer_offer(placer: &SipPlacer, port_index: u16) -> String {
+    sdp_offer(placer.stack.local.ip(), placer.rtp_port(port_index), 1)
+}
+
+/// The answered dialog's events: Terminated (the peer's BYE, or ours completing) ends the call at once; re-INVITE
+/// and UPDATE get 200 (with our SDP for an INVITE), OPTIONS 200.
+async fn serve_dialog(
+    id: String,
+    mut states: DialogStateReceiver,
+    sdp: String,
+    cancel: CancellationToken,
+    ended_by_peer: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use rsipstack::sip::{Header, Method, StatusCode};
+    while let Some(st) = states.recv().await {
+        match st {
+            DialogState::Terminated(_, reason) => {
+                if !cancel.is_cancelled() {
+                    ended_by_peer.store(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::info!(call_id = %id, component = "sip", event = "sip.bye", who = "peer", reason = ?reason, "the peer hung up");
+                }
+                cancel.cancel();
+                return;
+            }
+            DialogState::Updated(_, req, h) => {
+                let (headers, body) = if req.method == Method::Invite {
+                    (Some(vec![Header::ContentType("application/sdp".into())]), Some(sdp.clone().into_bytes()))
+                } else {
+                    (None, None)
+                };
+                let _ = h.respond(StatusCode::OK, headers, body).await;
+            }
+            DialogState::Options(_, _, h) => {
+                let _ = h.reply(StatusCode::OK).await;
+            }
+            DialogState::Info(_, _, h) | DialogState::Notify(_, _, h) | DialogState::Message(_, _, h) => {
+                let _ = h.reply(StatusCode::OK).await;
+            }
+            DialogState::Refer(_, _, h) | DialogState::Publish(_, _, h) => {
+                let _ = h.reply(StatusCode::NotImplemented).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Drops every datagram waiting on `socket`; returns how many.
+fn discard_queued(socket: &UdpSocket) -> usize {
+    let mut buf = [0u8; 2048];
+    let mut n = 0;
+    while socket.try_recv_from(&mut buf).is_ok() {
+        n += 1;
+    }
+    n
 }
 
 fn has_to_tag(resp: &rsipstack::sip::Response) -> bool {
@@ -182,33 +351,38 @@ mod tests {
     use super::*;
     use crate::sip::testpeer::{Script, TestPeer};
     use tokio::sync::mpsc;
-    use tokio_util::sync::CancellationToken;
 
     struct Rig {
         peer: TestPeer,
         placer: Arc<SipPlacer>,
         outcomes: mpsc::UnboundedReceiver<Outcome>,
         tx: mpsc::UnboundedSender<Outcome>,
+        run_id: i64,
     }
 
     async fn rig(script: Script, tweak: impl FnOnce(&mut Config)) -> Rig {
+        rig_on(script, Store::unreachable(), tweak).await
+    }
+
+    async fn rig_on(script: Script, store: Store, tweak: impl FnOnce(&mut Config)) -> Rig {
         let peer = TestPeer::start(script).await;
         let mut cfg = Config::for_test("postgres://unused@127.0.0.1:1/x");
         cfg.telephony = crate::config::Telephony::Sip;
         cfg.sip_bind = "127.0.0.1:0".parse().unwrap();
         cfg.sip_public_ip = Some("127.0.0.1".parse().unwrap());
-        cfg.rtp_port_min = 10000 + (rand::random::<u16>() % 300) * 64; // below the AudioSocket tests' ports
+        // Each rig its own range (random ranges collided in the full suite), below the AudioSocket tests' ports.
+        static NEXT_RANGE: AtomicUsize = AtomicUsize::new(0);
+        cfg.rtp_port_min = 10000 + (NEXT_RANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 300) as u16 * 64;
         cfg.rtp_port_max = cfg.rtp_port_min + 64;
         tweak(&mut cfg);
         let cfg = Arc::new(cfg);
         let stack = SipStack::start_with_t1(cfg.clone(), Duration::from_millis(20), CancellationToken::new()).await.unwrap();
         let json = format!(r#"{{"p": {{"host": "127.0.0.1", "port": {}}}}}"#, peer.addr.port());
         let peers = Peers::from_json(&json, cfg.sip_peer_invite_rate).unwrap();
-        let store = Store::unreachable();
         let post = Arc::new(PostCall::new(cfg.clone(), store.clone()));
         let placer = SipPlacer::new(stack, peers, cfg, store, post);
         let (tx, outcomes) = mpsc::unbounded_channel();
-        Rig { peer, placer, outcomes, tx }
+        Rig { peer, placer, outcomes, tx, run_id: 1 }
     }
 
     impl Rig {
@@ -219,8 +393,8 @@ mod tests {
                 caller_id: r#""7313744524" <+917313744524>"#.into(),
                 called: "+919876543210".into(),
                 ring_timeout,
-                workflow_id: 1,
-                run_id: 1,
+                workflow_id: 42,
+                run_id: self.run_id,
                 variables: Default::default(),
                 done: Box::new(move |o| {
                     let _ = tx.send(o);
@@ -362,5 +536,176 @@ mod tests {
         crate::sip::invite::tests::assert_same(&ours, &want);
         assert!(wire.contains("Content-Length: "), "the transport adds it");
         assert!(regex::Regex::new(r"(?m)^Call-ID: vaani-sip-[0-9a-f]{13}\r?$").unwrap().is_match(wire), "{wire}");
+    }
+
+    // ---- An answered call (Task 10) ----
+
+    use crate::dograh::campaign::{Campaign, QueuedRun};
+    use crate::testkit::{CAMPAIGN_SCHEMA, logs, mock_llm, mock_stt, mock_tts, sse};
+    use std::sync::atomic::AtomicUsize;
+
+    struct Answered {
+        r: Rig,
+        store: Store,
+        run: i64,
+        _stt: mpsc::UnboundedSender<String>,
+        _stt_audio: Arc<AtomicUsize>,
+        llm_reqs: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    /// Workflow 42 (org 3) greeting through the mock LLM and Sarvam, its run created as the dialer does, and a rig whose
+    /// calls use them. `None` without DOGRAH_TEST_DB_URL.
+    async fn answered(schema: &str, script: Script, tts_frames: usize, wf_config: &str) -> Option<Answered> {
+        logs::install();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (tts_url, _tts) = mock_tts(tts_frames).await;
+        let (stt_url, stt, stt_audio, _) = mock_stt().await;
+        let (llm_url, llm_reqs) = mock_llm(|_| sse("Namaste.")).await;
+        let (store, db_url) = Store::for_test(
+            schema,
+            &format!(
+                r#"{CAMPAIGN_SCHEMA}
+                CREATE TABLE user_configurations (id serial PRIMARY KEY, user_id int, configuration jsonb);
+                INSERT INTO user_configurations (user_id, configuration) VALUES (7, '{{
+                  "llm": {{"provider":"speaches","base_url":"{llm_url}","api_key":"k","model":"m"}},
+                  "stt": {{"provider":"sarvam","api_key":"k"}}, "tts": {{"provider":"sarvam","api_key":"k"}}}}');
+                INSERT INTO workflows (id, user_id, organization_id) VALUES (42, 7, 3);
+                INSERT INTO workflow_definitions (workflow_id, workflow_json, workflow_configurations, is_current)
+                  VALUES (42, '{{"nodes":[{{"id":"1","type":"startCall","data":{{"name":"Start","prompt":"Greet","is_start":true}}}}]}}', '{wf_config}', true);"#
+            ),
+        )
+        .await?;
+        let run = store
+            .create_outbound_run(&Campaign { workflow_id: 42, ..Default::default() }, &QueuedRun::default(), "+919876543210", "7313744524")
+            .await
+            .unwrap();
+        let mut r = rig_on(script, store.clone(), |c| {
+            c.dograh_db_url = db_url;
+            c.stt_ws_url = stt_url;
+            c.tts_ws_url = tts_url;
+        })
+        .await;
+        r.run_id = run;
+        Some(Answered { r, store, run, _stt: stt, _stt_audio: stt_audio, llm_reqs })
+    }
+
+    impl Answered {
+        async fn run_row(&self) -> (String, bool) {
+            let db = self.store.db().await.unwrap();
+            let row =
+                db.query_one("SELECT state, COALESCE(is_completed, false) FROM workflow_runs WHERE id = $1", &[&self.run]).await.unwrap();
+            (row.get(0), row.get(1))
+        }
+
+        async fn wait_completed(&self) {
+            for _ in 0..200 {
+                if self.run_row().await.1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("the run was never completed");
+        }
+    }
+
+    const ANSWER: Script = Script::Answer { early_media: false, retransmit_200: 0, bye_after: None };
+
+    #[tokio::test]
+    async fn an_answered_call_hears_the_agent_and_is_recorded() {
+        let Some(mut a) = answered("t_sip_answered", ANSWER, 10, "{}").await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        logs::wait_for(&id, "sip.answered").await;
+        poll_until("the agent's RTP", || a.r.peer.rtp_received() > 10).await;
+        poll_until("the greeting", || !a.llm_reqs.lock().unwrap().is_empty()).await;
+        assert_eq!(a.run_row().await.0, "running", "the dialer's run, not a new one");
+        a.r.peer.send_rtp_tone(25).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
+        assert_eq!(a.r.outcome().await, Outcome::connected());
+        assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "peer");
+        let summary = logs::wait_for(&id, "call.summary").await;
+        assert!(summary["packets_in"].parse::<u64>().unwrap() >= 20, "{summary:?}");
+        a.wait_completed().await;
+    }
+
+    #[tokio::test]
+    async fn the_peers_bye_ends_the_call_within_a_tick() {
+        // 500 frames: the agent is mid-reply (10 s of speech) when the BYE comes.
+        let Some(mut a) = answered("t_sip_bye_mid_reply", ANSWER, 500, "{}").await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        poll_until("the agent speaking", || a.r.peer.rtp_received() > 25).await;
+        assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
+        // The call token is cancelled when `sip.bye` is logged; the agent's own teardown (STT close) comes after.
+        let bye_answered = tokio::time::Instant::now();
+        assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "peer");
+        let took = bye_answered.elapsed();
+        assert!(took < Duration::from_millis(100), "the call ended {took:?} after the BYE");
+        assert_eq!(a.r.outcome().await, Outcome::connected());
+        logs::wait_for(&id, "call.summary").await;
+        a.wait_completed().await;
+    }
+
+    #[tokio::test]
+    async fn the_agents_hangup_sends_bye() {
+        // The workflow's 2 s limit: the agent ends the call itself.
+        let Some(mut a) = answered("t_sip_agent_hangup", ANSWER, 10, r#"{"max_call_duration": 2}"#).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        for _ in 0..800 {
+            if a.r.peer.byes_received() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(a.r.peer.byes_received(), 1);
+        assert_eq!(a.r.outcome().await, Outcome::connected());
+        assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "agent");
+        a.wait_completed().await;
+    }
+
+    #[tokio::test]
+    async fn early_media_never_reaches_the_agent() {
+        let script = Script::Answer { early_media: true, retransmit_200: 0, bye_after: Some(Duration::from_secs(1)) };
+        let Some(mut a) = answered("t_sip_early_media", script, 10, "{}").await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        poll_until("the INVITE", || a.r.peer.invites().len() == 1).await;
+        a.r.peer.send_rtp_tone(5).await; // during the 183, before the 200
+        assert_eq!(a.r.outcome().await, Outcome::connected());
+        let summary = logs::wait_for(&id, "call.summary").await;
+        assert_eq!(summary["packets_in"], "0", "the caller's early audio reached the agent: {summary:?}");
+        assert!(logs::of(&id).iter().any(|l| l.get("event").map(String::as_str) == Some("sip.early_media")));
+    }
+
+    #[tokio::test]
+    async fn every_retransmitted_200_is_acked() {
+        // No database: the agent can't start, so the call is hung up as failed; the 200s are ACKed all the same.
+        let mut r = rig(Script::Answer { early_media: false, retransmit_200: 5, bye_after: None }, |_| {}).await;
+        r.dial(Duration::from_secs(30)).await.unwrap();
+        poll_until("six ACKs", || r.peer.acks() == 6).await;
+        let o = r.outcome().await;
+        assert_eq!((o.connected, o.status), (false, "failed"), "the agent never started");
+        poll_until("our BYE", || r.peer.byes_received() == 1).await;
+    }
+
+    #[tokio::test]
+    async fn in_dialog_requests_get_200() {
+        let Some(mut a) = answered("t_sip_in_dialog", ANSWER, 10, "{}").await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        logs::wait_for(&id, "sip.answered").await;
+        for m in ["INVITE", "UPDATE", "OPTIONS"] {
+            assert_eq!(a.r.peer.send_in_dialog(m).await, 200, "{m}");
+        }
+        assert!(a.r.outcomes.try_recv().is_err(), "the call goes on");
+        assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
+        assert_eq!(a.r.outcome().await, Outcome::connected());
     }
 }

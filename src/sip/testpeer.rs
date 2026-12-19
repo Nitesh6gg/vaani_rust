@@ -11,7 +11,7 @@ use tokio::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Script {
-    /// 100, then 183 with SDP if `early_media`, then 200 with SDP; the 200 sent `retransmit_200` more times whatever ACKs
+    /// 100, then 183 with SDP if `early_media` (held 300 ms), then 200 with SDP; the 200 sent `retransmit_200` more times whatever ACKs
     /// come; a BYE `bye_after` the 200.
     Answer { early_media: bool, retransmit_200: u32, bye_after: Option<Duration> },
     /// 100, then this final response.
@@ -308,7 +308,7 @@ impl Handle {
                 self.send(&send(100, false), leg.from).await;
                 if early_media {
                     self.send(&send(183, true), leg.from).await;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                 }
                 let ok = send(200, true);
                 self.send(&ok, leg.from).await;

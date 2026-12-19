@@ -1,6 +1,7 @@
 //! The INVITE we send each peer, built to match what Asterisk (chan_sip) sends it today, and its SDP offer.
 //! The SDP is made only here (encryption-ready: an SRTP offer would be one more branch in `sdp_offer`).
 
+use super::media::Codec;
 use super::peers::Peer;
 use anyhow::{Context, Result, bail};
 use rsipstack::dialog::invitation::InviteOption;
@@ -40,6 +41,36 @@ pub fn sdp_offer(public_ip: IpAddr, rtp_port: u16, session_id: u64) -> String {
          m=audio {rtp_port} RTP/AVP 0 8 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\n\
          a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-16\r\na=ptime:20\r\na=sendrecv\r\n"
     )
+}
+
+/// The peer's media address and our codec from its SDP answer: `c=` (the audio stream's own, else the session's) and
+/// the `m=audio` port; the codec is the first of PCMU/PCMA the answer lists.
+pub fn parse_answer(sdp: &str) -> Result<(SocketAddr, Codec)> {
+    let (mut session_ip, mut media_ip, mut audio): (Option<IpAddr>, Option<IpAddr>, Option<(u16, Codec)>) = (None, None, None);
+    for line in sdp.lines().map(str::trim) {
+        if let Some(ip) = line.strip_prefix("c=IN IP4 ") {
+            let ip = ip.split('/').next().unwrap_or("").parse().ok();
+            if audio.is_some() { media_ip = ip } else { session_ip = ip }
+        } else if let Some(m) = line.strip_prefix("m=") {
+            if audio.is_some() {
+                break; // a second stream: not ours
+            }
+            let mut f = m.split_whitespace();
+            if f.next() != Some("audio") {
+                continue;
+            }
+            let port: u16 = f.next().and_then(|p| p.parse().ok()).filter(|&p| p != 0).context("sip: answer: no audio port")?;
+            let codec = f.skip(1).find_map(|pt| match pt {
+                "0" => Some(Codec::Pcmu),
+                "8" => Some(Codec::Pcma),
+                _ => None,
+            });
+            audio = Some((port, codec.context("sip: answer: neither PCMU nor PCMA")?));
+        }
+    }
+    let (port, codec) = audio.context("sip: answer: no audio stream")?;
+    let ip = media_ip.or(session_ip).context("sip: answer: no c= address")?;
+    Ok((SocketAddr::new(ip, port), codec))
 }
 
 fn uri(s: &str) -> Result<Uri> {
@@ -97,6 +128,27 @@ pub(crate) mod tests {
         assert_eq!(cli10("+917313744524"), "7313744524");
         assert_eq!(cli10("07313744524"), "7313744524");
         assert_eq!(cli10("12345"), "12345");
+    }
+
+    #[test]
+    fn the_answer_gives_the_media_address_and_codec() {
+        // server225's answer: no a=ptime, PCMU first.
+        let a = "v=0\r\no=root 1 1 IN IP4 192.168.26.225\r\ns=Asterisk\r\nc=IN IP4 192.168.26.225\r\nt=0 0\r\n\
+                 m=audio 10018 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n";
+        assert_eq!(parse_answer(a).unwrap(), ("192.168.26.225:10018".parse().unwrap(), Codec::Pcmu));
+        let a = a.replace("RTP/AVP 0 101", "RTP/AVP 101 8 0");
+        assert_eq!(parse_answer(&a).unwrap().1, Codec::Pcma, "the first audio codec listed");
+        // a session-level c= is overridden by a media-level one
+        let a = a.replace("t=0 0\r\nm=audio 10018 RTP/AVP 101 8 0\r\n", "t=0 0\r\nm=audio 10018 RTP/AVP 101 8 0\r\nc=IN IP4 10.0.0.9\r\n");
+        assert_eq!(parse_answer(&a).unwrap().0, "10.0.0.9:10018".parse().unwrap());
+        for bad in [
+            "",
+            "v=0\r\nc=IN IP4 1.2.3.4\r\nm=audio 4000 RTP/AVP 18\r\n",
+            "v=0\r\nm=audio 4000 RTP/AVP 0\r\n",
+            "c=IN IP4 1.2.3.4\r\nm=audio 0 RTP/AVP 0\r\n",
+        ] {
+            assert!(parse_answer(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
