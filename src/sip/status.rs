@@ -5,6 +5,7 @@ use crate::ari::outbound::Outcome;
 use crate::dograh::outbound::{STATUS_FAILED, STATUS_NO_ANSWER, status_for_cause};
 
 /// chan_sip's `hangup_sip2cause` (Asterisk 20), case for case.
+#[allow(clippy::match_overlapping_arm)] // the named codes first, then chan_sip's default ranges
 pub fn sip_to_cause(code: u16) -> i64 {
     match code {
         401 | 403 | 407 | 603 => 21,
