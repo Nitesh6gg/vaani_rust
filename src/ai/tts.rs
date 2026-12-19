@@ -47,7 +47,8 @@ pub enum TtsEvent {
     /// Decoded 16kHz s16le PCM, not frame aligned. `req`/`text` name the
     /// Speak call (one sentence) it belongs to, to know how far playback got.
     /// `clip`: a recorded clip (`play`), not synthesised audio.
-    Audio { pcm: Vec<u8>, generation: u64, req: u64, text: String, clip: bool },
+    /// Shared: a recorded clip is handed over without a copy.
+    Audio { pcm: Arc<Vec<u8>>, generation: u64, req: u64, text: String, clip: bool },
     /// Every Speak(generation) call's audio has fully arrived.
     Done(u64),
     /// The connection is gone (provider closed it, or we did).
@@ -108,13 +109,7 @@ impl Book {
         let mut evs = vec![];
         while self.pending.first().is_some_and(|p| p.pcm.is_some()) {
             let p = self.pending.remove(0);
-            evs.push(TtsEvent::Audio {
-                pcm: p.pcm.as_deref().cloned().unwrap_or_default(),
-                generation: p.generation,
-                req: p.req,
-                text: p.text,
-                clip: true,
-            });
+            evs.push(TtsEvent::Audio { pcm: p.pcm.unwrap_or_default(), generation: p.generation, req: p.req, text: p.text, clip: true });
             if self.ended.contains(&p.generation) && !self.has_pending(p.generation) {
                 evs.push(TtsEvent::Done(p.generation));
             }
@@ -350,7 +345,7 @@ fn handle(call_id: &str, model: &str, text: &str, book: &Mutex<Book>, events: &m
                 );
             }
             let (generation, req, text) = p.map(|p| (p.generation, p.req, p.text)).unwrap_or_default();
-            let _ = events.send(TtsEvent::Audio { pcm, generation, req, text, clip: false });
+            let _ = events.send(TtsEvent::Audio { pcm: Arc::new(pcm), generation, req, text, clip: false });
         }
         _ => {}
     }
@@ -470,7 +465,7 @@ mod tests {
         feed(&book, &tx, r#"{"type":"event","data":{"event_type":"final"}}"#);
         let evs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(
-            matches!(&evs[0], TtsEvent::Audio { pcm, generation: 4, req: 2, text, clip: true } if pcm == &[9, 9] && text == "● clip1 hello "),
+            matches!(&evs[0], TtsEvent::Audio { pcm, generation: 4, req: 2, text, clip: true } if **pcm == [9, 9] && text == "● clip1 hello "),
             "{evs:?}"
         );
         assert!(matches!(evs[1], TtsEvent::Done(4)), "Done follows the clip, the last thing of the generation: {evs:?}");

@@ -274,7 +274,8 @@ impl CallLog {
 /// from): a stable sort by `event_sort_time`, so a turn sits where it started
 /// -- an interrupted reply before the caller who cut in.
 fn sorted(mut events: Vec<LogEvent>) -> Vec<LogEvent> {
-    events.sort_by_key(event_sort_time);
+    // Cached: each timestamp is parsed once, not on every comparison (also a stable sort).
+    events.sort_by_cached_key(event_sort_time);
     events
 }
 
@@ -321,6 +322,18 @@ mod tests {
         assert!(s.user_spoke && s.user_turns == 1);
         let j = serde_json::to_value(&s.events[1]).unwrap();
         assert!(j["timestamp"].as_str().unwrap().ends_with("+00:00") && j.get("node_id").is_some());
+    }
+
+    #[test]
+    fn events_at_the_same_moment_keep_the_order_they_were_logged_in() {
+        let mut l = CallLog::default();
+        let t = Instant::now();
+        l.user_said("हाँ", Some(t));
+        l.agent_said("ठीक है", Some(t));
+        l.user_said("जी", Some(t));
+        let s = l.into_summary();
+        let texts: Vec<_> = s.events.iter().filter_map(|e| e.payload.get("text").and_then(Value::as_str)).collect();
+        assert_eq!(texts, ["हाँ", "ठीक है", "जी"], "a stable sort, as Dograh's");
     }
 
     #[test]
