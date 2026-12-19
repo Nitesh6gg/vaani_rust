@@ -40,8 +40,8 @@ impl Peers {
         let mut by_name = HashMap::new();
         for (name, peer) in peers {
             let rate = peer.invite_rate.unwrap_or(default_rate);
-            if peer.host.is_empty() || peer.port == 0 || rate == 0 {
-                bail!("peer {name:?}: host, port and invite_rate must be set and non-zero");
+            if peer.host.parse::<std::net::IpAddr>().is_err() || peer.port == 0 || rate == 0 {
+                bail!("peer {name:?}: host must be an IP address, port and invite_rate non-zero");
             }
             by_name.insert(name, (peer, RateLimiter::new(rate)));
         }
@@ -108,6 +108,7 @@ mod tests {
         assert!(Peers::from_json(r#"{"x":{"port":1}}"#, 20).is_err());
         assert!(Peers::from_json(r#"{"x":{"host":"h","port":1,"invite_rate":0}}"#, 20).is_err());
         assert!(Peers::from_json("{}", 20).is_err());
+        assert!(Peers::from_json(r#"{"x":{"host":"pbx.example","port":5060}}"#, 20).is_err(), "SIP goes to an address, not a name");
     }
 
     #[tokio::test(start_paused = true)]

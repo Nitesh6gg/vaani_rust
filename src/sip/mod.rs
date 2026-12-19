@@ -2,5 +2,6 @@
 #![allow(dead_code)]
 
 pub mod g711;
+pub mod invite;
 pub mod peers;
 pub mod status;
