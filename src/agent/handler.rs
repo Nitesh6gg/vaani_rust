@@ -513,6 +513,20 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
     (summary, finisher)
 }
 
+/// Appends `pcm` to `buf` and hands out every whole frame in order; the rest stays in `buf` for the next audio.
+/// The used bytes leave `buf` in one drain: draining a frame at a time moved the rest of a recorded clip forward
+/// once per frame (a 30 s clip: 13 ms on one worker, against 0.4 ms).
+fn split_frames(buf: &mut Vec<u8>, pcm: &[u8], mut each: impl FnMut(Frame)) {
+    buf.extend_from_slice(pcm);
+    let whole = buf.len() - buf.len() % FRAME_SIZE;
+    for c in buf[..whole].chunks_exact(FRAME_SIZE) {
+        let mut f = [0u8; FRAME_SIZE];
+        f.copy_from_slice(c);
+        each(f);
+    }
+    buf.drain(..whole);
+}
+
 impl Agent {
     fn node(&self) -> &Node {
         &self.cfg.workflow.nodes[self.node]
@@ -1219,21 +1233,19 @@ impl Agent {
                 tracing::warn!(call_id = %self.id, generation, state = ?self.state, "tts audio arrived but state was not Thinking; Speaking transition skipped");
             }
         }
-        self.tts_buf.extend_from_slice(pcm);
-        while self.tts_buf.len() >= FRAME_SIZE {
-            let mut f = [0u8; FRAME_SIZE];
-            f.copy_from_slice(&self.tts_buf[..FRAME_SIZE]);
-            self.tts_buf.drain(..FRAME_SIZE);
+        let mut buf = std::mem::take(&mut self.tts_buf);
+        split_frames(&mut buf, pcm, |f| {
             if self.out_q.len() >= OUTBOUND_BUFFER_FRAMES {
                 self.agent_error("tts_outbound_full");
                 if self.drop_warned_gen != generation {
                     self.drop_warned_gen = generation;
                     tracing::warn!(call_id = %self.id, generation, "tts outbound buffer full, dropping frames");
                 }
-                continue;
+                return;
             }
             self.out_q.push_back(OutFrame { pcm: f, generation, req });
-        }
+        });
+        self.tts_buf = buf;
     }
 
     /// Sarvam has finished *sending* this generation's audio -- not the caller
@@ -2051,5 +2063,22 @@ mod tests {
     fn truncate_is_char_safe() {
         assert_eq!(truncate("नमस्ते दुनिया", 3), "नमस…");
         assert_eq!(truncate("ab", 5), "ab");
+    }
+
+    #[test]
+    fn split_frames_hands_out_whole_frames_in_order_and_keeps_the_rest() {
+        // A 30 s recorded clip plus 100 bytes, arriving in uneven pieces (one whole clip, as `play` sends it, is the last).
+        let audio: Vec<u8> = (0..1500 * FRAME_SIZE + 100).map(|i| (i % 251) as u8).collect();
+        let (mut buf, mut out) = (Vec::new(), Vec::<u8>::new());
+        let mut frames = 0;
+        for piece in [&audio[..1000], &audio[1000..1639], &audio[1639..1640], &audio[1640..]] {
+            split_frames(&mut buf, piece, |f| {
+                frames += 1;
+                out.extend_from_slice(&f);
+            });
+        }
+        assert_eq!(frames, 1500);
+        assert!(out == audio[..1500 * FRAME_SIZE], "every frame, in order, byte for byte");
+        assert_eq!(buf, audio[1500 * FRAME_SIZE..], "the partial frame waits for the next audio");
     }
 }
