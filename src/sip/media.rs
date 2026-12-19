@@ -252,7 +252,8 @@ async fn read_loop(
                 }
             },
         };
-        if !latched && parse(&buf[..n]).is_some() {
+        // Latch on the call's own audio only: an RTCP report or a telephone-event from elsewhere must not move our RTP.
+        if !latched && parse(&buf[..n]).is_some_and(|(pt, _, _)| pt == codec.payload_type()) {
             latched = true;
             let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
             if *r != from {
@@ -446,6 +447,26 @@ mod tests {
         while sdp_said.try_recv_from(&mut buf).is_ok() {}
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(sdp_said.try_recv_from(&mut buf).is_err(), "still sending to the SDP's address after the latch");
+        io.closed.cancel();
+    }
+
+    #[tokio::test]
+    async fn only_audio_of_the_calls_codec_latches() {
+        let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let our_addr = ours.local_addr().unwrap();
+        let (sdp_said, stray) = pair().await;
+        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, Duration::from_secs(5), CancellationToken::new());
+        // An RTCP sender report (PT 200) and a telephone-event from elsewhere: neither moves our RTP.
+        let mut rtcp = rtp(200, 1, &[0; 16]);
+        rtcp[1] = 200;
+        stray.send_to(&rtcp, our_addr).await.unwrap();
+        stray.send_to(&rtp(101, 2, &[0; 4]), our_addr).await.unwrap();
+        let mut buf = [0u8; 2048];
+        for _ in 0..5 {
+            let r = tokio::time::timeout(Duration::from_millis(200), sdp_said.recv_from(&mut buf)).await;
+            assert!(matches!(r, Ok(Ok((172, _)))), "RTP left the SDP's address");
+        }
+        assert!(stray.try_recv_from(&mut buf).is_err(), "latched to a non-audio packet");
         io.closed.cancel();
     }
 

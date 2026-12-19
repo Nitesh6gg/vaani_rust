@@ -69,7 +69,7 @@ pub fn invite_option(peer: &Peer, target: &Target, cli10: &str, local: SocketAdd
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sip::peers::Peers;
     use rsipstack::EndpointBuilder;
@@ -129,6 +129,13 @@ mod tests {
         let wire = req.to_string();
         cancel.cancel();
 
+        let want = std::fs::read_to_string(format!("{}/src/sip/fixtures/{peer}.invite", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert_same(&mask(&wire), &want);
+    }
+
+    /// `wire` with its per-call values (tags, branch, Call-ID, CSeq number, SDP ids) masked as in the fixtures, and no
+    /// Content-Length (the transport adds it).
+    pub(crate) fn mask(wire: &str) -> String {
         for banned in ["Session-Expires", "P-Asserted-Identity", "Remote-Party-ID", "X-", "Session-ID"] {
             assert!(!wire.lines().any(|l| l.starts_with(banned)), "{banned} in\n{wire}");
         }
@@ -140,18 +147,21 @@ mod tests {
             (r"(?m)^o=Vaani \d+ \d+", "o=Vaani * *"),
             (r"(?m)^Content-Length: .*\r?\n", ""),
         ];
-        let mut got = wire.clone();
+        let mut got = wire.to_string();
         for (re, to) in masks {
             got = regex::Regex::new(re).unwrap().replace_all(&got, to).into_owned();
         }
-        let want = std::fs::read_to_string(format!("{}/src/sip/fixtures/{peer}.invite", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        let (got_lines, want_lines): (Vec<&str>, Vec<&str>) =
-            (got.lines().filter(|l| !l.is_empty()).collect(), want.lines().filter(|l| !l.is_empty()).collect());
-        assert_eq!(got_lines.first(), want_lines.first(), "request line\n{wire}");
-        let (mut g, mut w) = (got_lines.clone(), want_lines.clone());
+        got
+    }
+
+    /// The same request line first, then the same set of lines.
+    pub(crate) fn assert_same(got: &str, want: &str) {
+        let lines = |s: &str| s.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
+        let (mut g, mut w) = (lines(got), lines(want));
+        assert_eq!(g.first(), w.first(), "request line\n{got}");
         g.sort();
         w.sort();
-        assert_eq!(g, w, "\n--- got ---\n{wire}");
+        assert_eq!(g, w, "\n--- got ---\n{got}");
     }
 
     #[tokio::test]

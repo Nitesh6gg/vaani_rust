@@ -111,7 +111,6 @@ pub struct Config {
     /// How calls are placed (TELEPHONY): `ari` (Asterisk, the default) or `sip` (Vaani's outbound calls straight to the SIP peers).
     pub telephony: Telephony,
     /// The SIP listen address (SIP_BIND, default 0.0.0.0:5060).
-    #[allow(dead_code)] // read by sip::SipStack::start
     pub sip_bind: SocketAddr,
     /// The address put in Via/Contact and in the SDP (SIP_PUBLIC_IP; required with TELEPHONY=sip).
     pub sip_public_ip: Option<IpAddr>,
