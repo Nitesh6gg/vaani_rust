@@ -83,25 +83,20 @@ between the two backends.
 | `SIP_BIND` | `0.0.0.0:5060` | UDP address the endpoint listens on |
 | `SIP_PUBLIC_IP` | required with `sip` | our address in Via, From/Contact defaults and SDP (192.168.26.88) |
 | `RTP_PORT_MIN` / `RTP_PORT_MAX` | `20000` / `40000` | media ports, one per call, from the existing port pool (`media/ports.rs`) |
-| `SIP_PEERS` | required with `sip` | path to a TOML file of peers (below) |
+| `SIP_PEERS` | required with `sip` | path to a JSON file of peers (below; JSON because serde_json is already a dependency) |
 | `SIP_PEER_INVITE_RATE` | `20` | INVITEs per second per peer, at most (a peer entry may override it) |
 
 `SIP_PEERS`, one table per peer, named as the dialer names it (`sip_trunks.asterisk_peer`, the org's `outbound_trunk`):
 
-```toml
-[peers.server225]
-host = "192.168.26.225"
-port = 50660
-# from_user / contact_user empty: "+91<cli10>"; from_host empty: SIP_PUBLIC_IP:port
-
-[peers.voice_agent_230]
-host = "192.168.26.230"
-port = 5080
-from_user = "voice_agent"
-from_host = "192.168.26.230:5080"
-contact_user = "voice_agent"
-# invite_rate = 20
+```json
+{
+  "server225":       { "host": "192.168.26.225", "port": 50660 },
+  "voice_agent_230": { "host": "192.168.26.230", "port": 5080, "from_user": "voice_agent",
+                       "from_host": "192.168.26.230:5080", "contact_user": "voice_agent" }
+}
 ```
+`from_user` / `contact_user` empty or absent: `+91<cli10>`; `from_host` absent: `SIP_PUBLIC_IP:port`; an optional
+`invite_rate` overrides `SIP_PEER_INVITE_RATE` for that peer.
 
 A peer the dialer names but the file lacks fails the dial with `sip.peer_unknown`, and the contact is requeued like
 an ARI refusal.
