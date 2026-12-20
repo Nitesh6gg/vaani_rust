@@ -21,6 +21,8 @@ pub enum Script {
     /// 100, 180, 183 with SDP; on CANCEL: 200 to the CANCEL and this as the INVITE's final response, except
     /// 481 (the CANCEL gets 481, the INVITE nothing) and 200 (the INVITE is answered just after the CANCEL: the race).
     RingThenOnCancel(u16),
+    /// 100, 183 with SDP, then a 200 with SDP after this long, whatever CANCEL comes (a 200 crossing our CANCEL).
+    AnswerAfter(Duration),
 }
 
 /// One call's INVITE, as the peer keeps it to answer and to send in-dialog requests.
@@ -42,6 +44,8 @@ struct State {
     last_call: Option<String>,
     acks: usize,
     byes: usize,
+    /// BYEs are counted but never answered (a peer that lost them).
+    ignore_byes: bool,
     cancels: usize,
     rtp: usize,
     cseq: u32,
@@ -143,6 +147,9 @@ impl TestPeer {
     }
     pub fn acks(&self) -> usize {
         self.state.lock().unwrap().acks
+    }
+    pub fn ignore_byes(&self) {
+        self.state.lock().unwrap().ignore_byes = true;
     }
     pub fn byes_received(&self) -> usize {
         self.state.lock().unwrap().byes
@@ -264,7 +271,14 @@ impl Handle {
             }
             "ACK" => self.state.lock().unwrap().acks += 1,
             "BYE" => {
-                self.state.lock().unwrap().byes += 1;
+                let ignore = {
+                    let mut st = self.state.lock().unwrap();
+                    st.byes += 1;
+                    st.ignore_byes
+                };
+                if ignore {
+                    return;
+                }
                 let tag = self.tag_of(&call_id);
                 self.send(&self.response(&msg, 200, &tag, false), from).await;
             }
@@ -303,6 +317,15 @@ impl Handle {
                 self.send(&send(100, false), leg.from).await;
                 self.send(&send(180, false), leg.from).await;
                 self.send(&send(183, true), leg.from).await;
+            }
+            Script::AnswerAfter(after) => {
+                self.send(&send(100, false), leg.from).await;
+                self.send(&send(183, true), leg.from).await;
+                let (me, ok) = (self.clone(), send(200, true));
+                tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    me.send(&ok, leg.from).await;
+                });
             }
             Script::Answer { early_media, retransmit_200, bye_after } => {
                 self.send(&send(100, false), leg.from).await;

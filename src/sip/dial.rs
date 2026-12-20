@@ -16,7 +16,7 @@ use crate::media::ports::PortAllocator;
 use crate::metrics;
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
-use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver};
+use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver, TerminatedReason};
 use rsipstack::dialog::invitation::InviteAsyncResult;
 use rsipstack::dialog::invite_dialog::InviteDialog;
 use rsipstack::sip::StatusCodeKind;
@@ -82,6 +82,11 @@ impl SipPlacer {
         }
     }
 
+    fn free_port(&self, index: u16) {
+        self.ports.free(index);
+        metrics::MEDIA_PORTS_IN_USE.fetch_sub(1, Relaxed);
+    }
+
     fn rtp_port(&self, index: u16) -> u16 {
         self.cfg.rtp_port_min + 2 * index
     }
@@ -101,11 +106,12 @@ impl SipPlacer {
         limiter.acquire().await;
         metrics::SIP_RATE_WAIT_SECONDS.observe(waited.elapsed().as_secs_f64());
         let port_index = self.ports.alloc().context("sip: no free RTP port")?;
+        metrics::MEDIA_PORTS_IN_USE.fetch_add(1, Relaxed);
         let port = self.rtp_port(port_index);
         let socket = match UdpSocket::bind(SocketAddr::new(self.cfg.sip_bind.ip(), port)).await {
             Ok(s) => s,
             Err(e) => {
-                self.ports.free(port_index);
+                self.free_port(port_index);
                 return Err(e).with_context(|| format!("sip: binding RTP port {port}"));
             }
         };
@@ -121,7 +127,7 @@ impl SipPlacer {
         let (dialog, fut, states) = match started {
             Ok(v) => v,
             Err(e) => {
-                self.ports.free(port_index);
+                self.free_port(port_index);
                 return Err(e);
             }
         };
@@ -150,6 +156,8 @@ impl SipPlacer {
         let span = crate::telemetry::dial_span(&id, &call.peer);
         let result = loop {
             tokio::select! {
+                // The final response first: a 200 ready together with the ring timer is an answer, not a ring timeout.
+                biased;
                 r = &mut invite => break Some(r),
                 why = async { tokio::select! { _ = &mut ring => "ring_timeout", _ = self.stopping.cancelled() => "shutdown" } }, if !cancelled => {
                     cancelled = true;
@@ -188,6 +196,17 @@ impl SipPlacer {
                 let answer = String::from_utf8_lossy(&resp.body).into_owned();
                 return self.run_answered(call, &answer, done).await;
             }
+            // A 200 after our CANCEL: rsipstack ACKs and BYEs it itself when the CANCEL went out first (the dialog is then
+            // terminated). When the 200 was processed before the CANCEL (which then did nothing), the dialog is up with
+            // the callee on the line: hang it up here. Either way the call is a no-answer.
+            Some(Ok((_, Some(resp)))) if resp.status_code.kind() == StatusCodeKind::Successful => {
+                if !matches!(call.dialog.state(), DialogState::Terminated(..)) {
+                    tracing::info!(call_id = %id, component = "sip", event = "sip.bye", who = "vaani", "answered as we cancelled: BYE");
+                    let _ = call.dialog.hangup().await;
+                }
+                self.stack.dialog_layer().remove_dialog(&call.dialog.id());
+                outcome_for(Final::Code(200), true)
+            }
             // Timer B (no final response in 64·T1) comes back as a 408 rsipstack makes itself, without the To tag every
             // real final response carries.
             Some(Ok((_, Some(resp)))) if u16::from(resp.status_code.clone()) == 408 && !has_to_tag(&resp) => {
@@ -200,37 +219,35 @@ impl SipPlacer {
         let outcome = if self.stopping.is_cancelled() { Outcome::unanswered(STATUS_FAILED, 0) } else { outcome };
         tracing::info!(call_id = %id, component = "sip", event = "sip.failed", sip_code = outcome.sip_code, cause = outcome.cause,
             status = outcome.status, detail = outcome.detail, "call not answered");
-        self.ports.free(call.port_index);
+        self.free_port(call.port_index);
         crate::telemetry::end_call(&id);
         crate::telemetry::forget_call(&id);
         done(outcome);
     }
 
     /// The callee answered: the agent runs the call on the dialer's run, then its record is written.
-    async fn run_answered(self: Arc<Self>, mut call: SipCall, answer_sdp: &str, done: Done) {
-        let id = call.id.clone();
+    async fn run_answered(self: Arc<Self>, call: SipCall, answer_sdp: &str, done: Done) {
+        // (`SipCall` isn't `Sync`: its parts are used one by one.)
+        let SipCall { id, peer: _, req, port_index, socket, dialog, states } = call;
+        // Early media (the 183's RTP) must never reach the agent: drop what is queued now, at the 200. What the callee
+        // says from here on ("Hello?") waits on the socket while the agent is prepared, and is heard.
+        let discarded = discard_queued(&socket);
         // Shutdown hangs the answered call up too.
         let cancel = self.stopping.child_token();
-        tracing::info!(call_id = %id, component = "sip", event = "sip.answered", run_id = call.req.run_id, "call answered");
+        tracing::info!(call_id = %id, component = "sip", event = "sip.answered", run_id = req.run_id, "call answered");
         // The peer's BYE (Terminated) ends the call at once; in-dialog re-INVITE/UPDATE/OPTIONS get 200.
         // `bye`: a BYE has been sent or received, so `end` sends none.
         let bye = Arc::new(AtomicBool::new(false));
-        let states = tokio::spawn(serve_dialog(
-            id.clone(),
-            std::mem::replace(&mut call.states, tokio::sync::mpsc::unbounded_channel().1),
-            answer_offer(&self, call.port_index),
-            cancel.clone(),
-            bye.clone(),
-        ));
+        let states = tokio::spawn(serve_dialog(id.clone(), states, answer_offer(&self, port_index), cancel.clone(), bye.clone()));
 
         let info = CallInfo {
             id: id.clone(),
-            caller_number: call.req.caller_id.clone(),
-            called_number: call.req.called.clone(),
+            caller_number: req.caller_id.clone(),
+            called_number: req.called.clone(),
             direction: "outbound",
-            workflow_id: Some(call.req.workflow_id),
-            run_id: Some(call.req.run_id),
-            variables: std::mem::take(&mut call.req.variables),
+            workflow_id: Some(req.workflow_id),
+            run_id: Some(req.run_id),
+            variables: req.variables,
         };
         let ready = match parse_answer(answer_sdp) {
             Ok(media) => callagent::prepare(&self.cfg, &self.store, &info, &cancel).await.map(|p| (media, p)),
@@ -242,25 +259,30 @@ impl SipPlacer {
                 if let Err(e) = other {
                     tracing::error!(call_id = %id, component = "sip", event = "call.setup_failed", error = %format!("{e:#}"), "answered, but the agent can't start; hanging up");
                 }
-                self.end(&call.id, &call.dialog, call.port_index, &cancel, &bye, states).await;
+                self.end(&id, &dialog, port_index, &cancel, &bye, states).await;
                 crate::telemetry::end_call(&id);
                 crate::telemetry::forget_call(&id);
                 return done(Outcome::unanswered(STATUS_FAILED, 0));
             }
         };
         metrics::call_started("outbound");
+        let _active = metrics::Counted::new(&metrics::CALLS_ACTIVE);
 
-        // Without MAX_CALL_DURATION_SECONDS, the workflow's own limit (+ a grace for the goodbye) is the backstop.
-        if self.cfg.max_call_duration.is_zero() && prepared.max_duration() > Duration::ZERO {
-            let (after, c, d, b) = (prepared.max_duration() + BACKSTOP_GRACE, cancel.clone(), call.dialog.clone(), bye.clone());
-            let call_id = id.clone();
+        // The backstop, as over ARI: MAX_CALL_DURATION_SECONDS when set, else the workflow's own limit plus a grace for the
+        // goodbye. The agent ends the call at its limit; this ends it if that hangup never took (a BYE lost, a peer that
+        // never answers it). `end` then sends the BYE again.
+        let backstop = if self.cfg.max_call_duration > Duration::ZERO {
+            Some(self.cfg.max_call_duration)
+        } else {
+            (prepared.max_duration() > Duration::ZERO).then(|| prepared.max_duration() + BACKSTOP_GRACE)
+        };
+        if let Some(after) = backstop {
+            let (c, call_id) = (cancel.clone(), id.clone());
             self.tracker.spawn(async move {
                 tokio::select! {
                     _ = c.cancelled() => {}
                     _ = tokio::time::sleep(after) => {
                         tracing::warn!(call_id = %call_id, event = "call.max_duration_backstop", after_s = after.as_secs(), "max call duration reached; hanging up");
-                        b.store(true, Relaxed);
-                        let _ = d.hangup().await;
                         c.cancel();
                     }
                 }
@@ -268,28 +290,27 @@ impl SipPlacer {
         }
 
         let meta = prepared.run_meta();
-        let (store, run_id) = (self.store.clone(), call.req.run_id);
+        let (store, run_id) = (self.store.clone(), req.run_id);
         let run = tokio::spawn(async move { store.mark_run_running(run_id).await.map(|()| run_id) });
 
-        // Early media (the 183's RTP) must never reach the agent: drop whatever is queued before the media starts.
-        let socket = std::mem::replace(&mut call.socket, UdpSocket::bind("127.0.0.1:0").await.expect("loopback"));
-        let discarded = discard_queued(&socket);
         let media = media::spawn(id.clone(), socket, remote, codec, self.cfg.media_dead_timeout, cancel.child_token());
         tracing::info!(call_id = %id, component = "media", event = "media.started", remote = %remote, codec = ?codec, early_discarded = discarded, "RTP media running");
         let stats = media.stats.clone();
 
-        let (d, c, b, hang_id) = (call.dialog.clone(), cancel.clone(), bye.clone(), id.clone());
+        let (d, c, b, hang_id) = (dialog.clone(), cancel.clone(), bye.clone(), id.clone());
         let hangup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let (d, c, b, hang_id) = (d.clone(), c.clone(), b.clone(), hang_id.clone());
             tokio::spawn(async move {
-                if b.swap(true, Relaxed) {
-                    return; // the peer's BYE (or ours) came first
+                if b.load(Relaxed) {
+                    return; // the dialog is over already
                 }
                 tracing::info!(call_id = %hang_id, component = "sip", event = "sip.bye", who = "agent", "agent hung up: BYE");
+                // Asked again (the agent's max duration with its first hangup still not taken), it sends the BYE again.
                 if d.hangup().await.is_err() && d.hangup().await.is_err() {
                     tracing::warn!(call_id = %hang_id, event = "call.hangup_failed", "the BYE failed twice; the max duration backstop ends the call");
                     return;
                 }
+                b.store(true, Relaxed);
                 c.cancel();
             });
         });
@@ -297,15 +318,20 @@ impl SipPlacer {
         let started = std::time::Instant::now();
         let (summary, finisher) = handler::run(agent_cfg, io, cancel.clone()).await;
         let duration = started.elapsed();
-        self.end(&call.id, &call.dialog, call.port_index, &cancel, &bye, states).await;
+        self.end(&id, &dialog, port_index, &cancel, &bye, states).await;
         crate::telemetry::end_call(&id);
         log_summary(&id, duration, &summary, &stats);
+        // Per-call RTP health (no jitter buffer: gaps are lost or reordered packets).
+        tracing::info!(call_id = %id, component = "media", event = "rtp.summary", packets_in = stats.packets_in.load(Relaxed),
+            gaps = stats.rtp_gaps.load(Relaxed), dropped_pt = stats.rtp_dropped_pt.load(Relaxed), malformed = stats.malformed.load(Relaxed),
+            "RTP received");
         done(Outcome::connected());
         self.post.record(&id, CallEnd { meta, run, summary, finisher, duration }).await;
         crate::telemetry::forget_call(&id);
     }
 
-    /// The answered call is over: BYE unless one was already sent or received, then release it all.
+    /// The answered call is over: release it all, and BYE unless the dialog already ended (a BYE of ours that was
+    /// answered, or the peer's).
     /// (`SipCall` isn't `Sync`, so its parts are borrowed one by one.)
     async fn end(
         &self,
@@ -317,13 +343,18 @@ impl SipPlacer {
         states: tokio::task::JoinHandle<()>,
     ) {
         cancel.cancel();
-        if !bye.swap(true, Relaxed) {
-            tracing::info!(call_id = %id, component = "sip", event = "sip.bye", who = "vaani", "call over: BYE");
-            let _ = dialog.hangup().await;
-        }
         states.abort();
-        self.stack.dialog_layer().remove_dialog(&dialog.id());
-        self.ports.free(port_index);
+        self.free_port(port_index);
+        let (dialogs, dialog) = (self.stack.dialog_layer().clone(), dialog.clone());
+        if bye.load(Relaxed) {
+            return dialogs.remove_dialog(&dialog.id());
+        }
+        // In the background (shutdown waits for it): the call's outcome doesn't wait on a peer that won't answer a BYE.
+        tracing::info!(call_id = %id, component = "sip", event = "sip.bye", who = "vaani", "call over: BYE");
+        self.tracker.spawn(async move {
+            let _ = dialog.hangup().await;
+            dialogs.remove_dialog(&dialog.id());
+        });
     }
 }
 
@@ -339,7 +370,8 @@ async fn serve_dialog(id: String, mut states: DialogStateReceiver, sdp: String, 
     while let Some(st) = states.recv().await {
         match st {
             DialogState::Terminated(_, reason) => {
-                if !bye.swap(true, Relaxed) {
+                bye.store(true, Relaxed);
+                if matches!(reason, TerminatedReason::UasBye) {
                     tracing::info!(call_id = %id, component = "sip", event = "sip.bye", who = "peer", reason = ?reason, "the peer hung up");
                 }
                 cancel.cancel();
@@ -496,8 +528,36 @@ mod tests {
         let stopped = tokio::spawn(async move { placer.shutdown().await });
         assert_eq!(r.outcome().await, Outcome::unanswered(STATUS_FAILED, 0));
         assert_eq!(r.peer.cancels(), 1);
+        assert_released(&r).await;
         tokio::time::timeout(Duration::from_secs(5), stopped).await.expect("shutdown waits only for its calls").unwrap();
         assert!(r.placer.dial(r.request("SIP/9876543210@p", Duration::from_secs(5))).await.is_err(), "no dials after shutdown");
+    }
+
+    /// Nothing of a call is left behind once its outcome is in: its RTP port and its dialog.
+    async fn assert_released(r: &Rig) {
+        poll_until("ports and dialogs released", || r.placer.ports.in_use() == 0 && r.placer.stack.dialog_layer().is_empty()).await;
+    }
+
+    /// The ring timeout racing the callee's 200: whichever wins, a callee who answered is hung up (every 200 ACKed
+    /// gets a BYE), the call reports no-answer, and nothing is left behind.
+    #[tokio::test]
+    async fn a_200_racing_the_ring_timeout_is_always_hung_up() {
+        let mut r = rig(Script::AnswerAfter(Duration::from_millis(50)), |_| {}).await;
+        let n = 20;
+        for _ in 0..n {
+            r.placer.dial(r.request("SIP/9876543210@p", Duration::from_millis(100))).await.unwrap();
+        }
+        poll_until("the 183s", || r.peer.invites().len() == n).await;
+        // Stall the runtime past both the peer's 200 and our ring timeout, so each call wakes to both at once: the
+        // order its 200 and its timer are seen in is then up to the scheduler, call by call.
+        std::thread::sleep(Duration::from_millis(300));
+        // (A 200 that beats the timer is answered; with no Dograh here, its agent can't start and it ends as failed.)
+        for _ in 0..n {
+            let o = tokio::time::timeout(Duration::from_secs(5), r.outcomes.recv()).await.expect("no outcome").unwrap();
+            assert!(["no-answer", "failed"].contains(&o.status), "{o:?}");
+        }
+        assert_released(&r).await;
+        poll_until("a BYE for every 200 ACKed", || r.peer.acks() > 0 && r.peer.byes_received() == r.peer.acks()).await;
     }
 
     #[tokio::test]
@@ -520,6 +580,7 @@ mod tests {
             let o = r.outcome().await;
             assert_eq!((o.connected, o.status, o.sip_code, o.detail), (false, status, code, ""), "{code}");
             poll_until("the ACK", || r.peer.acks() == 1).await;
+            assert_released(&r).await;
         }
     }
 
@@ -532,6 +593,7 @@ mod tests {
             assert_eq!((o.status, o.cause, o.detail), ("no-answer", 19, "ring_timeout"), "{c}");
             // A CANCEL refused with 481: the INVITE gets 64·T1 more, then rsipstack's cleanup CANCELs once more.
             assert!(r.peer.cancels() == 1 || (c == 481 && r.peer.cancels() == 2), "{c}: {}", r.peer.cancels());
+            assert_released(&r).await;
         }
     }
 
@@ -542,6 +604,7 @@ mod tests {
         let o = r.outcome().await;
         assert_eq!((o.connected, o.status, o.sip_code, o.detail), (false, "no-answer", 200, "ring_timeout"));
         poll_until("ACK and BYE", || r.peer.acks() == 1 && r.peer.byes_received() == 1).await;
+        assert_released(&r).await;
     }
 
     #[tokio::test]
@@ -552,6 +615,7 @@ mod tests {
         let o = r.outcome().await;
         assert_eq!((o.status, o.sip_code, o.detail), ("failed", 0, "no_response"));
         assert!(started.elapsed() < Duration::from_secs(3), "64·T1 is 1.28 s: {:?}", started.elapsed());
+        assert_released(&r).await;
     }
 
     #[tokio::test]
@@ -632,6 +696,16 @@ mod tests {
     /// Workflow 42 (org 3) greeting through the mock LLM and Sarvam, its run created as the dialer does, and a rig whose
     /// calls use them. `None` without DOGRAH_TEST_DB_URL.
     async fn answered(schema: &str, script: Script, tts_frames: usize, wf_config: &str) -> Option<Answered> {
+        answered_with(schema, script, tts_frames, wf_config, |_| {}).await
+    }
+
+    async fn answered_with(
+        schema: &str,
+        script: Script,
+        tts_frames: usize,
+        wf_config: &str,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Option<Answered> {
         logs::install();
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (tts_url, _tts) = mock_tts(tts_frames).await;
@@ -659,6 +733,7 @@ mod tests {
             c.dograh_db_url = db_url;
             c.stt_ws_url = stt_url;
             c.tts_ws_url = tts_url;
+            tweak(c);
         })
         .await;
         r.run_id = run;
@@ -696,6 +771,8 @@ mod tests {
         poll_until("the agent's RTP", || a.r.peer.rtp_received() > 10).await;
         poll_until("the greeting", || !a.llm_reqs.lock().unwrap().is_empty()).await;
         assert_eq!(a.run_row().await.0, "running", "the dialer's run, not a new one");
+        assert!(metrics::CALLS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) >= 1, "vaani_calls_active");
+        assert!(metrics::MEDIA_PORTS_IN_USE.load(std::sync::atomic::Ordering::Relaxed) >= 1, "vaani_media_ports_in_use");
         a.r.peer.send_rtp_tone(25).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
@@ -703,7 +780,10 @@ mod tests {
         assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "peer");
         let summary = logs::wait_for(&id, "call.summary").await;
         assert!(summary["packets_in"].parse::<u64>().unwrap() >= 20, "{summary:?}");
+        let rtp = logs::wait_for(&id, "rtp.summary").await;
+        assert_eq!((rtp["gaps"].as_str(), rtp["dropped_pt"].as_str(), rtp["malformed"].as_str()), ("0", "0", "0"), "{rtp:?}");
         a.wait_completed().await;
+        assert_released(&a.r).await;
     }
 
     #[tokio::test]
@@ -759,6 +839,42 @@ mod tests {
         assert!(logs::of(&id).iter().any(|l| l.get("event").map(String::as_str) == Some("sip.early_media")));
     }
 
+    /// What the callee says right after answering ("Hello?"), while the agent is still being prepared, is heard:
+    /// only audio from before the 200 is early media.
+    #[tokio::test]
+    async fn the_callees_first_words_after_the_200_are_heard() {
+        // The STT opens 300 ms after it is asked (a real Sarvam handshake is about that): the callee's "Hello?" lands then.
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("ws://{}/ws", slow.local_addr().unwrap());
+        let target = Arc::new(std::sync::Mutex::new(String::new()));
+        let t = target.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = slow.accept().await {
+                let to = t.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let mut s = tokio::net::TcpStream::connect(to).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
+                });
+            }
+        });
+        let script = Script::Answer { early_media: false, retransmit_200: 0, bye_after: Some(Duration::from_secs(1)) };
+        let Some(mut a) = answered_with("t_sip_first_words", script, 10, "{}", |c| {
+            *target.lock().unwrap() = c.stt_ws_url.trim_start_matches("ws://").trim_end_matches("/ws").to_string();
+            c.stt_ws_url = slow_url;
+        })
+        .await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        logs::wait_for(&id, "sip.answered").await;
+        a.r.peer.send_rtp_tone(25).await;
+        assert_eq!(a.r.outcome().await, Outcome::connected());
+        let summary = logs::wait_for(&id, "call.summary").await;
+        assert_eq!(summary["packets_in"], "25", "the callee's first words were dropped: {summary:?}");
+    }
+
     #[tokio::test]
     async fn every_retransmitted_200_is_acked() {
         // No database: the agent can't start, so the call is hung up as failed; the 200s are ACKed all the same.
@@ -768,6 +884,27 @@ mod tests {
         let o = r.outcome().await;
         assert_eq!((o.connected, o.status), (false, "failed"), "the agent never started");
         poll_until("our BYE", || r.peer.byes_received() == 1).await;
+        assert_released(&r).await;
+    }
+
+    /// MAX_CALL_DURATION_SECONDS bounds a SIP call even when its BYE is lost: the call ends at the limit, as over
+    /// ARI, and the BYE is retried rather than given up.
+    #[tokio::test]
+    async fn max_call_duration_ends_the_call_even_when_the_bye_is_lost() {
+        let Some(mut a) = answered_with("t_sip_max_duration", ANSWER, 10, "{}", |c| c.max_call_duration = Duration::from_secs(1)).await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        a.r.peer.ignore_byes();
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        logs::wait_for(&id, "sip.answered").await;
+        let answered = tokio::time::Instant::now();
+        let o = tokio::time::timeout(Duration::from_secs(10), a.r.outcomes.recv()).await.expect("no outcome").unwrap();
+        assert_eq!(o, Outcome::connected());
+        let took = answered.elapsed();
+        assert!(took < Duration::from_millis(1800), "the call outlived MAX_CALL_DURATION_SECONDS=1 by {took:?}");
+        poll_until("the BYE retried", || a.r.peer.byes_received() >= 2).await;
+        a.wait_completed().await;
     }
 
     #[tokio::test]
