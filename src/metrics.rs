@@ -324,10 +324,12 @@ pub static ARI_RECONNECTS: AtomicU64 = AtomicU64::new(0);
 /// Set in SIP mode: there is no ARI connection to report, so /healthz is 200 while the process is up.
 pub static SIP_MODE: AtomicBool = AtomicBool::new(false);
 /// `vaani_rtp_dropped_total{why}`: RTP packets dropped, by why (an indexed array).
-pub static RTP_DROPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub static RTP_DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub const RTP_DROPPED_PT: usize = 0;
 pub const RTP_DROPPED_MALFORMED: usize = 1;
-const RTP_DROPPED_WHY: [&str; 2] = ["pt", "malformed"];
+/// From an address other than the one the call latched to.
+pub const RTP_DROPPED_SOURCE: usize = 2;
+const RTP_DROPPED_WHY: [&str; 3] = ["pt", "malformed", "source"];
 /// How long an INVITE waited for its peer's `SIP_PEER_INVITE_RATE` cap.
 pub static SIP_RATE_WAIT_SECONDS: Histogram<9> = Histogram::new(&RATE_WAIT_SECONDS);
 const RATE_WAIT_SECONDS: [f64; 8] = [0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];

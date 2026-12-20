@@ -324,6 +324,7 @@ impl SipPlacer {
         // Per-call RTP health (no jitter buffer: gaps are lost or reordered packets).
         tracing::info!(call_id = %id, component = "media", event = "rtp.summary", packets_in = stats.packets_in.load(Relaxed),
             gaps = stats.rtp_gaps.load(Relaxed), dropped_pt = stats.rtp_dropped_pt.load(Relaxed), malformed = stats.malformed.load(Relaxed),
+            dropped_source = stats.rtp_dropped_source.load(Relaxed),
             "RTP received");
         done(Outcome::connected());
         self.post.record(&id, CallEnd { meta, run, summary, finisher, duration }).await;
@@ -781,7 +782,8 @@ mod tests {
         let summary = logs::wait_for(&id, "call.summary").await;
         assert!(summary["packets_in"].parse::<u64>().unwrap() >= 20, "{summary:?}");
         let rtp = logs::wait_for(&id, "rtp.summary").await;
-        assert_eq!((rtp["gaps"].as_str(), rtp["dropped_pt"].as_str(), rtp["malformed"].as_str()), ("0", "0", "0"), "{rtp:?}");
+        let counts = [&rtp["gaps"], &rtp["dropped_pt"], &rtp["malformed"], &rtp["dropped_source"]].map(String::as_str);
+        assert_eq!(counts, ["0"; 4], "{rtp:?}");
         a.wait_completed().await;
         assert_released(&a.r).await;
     }

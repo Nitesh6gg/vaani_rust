@@ -117,7 +117,10 @@ WebSocket, no Asterisk in the call. Inbound calls and transfers stay on an ARI e
   beside Asterisk's.
 - **Health:** in SIP mode `/healthz` is 200 while the process is up (there is no ARI connection to watch); read
   `vaani_sip_responses_total{peer,code}` (a peer answering only `timeout` is unreachable or not allowing us),
-  `vaani_sip_invites_total{peer}`, `vaani_sip_rate_wait_seconds`, `vaani_rtp_dropped_total{why}`.
+  `vaani_sip_invites_total{peer}`, `vaani_sip_rate_wait_seconds`, `vaani_rtp_dropped_total{why}` (`pt`, `malformed`, and `source`:
+  RTP from an address other than the one the call latched to, never played and never keeping the call alive). Each call
+  ends with an `rtp.summary` line (packets_in, gaps, dropped_pt, malformed, dropped_source); `media.socket_failed` means its
+  RTP socket returned nothing but errors (about 4 s, backing off) and the call's media was ended.
 - **Logs:** `sip.invite` → `sip.early_media` → `sip.answered` → `sip.bye` (`who`: peer, agent, vaani), or `sip.cancel` /
   `sip.failed` (`sip_code`, `cause`, `status`). Dograh's run keeps `telephony.sip_code`/`q850_cause` for calls that did not connect.
 - **Stop:** no new dials; ringing calls are CANCELled (each reported `failed`, retried as over ARI), answered calls are hung

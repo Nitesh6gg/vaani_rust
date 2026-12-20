@@ -151,8 +151,10 @@ impl Packetizer {
     }
 }
 
-/// Starts the call's two media tasks on `socket`. RTP goes to `remote` (the SDP's) until the first packet arrives, then to
-/// that packet's source (symmetric RTP). No packet at all for `dead_after` (0 = never) closes the media, as over AudioSocket.
+/// Starts the call's two media tasks on `socket`. RTP goes to `remote` (the SDP's) until the first audio packet of the
+/// call's codec arrives, then to that packet's source (symmetric RTP); from then on only that source is heard, other
+/// sources are dropped (`vaani_rtp_dropped_total{why="source"}`). No packet from the peer for `dead_after` (0 = never)
+/// closes the media, as over AudioSocket.
 pub fn spawn(
     call_id: String,
     socket: UdpSocket,
@@ -215,6 +217,31 @@ pub fn spawn(
     MediaIo { inbound: in_rx, outbound: out_tx, closed, stats }
 }
 
+/// Consecutive socket receive errors (no good datagram between them) before the media gives up.
+const RECV_ERRORS_MAX: u32 = 50;
+const RECV_BACKOFF_MAX: Duration = Duration::from_millis(100);
+
+/// The reader's wait after a receive error: 1 ms, doubling to 100 ms, so an error the socket keeps returning can
+/// never spin a worker; past `RECV_ERRORS_MAX` in a row (about 4 s of nothing but errors), `None`: give up.
+#[derive(Default)]
+struct ErrorBackoff {
+    consecutive: u32,
+}
+
+impl ErrorBackoff {
+    fn on_error(&mut self) -> Option<Duration> {
+        if self.consecutive >= RECV_ERRORS_MAX {
+            return None;
+        }
+        self.consecutive += 1;
+        Some(Duration::from_millis(1 << (self.consecutive - 1).min(7)).min(RECV_BACKOFF_MAX))
+    }
+
+    fn on_ok(&mut self) {
+        self.consecutive = 0;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_loop(
     call_id: String,
@@ -229,14 +256,12 @@ async fn read_loop(
 ) {
     let mut dp = Depacketizer::new(codec);
     let mut buf = [0u8; 2048];
-    let mut latched = false;
+    let mut latched: Option<SocketAddr> = None;
+    let mut errors = ErrorBackoff::default();
     let has_timeout = !dead_after.is_zero();
     let deadline = time::sleep(dead_after);
     tokio::pin!(deadline);
     loop {
-        if has_timeout {
-            deadline.as_mut().reset(time::Instant::now() + dead_after);
-        }
         let (n, from) = tokio::select! {
             _ = cancel.cancelled() => break,
             _ = closed.cancelled() => break,
@@ -246,22 +271,49 @@ async fn read_loop(
                 break;
             }
             r = socket.recv_from(&mut buf) => match r {
-                Ok(r) => r,
-                // ICMP port unreachable from an earlier send, on Linux: not ours to end the call over.
-                Err(e) => {
-                    tracing::debug!(call_id = %call_id, error = %e, "rtp receive error");
-                    continue;
+                Ok(r) => {
+                    errors.on_ok();
+                    r
                 }
+                // ICMP port unreachable from an earlier send, on Linux: not ours to end the call over. But an error the
+                // socket keeps returning must not spin: back off, and past the limit end the media.
+                Err(e) => match errors.on_error() {
+                    Some(wait) => {
+                        tracing::debug!(call_id = %call_id, error = %e, "rtp receive error");
+                        time::sleep(wait).await;
+                        continue;
+                    }
+                    None => {
+                        tracing::warn!(call_id = %call_id, event = "media.socket_failed", error = %e, errors = RECV_ERRORS_MAX,
+                            "the RTP socket returns nothing but errors; ending call media");
+                        break;
+                    }
+                },
             },
         };
-        // Latch on the call's own audio only: an RTCP report or a telephone-event from elsewhere must not move our RTP.
-        if !latched && parse(&buf[..n]).is_some_and(|(pt, _, _)| pt == codec.payload_type()) {
-            latched = true;
-            let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
-            if *r != from {
-                tracing::info!(call_id = %call_id, event = "rtp.latched", sdp = %*r, source = %from, "sending RTP to where it comes from");
-                *r = from;
+        match latched {
+            // After the latch, only the peer's packets are the call's: anything else is neither heard nor counted as the
+            // media being alive.
+            Some(src) if src != from => {
+                stats.rtp_dropped_source.fetch_add(1, Relaxed);
+                metrics::RTP_DROPPED[metrics::RTP_DROPPED_SOURCE].fetch_add(1, Relaxed);
+                continue;
             }
+            Some(_) => {}
+            // Latch on the call's own audio only: an RTCP report or a telephone-event from elsewhere must not move our RTP.
+            None if parse(&buf[..n]).is_some_and(|(pt, _, _)| pt == codec.payload_type()) => {
+                latched = Some(from);
+                let mut r = remote.lock().unwrap_or_else(|e| e.into_inner());
+                if *r != from {
+                    tracing::info!(call_id = %call_id, event = "rtp.latched", sdp = %*r, source = %from, "sending RTP to where it comes from");
+                    *r = from;
+                }
+            }
+            None => {}
+        }
+        // Only the peer's packets keep the media alive (before the latch there is no peer yet: nothing does).
+        if has_timeout && latched == Some(from) {
+            deadline.as_mut().reset(time::Instant::now() + dead_after);
         }
         dp.push(&buf[..n], &stats, &mut |f| {
             stats.caller_frame();
@@ -457,6 +509,60 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(sdp_said.try_recv_from(&mut buf).is_err(), "still sending to the SDP's address after the latch");
         io.closed.cancel();
+    }
+
+    #[tokio::test]
+    async fn after_the_latch_other_sources_are_dropped_and_counted() {
+        let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let our_addr = ours.local_addr().unwrap();
+        let (peer, stray) = pair().await;
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, Duration::from_secs(5), CancellationToken::new());
+        peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), io.inbound.recv()).await.expect("the peer's audio is heard");
+        let before = metrics::RTP_DROPPED[metrics::RTP_DROPPED_SOURCE].load(Relaxed);
+        for seq in 2..12 {
+            stray.send_to(&rtp(0, seq, &[0xff; 160]), our_addr).await.unwrap();
+        }
+        // The peer's next packet comes after all ten: once it is heard, the strays have all been read.
+        peer.send_to(&rtp(0, 2, &[0xff; 160]), our_addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), io.inbound.recv()).await.expect("the peer's second packet");
+        assert!(io.inbound.try_recv().is_err(), "a stray packet was played");
+        assert_eq!(io.stats.rtp_dropped_source.load(Relaxed), 10);
+        assert!(
+            metrics::RTP_DROPPED[metrics::RTP_DROPPED_SOURCE].load(Relaxed) >= before + 10,
+            "vaani_rtp_dropped_total{{why=\"source\"}}"
+        );
+        io.closed.cancel();
+    }
+
+    #[tokio::test]
+    async fn stray_packets_after_the_latch_dont_keep_the_media_alive() {
+        let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let our_addr = ours.local_addr().unwrap();
+        let (peer, stray) = pair().await;
+        let io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, Duration::from_millis(300), CancellationToken::new());
+        peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
+        // The peer goes quiet; something else keeps sending well-formed audio to our port.
+        for seq in 2..50 {
+            if io.closed.is_cancelled() {
+                return;
+            }
+            stray.send_to(&rtp(0, seq, &[0xff; 160]), our_addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("stray packets kept the media alive ~1 s past the 300 ms dead timeout");
+    }
+
+    #[test]
+    fn receive_errors_back_off_and_then_give_up() {
+        let mut b = ErrorBackoff::default();
+        let delays: Vec<_> = (0..RECV_ERRORS_MAX).map(|_| b.on_error().expect("still retrying")).collect();
+        assert_eq!(delays[0], Duration::from_millis(1));
+        assert!(delays.windows(2).all(|w| w[1] >= w[0]), "never shorter: {delays:?}");
+        assert_eq!(*delays.last().unwrap(), RECV_BACKOFF_MAX);
+        assert_eq!(b.on_error(), None, "a socket that only errors ends the media");
+        b.on_ok();
+        assert_eq!(b.on_error(), Some(Duration::from_millis(1)), "a good packet starts over");
     }
 
     #[tokio::test]

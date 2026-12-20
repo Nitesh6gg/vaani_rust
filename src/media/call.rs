@@ -46,6 +46,8 @@ pub struct MediaStats {
     /// and sequence numbers that didn't follow the previous one (loss or reordering; there is no jitter buffer).
     pub rtp_dropped_pt: AtomicU64,
     pub rtp_gaps: AtomicU64,
+    /// RTP from an address other than the latched one, dropped (SIP only).
+    pub rtp_dropped_source: AtomicU64,
     /// When the media connection was set up: the offsets below count from here.
     origin: std::time::Instant,
     /// Offsets (ms) of the first and the latest caller frame; `NEVER` until one arrives.
@@ -70,6 +72,7 @@ impl Default for MediaStats {
             inbound_dropped: AtomicU64::new(0),
             rtp_dropped_pt: AtomicU64::new(0),
             rtp_gaps: AtomicU64::new(0),
+            rtp_dropped_source: AtomicU64::new(0),
             origin: std::time::Instant::now(),
             first_in_ms: AtomicU64::new(NEVER),
             last_in_ms: AtomicU64::new(NEVER),
