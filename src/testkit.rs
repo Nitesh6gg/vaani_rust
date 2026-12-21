@@ -68,7 +68,8 @@ pub(crate) async fn mock_tts(frames: usize) -> (String, Arc<TtsLog>) {
     (url, log)
 }
 
-/// Mock Sarvam STT: counts audio messages, sends whatever the test pushes.
+/// Mock Sarvam STT: counts audio messages, sends whatever the test pushes. The first connection is the one counted and
+/// sent to; any later one (a second call) is accepted and read, and hears nothing.
 pub(crate) async fn mock_stt() -> (String, mpsc::UnboundedSender<String>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", lis.local_addr().unwrap());
@@ -77,6 +78,15 @@ pub(crate) async fn mock_stt() -> (String, mpsc::UnboundedSender<String>, Arc<At
     let (a, f) = (audio.clone(), flushes.clone());
     tokio::spawn(async move {
         let (s, _) = lis.accept().await.unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = lis.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(s).await {
+                        while let Some(Ok(_)) = ws.next().await {}
+                    }
+                });
+            }
+        });
         let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
         loop {
             tokio::select! {

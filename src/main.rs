@@ -69,8 +69,8 @@ async fn main() -> Result<()> {
     metrics::init_series();
     tokio::spawn(metrics::serve(cfg.metrics_addr.clone()));
 
-    // TELEPHONY=sip: outbound calls straight to the SIP peers, no Asterisk (inbound stays on ARI's deployment);
-    // otherwise ARI, as always.
+    // TELEPHONY=sip: outbound calls straight to the SIP peers and their INVITEs answered, no Asterisk; otherwise ARI,
+    // as always.
     let (manager, sip_placer, placer): (_, _, Arc<dyn campaign::runner::CallPlacer>) = match cfg.telephony {
         config::Telephony::Ari => {
             let ari = ari::Ari::new(&cfg.ari_url, &cfg.ari_user, &cfg.ari_pass, &cfg.ari_app);

@@ -1,4 +1,5 @@
-//! Direct SIP calling (`TELEPHONY=sip`): Vaani's outbound calls go straight to the SIP peers, no Asterisk.
+//! Direct SIP calling (`TELEPHONY=sip`): Vaani's outbound calls go straight to the SIP peers, and their INVITEs are
+//! answered by the agent (`answer`), no Asterisk.
 
 mod answer;
 #[cfg(test)]

@@ -32,6 +32,7 @@ Milestones 1-3 are done except QA analysis (below): a Rust call is a complete ca
 | **Call setup under bursts**: an inbound caller rings until its workflow is loaded and its STT is open, then is answered (`ANSWER_WAIT_SECONDS`, else hung up as congestion); 16 setups at once against Asterisk, 32 prepares at once, CPU guard (`LOAD_SHED_CPU_PERCENT`), bounded post-call work | done |
 | **Outbound HTTP identity and liveness**: every HTTP client and provider WebSocket sends `User-Agent: Rust-http-client/1.1` (gateways such as Bifrost name the app from it); the ARI REST client uses a 30 s TCP keepalive, and the ARI events WebSocket is pinged every 30 s and reconnected after 75-105 s of silence | done |
 | **OpenTelemetry**: logs and traces over OTLP/HTTP (`OTEL_EXPORTER_OTLP_ENDPOINT`), as in the Go server | done |
+| **Direct SIP** (`TELEPHONY=sip`, no Asterisk): outbound calls to the peers, and the peers' INVITEs answered with the agent (workflow `DOGRAH_WORKFLOW_ID`; `docs/RUNBOOK.md`) | done, real calls pending |
 
 Not ported yet (in rough priority order):
 
@@ -71,7 +72,7 @@ Same names as the Go server.
 | `MEDIA_IP` | `127.0.0.1` | address given to Asterisk; never auto-detected |
 | `MEDIA_PORT_BASE` / `MEDIA_PORT_COUNT` | `20000` / `256` | one TCP port per call |
 | `DOGRAH_DB_URL` | **required** | |
-| `DOGRAH_WORKFLOW_ID` | `0` | workflow run by inbound calls |
+| `DOGRAH_WORKFLOW_ID` | `0` | workflow run by inbound calls (with `TELEPHONY=sip`, 0 keeps the peers' INVITEs refused) |
 | `DOGRAH_DB_MAX_CONNS` `DOGRAH_DB_WAIT_MS` | `40` `5000` | Postgres pool per engine process, shared by the campaign dial workers and the calls being set up; a caller waits at most the second for a free connection, then fails (`vaani_db_pool_timeouts_total`) |
 | `BARGE_IN_ENABLED` | `1` | `0` = observe only |
 | `BARGE_IN_MIN_SPEECH_MS` / `BARGE_IN_GUARD_MS` | `200` / `300` | |
@@ -96,7 +97,7 @@ Same names as the Go server.
 | `SETUP_CONCURRENCY` `PREPARE_CONCURRENCY` `SETUP_TIMEOUT_SECONDS` | `16` `32` `15` | call setups (answer, externalMedia, bridge) running against Asterisk at once; workflow loads + STT handshakes for unanswered callers at once; how long a staged call may wait for its media channel to enter Stasis before it is hung up, counted from the answer (from the start for a call we placed) |
 | `POST_CALL_WORKERS` `SHUTDOWN_WAIT_SECONDS` | `32` `60` | ended calls writing their Dograh record (last extraction, run completion, recording and transcript uploads, cost) at once, the rest wait with their recordings in memory (`vaani_post_call_running` / `_waiting`); how long a SIGTERM shutdown waits for calls and records still being written (it returns as soon as they are done) |
 | `REDIS_POOL_SIZE` | `4` | Redis connections of the campaign dialer (1 to 64) |
-| `TELEPHONY` | `ari` | `sip`: Vaani's outbound calls go straight to the SIP peers (no Asterisk); inbound and transfer stay on ARI. See `docs/superpowers/specs/2026-12-19-sip-direct-calling-design.md` |
+| `TELEPHONY` | `ari` | `sip`: Vaani's outbound calls go straight to the SIP peers (no Asterisk), and the peers' INVITEs are answered when `DOGRAH_WORKFLOW_ID` is set; transfer stays on ARI. See `docs/superpowers/specs/2026-12-19-sip-direct-calling-design.md` and `2026-12-21-sip-inbound-design.md` |
 | `SIP_BIND` `SIP_PUBLIC_IP` `RTP_PORT_MIN` `RTP_PORT_MAX` | `0.0.0.0:5060` **required with sip** `20000` `40000` | SIP listen address; the address put in Via/Contact/SDP; one RTP port per call |
 | `SIP_PEERS` `SIP_PEER_INVITE_RATE` | **required with sip** `20` | JSON peers file (`{"server225": {"host": "...", "port": 50660}, ...}`, keyed by the trunk's `asterisk_peer`); INVITEs per second to one peer (a peer's `invite_rate` overrides) |
 | `ORPHAN_SWEEP_SECONDS` | `30` | every N s, hang up channels of this ARI app that Vaani lost track of (older than 90 s). Needs this Vaani to be the only one on its ARI app name. 0 = off |

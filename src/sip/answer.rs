@@ -201,6 +201,11 @@ mod tests {
     /// An engine whose one peer is `peer_host` (the test caller is 127.0.0.1) and whose inbound calls run workflow 42
     /// from `store`.
     pub(super) async fn inbound_on(peer_host: &str, store: Store, tweak: impl FnOnce(&mut Config)) -> InRig {
+        inbound_at(peer_host, 5999, store, tweak).await
+    }
+
+    /// `inbound_on` with the peer's SIP port given (for calls the engine places to it).
+    async fn inbound_at(peer_host: &str, peer_port: u16, store: Store, tweak: impl FnOnce(&mut Config)) -> InRig {
         logs::install();
         let mut cfg = Config::for_test("postgres://unused@127.0.0.1:1/x");
         cfg.telephony = crate::config::Telephony::Sip;
@@ -214,7 +219,8 @@ mod tests {
         tweak(&mut cfg);
         let cfg = Arc::new(cfg);
         let stack = SipStack::start_with_t1(cfg.clone(), Duration::from_millis(20), CancellationToken::new()).await.unwrap();
-        let peers = Peers::from_json(&format!(r#"{{"p": {{"host": "{peer_host}", "port": 5999}}}}"#), cfg.sip_peer_invite_rate).unwrap();
+        let peers =
+            Peers::from_json(&format!(r#"{{"p": {{"host": "{peer_host}", "port": {peer_port}}}}}"#), cfg.sip_peer_invite_rate).unwrap();
         let ips = peers.ips();
         let post = Arc::new(crate::callagent::PostCall::new(cfg.clone(), store.clone()));
         let placer = SipPlacer::new(stack.clone(), peers, cfg.clone(), store, post);
@@ -345,12 +351,25 @@ mod tests {
         stt_delay: Option<Duration>,
         tweak: impl FnOnce(&mut Config),
     ) -> Option<(InRig, AgentEnv)> {
-        let env = agent_env(schema, tts_frames, "{}").await?;
+        with_workflow(schema, tts_frames, "{}", stt_delay, "127.0.0.1", 5999, tweak).await
+    }
+
+    /// `with_agent` with the workflow's configuration and the one peer's address given.
+    async fn with_workflow(
+        schema: &str,
+        tts_frames: usize,
+        wf_config: &str,
+        stt_delay: Option<Duration>,
+        peer_host: &str,
+        peer_port: u16,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Option<(InRig, AgentEnv)> {
+        let env = agent_env(schema, tts_frames, wf_config).await?;
         let slow = match stt_delay {
             Some(d) => Some(slow_ws(&env.stt_url, d).await),
             None => None,
         };
-        let r = inbound_on("127.0.0.1", env.store.clone(), |c| {
+        let r = inbound_at(peer_host, peer_port, env.store.clone(), |c| {
             env.apply(c);
             if let Some(url) = slow {
                 c.stt_ws_url = url;
@@ -547,6 +566,134 @@ mod tests {
         assert_eq!(r.caller.bye().await, 200);
         let ctx = wait_completed(&env.store).await;
         assert_eq!((ctx["caller_number"].as_str(), ctx["called_number"].as_str()), (Some("anonymous"), Some("08012345678")), "{ctx}");
+        r.assert_released().await;
+    }
+
+    // ---- Endings, shutdown, both directions ----
+
+    #[tokio::test]
+    async fn the_callers_bye_ends_the_call_within_a_tick() {
+        // 500 frames: the agent is mid-reply (10 s of speech) when the BYE comes.
+        let Some((r, env)) = with_agent("t_in_bye_tick", 500, None, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        let id = call_id(&r.caller).await;
+        poll_until("the agent speaking", || r.caller.voice_received() > 25).await;
+        // Our RTP never stops while the call is up (agent audio or silence, every 20 ms): the last packet the caller
+        // gets marks the end of the call's media.
+        let bye_sent = tokio::time::Instant::now();
+        assert_eq!(r.caller.bye().await, 200);
+        assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "peer");
+        logs::wait_for(&id, "call.summary").await;
+        let after = r.caller.last_rtp_at().unwrap().saturating_duration_since(bye_sent);
+        assert!(after <= Duration::from_millis(40), "our RTP went on {after:?} after the BYE (one tick is 20 ms)");
+        wait_completed(&env.store).await;
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn the_agents_hangup_sends_bye() {
+        // The workflow's 2 s limit: the agent ends the call itself.
+        let wf = r#"{"max_call_duration": 2}"#;
+        let Some((r, env)) = with_workflow("t_in_agent_bye", 10, wf, None, "127.0.0.1", 5999, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        let id = call_id(&r.caller).await;
+        assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "agent");
+        poll_until("the agent's BYE", || r.caller.byes_received() == 1).await;
+        wait_completed(&env.store).await;
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_ack_ends_the_call() {
+        let Some((r, _env)) = with_agent("t_in_no_ack", 10, None, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.skip_ack();
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        let id = call_id(&r.caller).await;
+        // 64·T1 (T1 = 20 ms in tests) without the ACK ends the dialog, and with it the call.
+        logs::wait_for(&id, "call.summary").await;
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn a_reinvite_gets_our_answer_unchanged() {
+        let Some((r, _env)) = with_agent("t_in_reinvite", 10, None, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        let answer = r.caller.answer_sdp();
+        assert_eq!(r.caller.reinvite().await, (200, answer));
+        assert_eq!(r.caller.bye().await, 200);
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_refuses_ringing_callers_and_hangs_up_answered_ones() {
+        // Every STT opens 1 s late: B is answered first, then A rings when shutdown comes.
+        let Some((r, env)) = with_agent("t_in_shutdown", 10, Some(Duration::from_secs(1)), |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let b = &r.caller;
+        b.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(b.final_code().await, 200);
+        let a = TestCaller::start().await;
+        a.invite(r.engine, Offer::Pcmu).await;
+        poll_until("A ringing", || a.codes().contains(&180)).await;
+        let before = rejected("shutdown");
+        r.placer.shutdown().await;
+        assert_eq!(a.final_code().await, 503);
+        assert!(rejected("shutdown") > before);
+        assert_eq!(b.byes_received(), 1, "the answered call is hung up");
+        // Shutdown returned only once B's record was written.
+        assert!(matches!(&runs(&env.store).await[..], [(_, true, _)]), "{:?}", runs(&env.store).await);
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn inbound_and_outbound_calls_share_the_ports() {
+        use crate::ari::outbound::{DialRequest, Outcome};
+        use crate::campaign::runner::CallPlacer;
+        use crate::dograh::campaign::{Campaign, QueuedRun};
+        use crate::sip::testpeer::{Script, TestPeer, body, sdp_addr};
+        let peer = TestPeer::start(Script::Answer { early_media: false, retransmit_200: 0, bye_after: None }).await;
+        let Some((r, env)) = with_workflow("t_in_both", 10, "{}", None, "127.0.0.1", peer.addr.port(), |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let campaign = Campaign { workflow_id: 42, ..Default::default() };
+        let run = env.store.create_outbound_run(&campaign, &QueuedRun::default(), "+919876543210", "7313744524").await.unwrap();
+        let (tx, mut outcomes) = mpsc::unbounded_channel();
+        let req = DialRequest {
+            endpoint: "SIP/9876543210@p".into(),
+            caller_id: "7313744524".into(),
+            called: "+919876543210".into(),
+            ring_timeout: Duration::from_secs(30),
+            workflow_id: 42,
+            run_id: run,
+            variables: Default::default(),
+            done: Box::new(move |o| {
+                let _ = tx.send(o);
+            }),
+        };
+        CallPlacer::dial(&r.placer, req).await.unwrap();
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        poll_until("both calls' media", || peer.rtp_received() > 5 && r.caller.rtp_received() > 5).await;
+        assert_eq!(r.placer.shared().ports.in_use(), 2);
+        let out_port = sdp_addr(body(&peer.invites()[0])).unwrap().port();
+        let in_port = sdp_addr(&r.caller.answer_sdp()).unwrap().port();
+        assert_ne!(out_port, in_port);
+        assert_eq!(r.caller.bye().await, 200);
+        assert_eq!(peer.send_in_dialog("BYE").await, 200);
+        assert_eq!(outcomes.recv().await, Some(Outcome::connected()));
         r.assert_released().await;
     }
 }

@@ -1,6 +1,5 @@
 //! A scripted SIP caller for tests: one call to the engine in plain SIP text over UDP (as FreeSWITCH or Asterisk would
 //! send it), so a test controls every message: a retransmitted INVITE, a forged Via, a CANCEL crossing the 200, no ACK.
-#![allow(dead_code)] // a toolkit: not every test uses every part
 
 use super::media::Codec;
 use super::testpeer::{body, header, sdp_addr, uri_in};
@@ -9,7 +8,6 @@ use crate::dograh::Store;
 use crate::testkit::{CAMPAIGN_SCHEMA, TtsLog, logs, mock_llm, mock_stt, mock_tts, sse};
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -390,9 +388,8 @@ pub(super) struct AgentEnv {
     pub stt_url: String,
     pub tts_url: String,
     pub llm_reqs: Arc<Mutex<Vec<serde_json::Value>>>,
-    /// Transcripts the mock STT sends.
-    pub stt: mpsc::UnboundedSender<String>,
-    pub stt_audio: Arc<AtomicUsize>,
+    /// The mock STT's transcript sender, kept so its connection stays served.
+    _stt: mpsc::UnboundedSender<String>,
     _tts: Arc<TtsLog>,
 }
 
@@ -409,7 +406,7 @@ pub(super) async fn agent_env(schema: &str, tts_frames: usize, wf_config: &str) 
     logs::install();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (tts_url, tts) = mock_tts(tts_frames).await;
-    let (stt_url, stt, stt_audio, _) = mock_stt().await;
+    let (stt_url, stt, _, _) = mock_stt().await;
     let (llm_url, llm_reqs) = mock_llm(|_| sse("Namaste.")).await;
     let (store, db_url) = Store::for_test(
         schema,
@@ -425,7 +422,7 @@ pub(super) async fn agent_env(schema: &str, tts_frames: usize, wf_config: &str) 
         ),
     )
     .await?;
-    Some(AgentEnv { store, db_url, stt_url, tts_url, llm_reqs, stt, stt_audio, _tts: tts })
+    Some(AgentEnv { store, db_url, stt_url, tts_url, llm_reqs, _stt: stt, _tts: tts })
 }
 
 /// A WebSocket URL that reaches `ws_url`'s server only `delay` after each connection is made (a slow Sarvam handshake;

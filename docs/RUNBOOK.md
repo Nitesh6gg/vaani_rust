@@ -94,10 +94,10 @@ story of one call.
 - **Asterisk looks busy:** read per-thread CPU, not the `htop` process row (which sums all threads); the monitor script
   and what to read in it are in `ASTERISK.md` section 6.
 
-## Running Vaani's outbound over SIP
+## Running Vaani over SIP
 
-`TELEPHONY=sip` sends the engine's outbound (campaign and `OUTBOUND_TEST_CALL`) calls straight to the SIP peers: no ARI
-WebSocket, no Asterisk in the call. Inbound calls and transfers stay on an ARI engine.
+`TELEPHONY=sip` sends the engine's outbound (campaign and `OUTBOUND_TEST_CALL`) calls straight to the SIP peers, and
+answers the peers' INVITEs (below): no ARI WebSocket, no Asterisk in the call. Transfers stay on an ARI engine.
 
 - **Settings:** `SIP_BIND` (UDP, `0.0.0.0:5060`), `SIP_PUBLIC_IP` (our address in Via, Contact and SDP: 192.168.26.88),
   `RTP_PORT_MIN`/`RTP_PORT_MAX` (one even port per call), `SIP_PEERS`, `SIP_PEER_INVITE_RATE` (README table).
@@ -127,6 +127,49 @@ WebSocket, no Asterisk in the call. Inbound calls and transfers stay on an ARI e
   up (BYE) and their records written, within `SHUTDOWN_WAIT_SECONDS`.
 - **Switch back:** `TELEPHONY=ari` (or unset) and restart; nothing else changes.
 
+### Inbound calls: a peer sends the INVITE
+
+On when `DOGRAH_WORKFLOW_ID` is set (startup logs `sip.inbound_on` with the peers); unset, every INVITE gets 403 as before
+(`sip.inbound_off`). Every inbound call runs that workflow; the dialled number reaches it as `called_number`, the caller's
+as `caller_number`, and the call is saved in Dograh as an inbound run.
+
+- **Who may call:** only the `host` addresses in `SIP_PEERS`, by the packet's source address (a forged Via doesn't count);
+  anything else gets 403 (`vaani_calls_rejected_total{reason="not_a_peer"}`). No registration either way.
+- **Pointing a peer at the engine:** send the call to `SIP_PUBLIC_IP` on the `SIP_BIND` port over UDP, offering PCMU or
+  PCMA (SDP in the INVITE). FreeSWITCH (.230), an external profile gateway without registration:
+  ```xml
+  <gateway name="vaani"><param name="proxy" value="192.168.26.88:5060"/><param name="register" value="false"/></gateway>
+  <!-- dialplan: <action application="bridge" data="sofia/gateway/vaani/${destination_number}"/> -->
+  ```
+  Asterisk 16 (.225), `sip.conf` (then `Dial(SIP/vaani/${EXTEN})`):
+  ```ini
+  [vaani]
+  type=peer
+  host=192.168.26.88
+  port=5060
+  insecure=invite,port
+  disallow=all
+  allow=ulaw
+  ```
+  The peer must also allow RTP from .88 (`RTP_PORT_MIN..MAX`).
+- **What the caller gets:** 100, then 180 (their side plays the ringback) while the workflow loads and the STT opens,
+  then 200 once the agent is ready; the greeting follows at once.
+- **Refusals** (`sip.refused` with `code` and `reason`; `vaani_calls_rejected_total{reason,direction="inbound"}`):
+
+  | Code | `reason` | When |
+  |---|---|---|
+  | 403 | `not_a_peer` | the INVITE's source is not in `SIP_PEERS` (or inbound is off) |
+  | 488 | `no_codec` | no SDP, or neither PCMU nor PCMA offered |
+  | 503 | `cpu` | over `LOAD_SHED_CPU_PERCENT` |
+  | 503 | `no_port` | every RTP port in use |
+  | 503 | `answer_wait` | not ready within `ANSWER_WAIT_SECONDS` |
+  | 503 | `setup_failed` | the workflow didn't load or the STT didn't open |
+  | 503 | `shutdown` | the engine is stopping (new and ringing calls) |
+
+  A 503 lets the peer try another server. A caller who hangs up while ringing (CANCEL) gets 487 and nothing is recorded.
+- **Logs:** `sip.invite_in` (caller, called, `sip_call_id` to find it in Homer) → `sip.ringing` → `sip.answered` →
+  `sip.bye` (`who`: peer, agent, vaani), or `sip.refused` / `sip.cancel` (`who=caller`). The call's id is `vaani-sip-in-…`.
+
 ### Before the first SIP campaign: the real-calls checklist
 
 Tick these on .88, in order; write what you measured in `BENCHMARK.md` ("Direct SIP calls").
@@ -136,6 +179,9 @@ Tick these on .88, in order; write what you measured in `BENCHMARK.md` ("Direct 
   (recording, transcript, `telephony` for the ones that did not connect).
 - [ ] The audio check: 20 Dec 11 recordings converted to µ-law and played into calls over the SIP path, and the same
   over Asterisk, with the real STT; transcripts side by side. Pass: the SIP path's no worse.
+- [ ] Inbound: 5–10 calls from voice_agent_230, then from server225, to the engine (`DOGRAH_WORKFLOW_ID` set): ringback,
+  then the greeting; audio both ways; either side's hangup ends the call; each shows in Dograh as inbound with its
+  recording. One call cancelled while ringing leaves no run.
 - [ ] One small campaign with `TELEPHONY=sip`: its statuses (busy / no-answer / rejected / failed), pause lengths and
   CPU next to an ARI campaign's.
 
