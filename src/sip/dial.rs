@@ -57,6 +57,8 @@ struct SipCall {
     socket: UdpSocket,
     dialog: InviteDialog,
     states: DialogStateReceiver,
+    /// Our SDP offer, as sent: the answer to an in-dialog re-INVITE (our media never changes mid-call).
+    sdp: String,
 }
 
 impl SipPlacer {
@@ -117,7 +119,7 @@ impl SipPlacer {
         };
         let id = format!("vaani-sip-{:013x}", rand::random::<u64>() >> 12);
         let sdp = sdp_offer(self.stack.local.ip(), port, rand::random::<u32>().into());
-        let invite = invite_option(peer, &target, &cli10(&req.caller_id), self.stack.local, sdp)
+        let invite = invite_option(peer, &target, &cli10(&req.caller_id), self.stack.local, sdp.clone())
             .map(|o| rsipstack::dialog::invitation::InviteOption { call_id: Some(id.clone()), ..o });
         let started = invite.and_then(|opt| {
             let (state_tx, states) = self.stack.dialog_layer().new_dialog_state_channel();
@@ -135,7 +137,7 @@ impl SipPlacer {
         crate::telemetry::start_call(&id, &[("direction", "outbound".to_string())], Some(req.run_id));
         tracing::info!(call_id = %id, component = "sip", event = "sip.invite", peer = %target.peer, number = %target.number, run_id = req.run_id, rtp_port = port, "INVITE sent");
         let done = std::mem::replace(&mut req.done, Box::new(|_| {}));
-        let call = SipCall { id: id.clone(), peer: target.peer.clone(), req, port_index, socket, dialog, states };
+        let call = SipCall { id: id.clone(), peer: target.peer.clone(), req, port_index, socket, dialog, states, sdp };
         let me = self.clone();
         self.tracker.spawn(async move { me.run(call, fut, done).await });
         Ok(id)
@@ -228,7 +230,7 @@ impl SipPlacer {
     /// The callee answered: the agent runs the call on the dialer's run, then its record is written.
     async fn run_answered(self: Arc<Self>, call: SipCall, answer_sdp: &str, done: Done) {
         // (`SipCall` isn't `Sync`: its parts are used one by one.)
-        let SipCall { id, peer: _, req, port_index, socket, dialog, states } = call;
+        let SipCall { id, peer: _, req, port_index, socket, dialog, states, sdp } = call;
         // Early media (the 183's RTP) must never reach the agent: drop what is queued now, at the 200. What the callee
         // says from here on ("Hello?") waits on the socket while the agent is prepared, and is heard.
         let discarded = discard_queued(&socket);
@@ -238,7 +240,7 @@ impl SipPlacer {
         // The peer's BYE (Terminated) ends the call at once; in-dialog re-INVITE/UPDATE/OPTIONS get 200.
         // `bye`: a BYE has been sent or received, so `end` sends none.
         let bye = Arc::new(AtomicBool::new(false));
-        let states = tokio::spawn(serve_dialog(id.clone(), states, answer_offer(&self, port_index), cancel.clone(), bye.clone()));
+        let states = tokio::spawn(serve_dialog(id.clone(), states, sdp, cancel.clone(), bye.clone()));
 
         let info = CallInfo {
             id: id.clone(),
@@ -359,13 +361,8 @@ impl SipPlacer {
     }
 }
 
-/// Our SDP for an in-dialog re-INVITE: the same offer, same port.
-fn answer_offer(placer: &SipPlacer, port_index: u16) -> String {
-    sdp_offer(placer.stack.local.ip(), placer.rtp_port(port_index), 1)
-}
-
 /// The answered dialog's events: Terminated (the peer's BYE, or ours completing) ends the call at once; re-INVITE
-/// and UPDATE get 200 (with our SDP for an INVITE), OPTIONS 200.
+/// and UPDATE get 200 (an INVITE with our offer as sent: same o= session id and version, RFC 3264 8), OPTIONS 200.
 async fn serve_dialog(id: String, mut states: DialogStateReceiver, sdp: String, cancel: CancellationToken, bye: Arc<AtomicBool>) {
     use rsipstack::sip::{Header, Method, StatusCode};
     while let Some(st) = states.recv().await {
@@ -919,6 +916,10 @@ mod tests {
         for m in ["INVITE", "UPDATE", "OPTIONS"] {
             assert_eq!(a.r.peer.send_in_dialog(m).await, 200, "{m}");
         }
+        // Our media hasn't changed: the re-INVITE's answer is our offer as it was, o= line (session id, version) and all
+        // (RFC 3264 8).
+        let offer = a.r.peer.invites()[0].split("\r\n\r\n").nth(1).unwrap().to_string();
+        assert_eq!(a.r.peer.reinvite_answer(), offer);
         assert!(a.r.outcomes.try_recv().is_err(), "the call goes on");
         assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
         assert_eq!(a.r.outcome().await, Outcome::connected());

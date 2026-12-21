@@ -46,6 +46,8 @@ struct State {
     byes: usize,
     /// BYEs are counted but never answered (a peer that lost them).
     ignore_byes: bool,
+    /// The body of the last 2xx to a re-INVITE we sent (the engine's SDP answer).
+    reinvite_answer: String,
     cancels: usize,
     rtp: usize,
     cseq: u32,
@@ -148,6 +150,9 @@ impl TestPeer {
     pub fn acks(&self) -> usize {
         self.state.lock().unwrap().acks
     }
+    pub fn reinvite_answer(&self) -> String {
+        self.state.lock().unwrap().reinvite_answer.clone()
+    }
     pub fn ignore_byes(&self) {
         self.state.lock().unwrap().ignore_byes = true;
     }
@@ -237,6 +242,7 @@ impl Handle {
             let cseq: u32 = header(&msg, "CSeq").and_then(|c| c.split_whitespace().next()?.parse().ok()).unwrap_or(0);
             if code >= 200 {
                 if header(&msg, "CSeq").is_some_and(|c| c.ends_with("INVITE")) {
+                    self.state.lock().unwrap().reinvite_answer = body(&msg).to_string();
                     self.ack_reinvite(&msg, from, cseq).await;
                 }
                 if let Some(tx) = self.state.lock().unwrap().pending.remove(&cseq) {
