@@ -2,11 +2,13 @@
 //! the agent gets ready, is answered 200 once it is, and then runs as any answered call (`call::Shared::run_live`).
 
 use super::call::Shared;
-use super::invite::parse_sdp;
+use super::invite::{parse_sdp, sdp_answer};
+use crate::callagent::{self, CallInfo, Prepared};
 use crate::metrics;
+use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver};
 use rsipstack::dialog::invite_dialog::InviteDialog;
 use rsipstack::sip::prelude::HeadersExt;
-use rsipstack::sip::{Request, StatusCode};
+use rsipstack::sip::{Header, Request, StatusCode};
 use rsipstack::transaction::transaction::Transaction;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -23,7 +25,8 @@ pub(super) fn start(shared: Arc<Shared>, mut invites: mpsc::UnboundedReceiver<Tr
 /// One peer's call, from its INVITE.
 async fn answer(sh: Arc<Shared>, mut tx: Transaction) {
     let layer = sh.stack.dialog_layer().clone();
-    let (state_tx, _states) = layer.new_dialog_state_channel();
+    let arrived = tokio::time::Instant::now();
+    let (state_tx, mut states) = layer.new_dialog_state_channel();
     let dialog = match layer.get_or_create_server_invite(&tx, state_tx, None, None) {
         Ok(d) => d,
         Err(e) => {
@@ -34,7 +37,9 @@ async fn answer(sh: Arc<Shared>, mut tx: Transaction) {
     };
     let id = format!("vaani-sip-in-{:013x}", rand::random::<u64>() >> 12);
     let req = tx.original.clone();
-    // The INVITE's transaction, driven for its whole life: it sends the 100, our responses, and answers a CANCEL (487).
+    // 100 at once (the peer stops retransmitting), then the INVITE's transaction, driven for its whole life: it sends our
+    // responses and answers a CANCEL (487).
+    let _ = tx.send_trying().await;
     let mut d = dialog.clone();
     tokio::spawn(async move { d.handle(&mut tx).await });
     let (caller, called) = numbers(&req);
@@ -48,11 +53,110 @@ async fn answer(sh: Arc<Shared>, mut tx: Transaction) {
     if sh.overloaded.get().is_some_and(|f| f()) {
         return refuse(&sh, &dialog, &id, StatusCode::ServiceUnavailable, "cpu");
     }
-    if let Err(e) = parse_sdp(&String::from_utf8_lossy(&req.body)) {
-        tracing::info!(call_id = %id, component = "sip", error = %format!("{e:#}"), "the offer has no PCMU or PCMA");
-        return refuse(&sh, &dialog, &id, StatusCode::NotAcceptableHere, "no_codec");
+    let (remote, codec) = match parse_sdp(&String::from_utf8_lossy(&req.body)) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::info!(call_id = %id, component = "sip", error = %format!("{e:#}"), "the offer has no PCMU or PCMA");
+            return refuse(&sh, &dialog, &id, StatusCode::NotAcceptableHere, "no_codec");
+        }
+    };
+    // Bound before the 200 names it (invariant 9): what the caller sends the instant it is answered waits on the socket.
+    let (port_index, socket) = match sh.bind_rtp().await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(call_id = %id, component = "sip", error = %format!("{e:#}"), "no RTP port for the call");
+            return refuse(&sh, &dialog, &id, StatusCode::ServiceUnavailable, "no_port");
+        }
+    };
+    let _ = dialog.ringing(None, None);
+    tracing::info!(call_id = %id, component = "sip", event = "sip.ringing", rtp_port = sh.rtp_port(port_index), "ringing while the agent gets ready");
+
+    // The agent is made ready while the caller rings (workflow loaded, STT open), within ANSWER_WAIT_SECONDS of the
+    // INVITE. The caller hanging up (CANCEL) or shutdown stops it.
+    let info = CallInfo {
+        id: id.clone(),
+        caller_number: caller,
+        called_number: called,
+        direction: "inbound",
+        workflow_id: None,
+        run_id: None,
+        variables: Default::default(),
+    };
+    let preparing = sh.stopping.child_token();
+    let wait = sh.cfg.answer_wait;
+    let deadline = (!wait.is_zero()).then(|| arrived + wait);
+    let prepare = async {
+        let _turn = sh.prepare_sem.acquire().await?;
+        callagent::prepare(&sh.cfg, &sh.store, &info, &preparing).await
+    };
+    let ready = tokio::select! {
+        r = async {
+            match deadline {
+                Some(d) => tokio::time::timeout_at(d, prepare).await.ok(),
+                None => Some(prepare.await),
+            }
+        } => Ready::Done(r),
+        _ = caller_gone(&mut states) => Ready::Cancelled,
+        _ = sh.stopping.cancelled() => Ready::Shutdown,
+    };
+    let given_up = || {
+        preparing.cancel();
+        sh.free_port(port_index);
+    };
+    let prepared = match ready {
+        Ready::Done(Some(Ok(p))) => p,
+        Ready::Cancelled => {
+            given_up();
+            sh.stack.dialog_layer().remove_dialog(&dialog.id());
+            return tracing::info!(call_id = %id, component = "sip", event = "sip.cancel", who = "caller", "the caller hung up while ringing");
+        }
+        Ready::Shutdown => {
+            given_up();
+            return refuse(&sh, &dialog, &id, StatusCode::ServiceUnavailable, "shutdown");
+        }
+        Ready::Done(None) => {
+            given_up();
+            tracing::warn!(call_id = %id, event = "call.answer_wait_expired", after_s = wait.as_secs(),
+                "caller not answered within the answer wait; refusing as congestion");
+            return refuse(&sh, &dialog, &id, StatusCode::ServiceUnavailable, "answer_wait");
+        }
+        Ready::Done(Some(Err(e))) => {
+            given_up();
+            tracing::error!(call_id = %id, event = "call.setup_failed", error = %format!("{e:#}"), "call setup failed; refusing the caller");
+            return refuse(&sh, &dialog, &id, StatusCode::ServiceUnavailable, "setup_failed");
+        }
+    };
+
+    let sdp = sdp_answer(sh.stack.local.ip(), sh.rtp_port(port_index), rand::random::<u32>().into(), codec);
+    let content_type = vec![Header::ContentType("application/sdp".into())];
+    if let Err(e) = dialog.accept(Some(content_type), Some(sdp.clone().into_bytes())) {
+        tracing::warn!(call_id = %id, component = "sip", error = %e, "the 200 could not be sent");
+        sh.free_port(port_index);
+        sh.stack.dialog_layer().remove_dialog(&dialog.id());
+        return;
     }
-    refuse(&sh, &dialog, &id, StatusCode::ServiceUnavailable, "setup_failed")
+    crate::telemetry::start_call(&id, &[("direction", "inbound".to_string())], None);
+    tracing::info!(call_id = %id, component = "sip", event = "sip.answered", remote = %remote, codec = ?codec, "call answered");
+    let live = sh.live(id, info, port_index, dialog, states, sdp);
+    sh.run_live(live, socket, remote, codec, prepared, || {}).await;
+}
+
+#[allow(clippy::large_enum_variant)] // one per call, briefly
+enum Ready {
+    /// Prepared, failed, or (`None`) past the answer wait.
+    Done(Option<anyhow::Result<Prepared>>),
+    Cancelled,
+    Shutdown,
+}
+
+/// Returns once the dialog has ended before it was answered: the caller's CANCEL (or its transaction gone).
+async fn caller_gone(states: &mut DialogStateReceiver) {
+    while let Some(st) = states.recv().await {
+        if matches!(st, DialogState::Terminated(..)) {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 /// The caller's number (the From's user) and the number they called (the Request-URI's user, else the To's).
@@ -80,7 +184,7 @@ mod tests {
     use crate::metrics;
     use crate::sip::dial::SipPlacer;
     use crate::sip::peers::Peers;
-    use crate::sip::testcaller::{Offer, TestCaller};
+    use crate::sip::testcaller::{AgentEnv, Offer, TestCaller, agent_env, slow_ws};
     use crate::sip::{SipStack, open_inbound};
     use crate::testkit::logs;
     use std::net::SocketAddr;
@@ -229,5 +333,220 @@ mod tests {
         let calls = logs::with("sip.invite_in", "sip_call_id", &r.caller.call_id());
         assert_eq!(calls.len(), 1, "one call, refused once: {calls:?}");
         assert_eq!(logs::with("sip.refused", "call_id", &calls[0]["call_id"]).len(), 1);
+    }
+
+    // ---- Answered calls (Postgres) ----
+
+    /// An engine whose inbound calls run workflow 42 on the env's mocks, its STT opening `stt_delay` late when given.
+    /// `None` without DOGRAH_TEST_DB_URL.
+    async fn with_agent(
+        schema: &str,
+        tts_frames: usize,
+        stt_delay: Option<Duration>,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Option<(InRig, AgentEnv)> {
+        let env = agent_env(schema, tts_frames, "{}").await?;
+        let slow = match stt_delay {
+            Some(d) => Some(slow_ws(&env.stt_url, d).await),
+            None => None,
+        };
+        let r = inbound_on("127.0.0.1", env.store.clone(), |c| {
+            env.apply(c);
+            if let Some(url) = slow {
+                c.stt_ws_url = url;
+            }
+            tweak(c);
+        })
+        .await;
+        Some((r, env))
+    }
+
+    /// Every Dograh run: state, completed, initial context.
+    async fn runs(store: &Store) -> Vec<(String, bool, serde_json::Value)> {
+        let db = store.db().await.unwrap();
+        let rows = db
+            .query("SELECT state, COALESCE(is_completed, false), initial_context::text FROM workflow_runs ORDER BY id", &[])
+            .await
+            .unwrap();
+        rows.iter().map(|r| (r.get(0), r.get(1), serde_json::from_str(r.get::<_, &str>(2)).unwrap())).collect()
+    }
+
+    async fn wait_completed(store: &Store) -> serde_json::Value {
+        for _ in 0..200 {
+            if let [(_, true, ctx)] = &runs(store).await[..] {
+                return ctx.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no completed run: {:?}", runs(store).await);
+    }
+
+    /// The engine's id for the caller's call.
+    async fn call_id(c: &TestCaller) -> String {
+        let cid = c.call_id();
+        poll_until("sip.invite_in", || !logs::with("sip.invite_in", "sip_call_id", &cid).is_empty()).await;
+        logs::with("sip.invite_in", "sip_call_id", &cid)[0]["call_id"].clone()
+    }
+
+    fn events(id: &str) -> Vec<String> {
+        logs::of(id).iter().filter_map(|l| l.get("event").cloned()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_peers_call_is_answered_once_the_agent_is_ready() {
+        let Some((r, env)) = with_agent("t_in_answered", 10, None, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        assert_eq!(r.caller.codes(), [100, 180, 200]);
+        let id = call_id(&r.caller).await;
+        let ev = events(&id);
+        let at = |e: &str| ev.iter().position(|x| x == e).unwrap_or_else(|| panic!("no {e} in {ev:?}"));
+        assert!(at("sip.ringing") < at("workflow.loaded") && at("workflow.loaded") < at("sip.answered"), "{ev:?}");
+        poll_until("the greeting", || r.caller.voice_received() > 10).await;
+        assert_eq!(r.caller.bye().await, 200);
+        let ctx = wait_completed(&env.store).await;
+        assert_eq!(
+            (ctx["direction"].as_str(), ctx["called_number"].as_str(), ctx["caller_number"].as_str()),
+            (Some("inbound"), Some("08012345678"), Some("9876543210")),
+            "{ctx}"
+        );
+        assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "peer");
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn a_pcma_offer_is_answered_in_pcma() {
+        let Some((r, _env)) = with_agent("t_in_pcma", 10, None, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Pcma).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        assert!(
+            r.caller.answer_sdp().contains("m=audio ") && r.caller.answer_sdp().contains(" RTP/AVP 8\r\n"),
+            "{}",
+            r.caller.answer_sdp()
+        );
+        poll_until("the agent's RTP", || r.caller.rtp_received() > 10).await;
+        assert_eq!(r.caller.rtp_payload_types(), [8].into());
+        let id = call_id(&r.caller).await;
+        let read = metrics::RTP_PACKETS_IN.load(Relaxed);
+        r.caller.send_rtp_tone(25, crate::sip::media::Codec::Pcma).await;
+        poll_until("the tone read", || metrics::RTP_PACKETS_IN.load(Relaxed) >= read + 25).await;
+        assert_eq!(r.caller.bye().await, 200);
+        let rtp = logs::wait_for(&id, "rtp.summary").await;
+        assert_eq!((rtp["packets_in"].as_str(), rtp["dropped_pt"].as_str()), ("25", "0"), "{rtp:?}");
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn the_rtp_port_is_bound_before_the_200() {
+        let Some((r, _env)) = with_agent("t_in_bound", 10, None, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        // The instant the 200 names the port, before anything of ours could open it late.
+        let read = metrics::RTP_PACKETS_IN.load(Relaxed);
+        r.caller.send_rtp_burst(25, crate::sip::media::Codec::Pcmu).await;
+        let id = call_id(&r.caller).await;
+        poll_until("the burst read", || metrics::RTP_PACKETS_IN.load(Relaxed) >= read + 25).await;
+        assert_eq!(r.caller.bye().await, 200);
+        assert_eq!(logs::wait_for(&id, "rtp.summary").await["packets_in"], "25");
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn not_ready_within_the_answer_wait_gets_503() {
+        let Some((r, env)) = with_agent("t_in_wait", 10, Some(Duration::from_secs(30)), |c| c.answer_wait = Duration::from_secs(1)).await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let before = rejected("answer_wait");
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 503);
+        assert_eq!(r.caller.codes(), [100, 180, 503]);
+        poll_until("the refusal counted", || rejected("answer_wait") > before).await;
+        r.assert_released().await;
+        assert!(runs(&env.store).await.is_empty(), "a caller never answered has no run");
+    }
+
+    #[tokio::test]
+    async fn a_failed_setup_gets_503() {
+        // No Postgres: the workflow can't load.
+        let r = inbound("127.0.0.1", |_| {}).await;
+        let before = rejected("setup_failed");
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 503);
+        assert_eq!(r.caller.codes(), [100, 180, 503]);
+        poll_until("the refusal counted", || rejected("setup_failed") > before).await;
+        logs::wait_for(&call_id(&r.caller).await, "call.setup_failed").await;
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_ringing_stops_everything() {
+        let Some((r, env)) = with_agent("t_in_cancel", 10, Some(Duration::from_secs(5)), |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        poll_until("ringing", || r.caller.codes().contains(&180)).await;
+        r.caller.cancel().await;
+        assert_eq!(r.caller.final_code().await, 487);
+        let id = call_id(&r.caller).await;
+        assert_eq!(logs::wait_for(&id, "sip.cancel").await["who"], "caller");
+        r.assert_released().await;
+        assert!(runs(&env.store).await.is_empty());
+        assert!(!events(&id).iter().any(|e| e == "sip.answered"), "{:?}", events(&id));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_crossing_the_200_leaves_nothing_behind() {
+        let Some((r, env)) = with_agent("t_in_cancel_200", 10, None, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        poll_until("ringing", || r.caller.codes().contains(&180)).await;
+        // The CANCEL goes out as the 200 comes (it can't be ordered exactly); then the caller hangs up anyway.
+        while !r.caller.codes().iter().any(|&c| c >= 200) {
+            tokio::task::yield_now().await;
+        }
+        r.caller.cancel().await;
+        let _ = r.caller.bye().await;
+        r.assert_released().await;
+        assert!(runs(&env.store).await.len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn with_no_free_port_the_caller_gets_503() {
+        let Some((r, _env)) = with_agent("t_in_no_port", 10, Some(Duration::from_secs(5)), |c| c.rtp_port_max = c.rtp_port_min + 2).await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        poll_until("the first call ringing", || r.caller.codes().contains(&180)).await;
+        let second = TestCaller::start().await;
+        let before = rejected("no_port");
+        second.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(second.final_code().await, 503);
+        poll_until("the refusal counted", || rejected("no_port") > before).await;
+        assert_eq!(r.caller.codes(), [100, 180], "the first call is unaffected");
+        r.caller.cancel().await;
+        assert_eq!(r.caller.final_code().await, 487);
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn the_caller_and_called_numbers_come_from_from_and_the_request_uri() {
+        let Some((r, env)) = with_agent("t_in_numbers", 10, None, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite_as(r.engine, Offer::Pcmu, "08012345678", "999", r#""Anonymous" <sip:anonymous@10.1.1.1>"#).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        assert_eq!(r.caller.bye().await, 200);
+        let ctx = wait_completed(&env.store).await;
+        assert_eq!((ctx["caller_number"].as_str(), ctx["called_number"].as_str()), (Some("anonymous"), Some("08012345678")), "{ctx}");
+        r.assert_released().await;
     }
 }

@@ -4,10 +4,15 @@
 
 use super::media::Codec;
 use super::testpeer::{body, header, sdp_addr, uri_in};
+use crate::config::Config;
+use crate::dograh::Store;
+use crate::testkit::{CAMPAIGN_SCHEMA, TtsLog, logs, mock_llm, mock_stt, mock_tts, sse};
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
 
@@ -375,4 +380,69 @@ impl Handle {
         let _ = self.sip.send_to(r.as_bytes(), engine).await;
         tokio::time::timeout(Duration::from_secs(5), rx).await.ok().and_then(Result::ok).unwrap_or((0, String::new()))
     }
+}
+
+/// Workflow 42 (org 3, user 7) in a Postgres schema of its own, greeting through mock Sarvam STT/TTS and a mock LLM.
+/// `None` without DOGRAH_TEST_DB_URL.
+pub(super) struct AgentEnv {
+    pub store: Store,
+    pub db_url: String,
+    pub stt_url: String,
+    pub tts_url: String,
+    pub llm_reqs: Arc<Mutex<Vec<serde_json::Value>>>,
+    /// Transcripts the mock STT sends.
+    pub stt: mpsc::UnboundedSender<String>,
+    pub stt_audio: Arc<AtomicUsize>,
+    _tts: Arc<TtsLog>,
+}
+
+impl AgentEnv {
+    /// Points a config at the env's Postgres and mocks.
+    pub fn apply(&self, c: &mut Config) {
+        c.dograh_db_url = self.db_url.clone();
+        c.stt_ws_url = self.stt_url.clone();
+        c.tts_ws_url = self.tts_url.clone();
+    }
+}
+
+pub(super) async fn agent_env(schema: &str, tts_frames: usize, wf_config: &str) -> Option<AgentEnv> {
+    logs::install();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tts_url, tts) = mock_tts(tts_frames).await;
+    let (stt_url, stt, stt_audio, _) = mock_stt().await;
+    let (llm_url, llm_reqs) = mock_llm(|_| sse("Namaste.")).await;
+    let (store, db_url) = Store::for_test(
+        schema,
+        &format!(
+            r#"{CAMPAIGN_SCHEMA}
+            CREATE TABLE user_configurations (id serial PRIMARY KEY, user_id int, configuration jsonb);
+            INSERT INTO user_configurations (user_id, configuration) VALUES (7, '{{
+              "llm": {{"provider":"speaches","base_url":"{llm_url}","api_key":"k","model":"m"}},
+              "stt": {{"provider":"sarvam","api_key":"k"}}, "tts": {{"provider":"sarvam","api_key":"k"}}}}');
+            INSERT INTO workflows (id, user_id, organization_id) VALUES (42, 7, 3);
+            INSERT INTO workflow_definitions (workflow_id, workflow_json, workflow_configurations, is_current)
+              VALUES (42, '{{"nodes":[{{"id":"1","type":"startCall","data":{{"name":"Start","prompt":"Greet","is_start":true}}}}]}}', '{wf_config}', true);"#
+        ),
+    )
+    .await?;
+    Some(AgentEnv { store, db_url, stt_url, tts_url, llm_reqs, stt, stt_audio, _tts: tts })
+}
+
+/// A WebSocket URL that reaches `ws_url`'s server only `delay` after each connection is made (a slow Sarvam handshake;
+/// a long delay is one that never opens).
+pub(super) async fn slow_ws(ws_url: &str, delay: Duration) -> String {
+    let target = ws_url.trim_start_matches("ws://").trim_end_matches("/ws").to_string();
+    let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", slow.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = slow.accept().await {
+            let to = target.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let mut s = tokio::net::TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
+            });
+        }
+    });
+    url
 }

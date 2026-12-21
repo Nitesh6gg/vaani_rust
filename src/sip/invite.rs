@@ -45,7 +45,6 @@ pub fn sdp_offer(public_ip: IpAddr, rtp_port: u16, session_id: u64) -> String {
 
 /// Our SDP answer to a peer's offer: only the codec chosen from it (no telephone-event: we take no DTMF), 20 ms, the RTP port
 /// bound for this call.
-#[allow(dead_code)] // the answer is sent once inbound calls are answered
 pub fn sdp_answer(public_ip: IpAddr, rtp_port: u16, session_id: u64, codec: Codec) -> String {
     let (pt, name) = match codec {
         Codec::Pcmu => (0, "PCMU"),

@@ -517,15 +517,15 @@ mod tests {
     // ---- An answered call (Task 10) ----
 
     use crate::dograh::campaign::{Campaign, QueuedRun};
-    use crate::testkit::{CAMPAIGN_SCHEMA, logs, mock_llm, mock_stt, mock_tts, sse};
+    use crate::sip::testcaller::{AgentEnv, agent_env};
+    use crate::testkit::logs;
     use std::sync::atomic::AtomicUsize;
 
     struct Answered {
         r: Rig,
         store: Store,
         run: i64,
-        _stt: mpsc::UnboundedSender<String>,
-        _stt_audio: Arc<AtomicUsize>,
+        _env: AgentEnv,
         llm_reqs: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     }
 
@@ -542,38 +542,20 @@ mod tests {
         wf_config: &str,
         tweak: impl FnOnce(&mut Config),
     ) -> Option<Answered> {
-        logs::install();
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let (tts_url, _tts) = mock_tts(tts_frames).await;
-        let (stt_url, stt, stt_audio, _) = mock_stt().await;
-        let (llm_url, llm_reqs) = mock_llm(|_| sse("Namaste.")).await;
-        let (store, db_url) = Store::for_test(
-            schema,
-            &format!(
-                r#"{CAMPAIGN_SCHEMA}
-                CREATE TABLE user_configurations (id serial PRIMARY KEY, user_id int, configuration jsonb);
-                INSERT INTO user_configurations (user_id, configuration) VALUES (7, '{{
-                  "llm": {{"provider":"speaches","base_url":"{llm_url}","api_key":"k","model":"m"}},
-                  "stt": {{"provider":"sarvam","api_key":"k"}}, "tts": {{"provider":"sarvam","api_key":"k"}}}}');
-                INSERT INTO workflows (id, user_id, organization_id) VALUES (42, 7, 3);
-                INSERT INTO workflow_definitions (workflow_id, workflow_json, workflow_configurations, is_current)
-                  VALUES (42, '{{"nodes":[{{"id":"1","type":"startCall","data":{{"name":"Start","prompt":"Greet","is_start":true}}}}]}}', '{wf_config}', true);"#
-            ),
-        )
-        .await?;
+        let env = agent_env(schema, tts_frames, wf_config).await?;
+        let store = env.store.clone();
         let run = store
             .create_outbound_run(&Campaign { workflow_id: 42, ..Default::default() }, &QueuedRun::default(), "+919876543210", "7313744524")
             .await
             .unwrap();
         let mut r = rig_on(script, store.clone(), |c| {
-            c.dograh_db_url = db_url;
-            c.stt_ws_url = stt_url;
-            c.tts_ws_url = tts_url;
+            env.apply(c);
             tweak(c);
         })
         .await;
         r.run_id = run;
-        Some(Answered { r, store, run, _stt: stt, _stt_audio: stt_audio, llm_reqs })
+        let llm_reqs = env.llm_reqs.clone();
+        Some(Answered { r, store, run, _env: env, llm_reqs })
     }
 
     impl Answered {

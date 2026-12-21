@@ -14,6 +14,7 @@ use crate::metrics;
 use anyhow::{Context, Result};
 use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver, TerminatedReason};
 use rsipstack::dialog::invite_dialog::InviteDialog;
+use rsipstack::transaction::key::TransactionRole;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -43,7 +44,6 @@ pub(crate) struct Shared {
     /// The CPU guard (`LOAD_SHED_CPU_PERCENT`): a peer's new call is refused while it says overloaded.
     pub(super) overloaded: OnceLock<Probe<bool>>,
     /// How many peers' calls get their agent ready at once (`PREPARE_CONCURRENCY`).
-    #[allow(dead_code)]
     pub(super) prepare_sem: Semaphore,
 }
 
@@ -114,7 +114,9 @@ impl Shared {
     ) -> Live {
         let cancel = self.stopping.child_token();
         let bye = Arc::new(AtomicBool::new(false));
-        let states = tokio::spawn(serve_dialog(id.clone(), states, sdp, cancel.clone(), bye.clone()));
+        // rsipstack names a BYE by the role of whoever sent it: the peer's is the UAS's when we called, the UAC's when it did.
+        let we_called = dialog.role() == TransactionRole::Client;
+        let states = tokio::spawn(serve_dialog(id.clone(), states, sdp, we_called, cancel.clone(), bye.clone()));
         Live { id, info, port_index, dialog, cancel, bye, states }
     }
 
@@ -233,13 +235,22 @@ impl Shared {
 /// The answered dialog's events: Terminated (the peer's BYE, or ours completing) ends the call at once; re-INVITE
 /// and UPDATE get 200, with our offer as sent when they carry an offer (same o= session id and version, RFC 3264 8),
 /// OPTIONS 200.
-async fn serve_dialog(id: String, mut states: DialogStateReceiver, sdp: String, cancel: CancellationToken, bye: Arc<AtomicBool>) {
+async fn serve_dialog(
+    id: String,
+    mut states: DialogStateReceiver,
+    sdp: String,
+    we_called: bool,
+    cancel: CancellationToken,
+    bye: Arc<AtomicBool>,
+) {
     use rsipstack::sip::{Header, Method, StatusCode};
     while let Some(st) = states.recv().await {
         match st {
             DialogState::Terminated(_, reason) => {
                 bye.store(true, Relaxed);
-                if matches!(reason, TerminatedReason::UasBye) {
+                let by_peer =
+                    if we_called { matches!(reason, TerminatedReason::UasBye) } else { matches!(reason, TerminatedReason::UacBye) };
+                if by_peer {
                     tracing::info!(call_id = %id, component = "sip", event = "sip.bye", who = "peer", reason = ?reason, "the peer hung up");
                 }
                 cancel.cancel();
