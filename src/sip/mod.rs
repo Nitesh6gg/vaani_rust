@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod bench;
+mod call;
 pub mod dial;
 pub mod g711;
 pub mod invite;
