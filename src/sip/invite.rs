@@ -43,9 +43,23 @@ pub fn sdp_offer(public_ip: IpAddr, rtp_port: u16, session_id: u64) -> String {
     )
 }
 
-/// The peer's media address and our codec from its SDP answer: `c=` (the audio stream's own, else the session's) and
+/// Our SDP answer to a peer's offer: only the codec chosen from it (no telephone-event: we take no DTMF), 20 ms, the RTP port
+/// bound for this call.
+#[allow(dead_code)] // the answer is sent once inbound calls are answered
+pub fn sdp_answer(public_ip: IpAddr, rtp_port: u16, session_id: u64, codec: Codec) -> String {
+    let (pt, name) = match codec {
+        Codec::Pcmu => (0, "PCMU"),
+        Codec::Pcma => (8, "PCMA"),
+    };
+    format!(
+        "v=0\r\no=Vaani {session_id} {session_id} IN IP4 {public_ip}\r\ns=Vaani\r\nc=IN IP4 {public_ip}\r\nt=0 0\r\n\
+         m=audio {rtp_port} RTP/AVP {pt}\r\na=rtpmap:{pt} {name}/8000\r\na=ptime:20\r\na=sendrecv\r\n"
+    )
+}
+
+/// The peer's media address and our codec from its SDP (an answer to our offer, or its offer): `c=` (the audio stream's own, else the session's) and
 /// the `m=audio` port; the codec is the first of PCMU/PCMA the answer lists.
-pub fn parse_answer(sdp: &str) -> Result<(SocketAddr, Codec)> {
+pub fn parse_sdp(sdp: &str) -> Result<(SocketAddr, Codec)> {
     let (mut session_ip, mut media_ip, mut audio): (Option<IpAddr>, Option<IpAddr>, Option<(u16, Codec)>) = (None, None, None);
     for line in sdp.lines().map(str::trim) {
         if let Some(ip) = line.strip_prefix("c=IN IP4 ") {
@@ -113,6 +127,25 @@ pub(crate) mod tests {
                            "from_host": "192.168.26.230:5080", "contact_user": "voice_agent" } }"#;
 
     #[test]
+    fn sdp_answer_names_only_the_chosen_codec() {
+        let a = sdp_answer("10.0.0.1".parse().unwrap(), 40000, 7, Codec::Pcma);
+        assert!(a.contains("m=audio 40000 RTP/AVP 8\r\n") && a.contains("a=rtpmap:8 PCMA/8000") && a.contains("a=ptime:20"), "{a}");
+        assert!(a.contains("a=sendrecv") && a.contains("o=Vaani 7 7 IN IP4 10.0.0.1") && a.contains("c=IN IP4 10.0.0.1"), "{a}");
+        assert!(!a.contains("101") && !a.contains("PCMU"), "{a}");
+        let u = sdp_answer("10.0.0.1".parse().unwrap(), 40000, 7, Codec::Pcmu);
+        assert!(u.contains("m=audio 40000 RTP/AVP 0\r\n") && u.contains("a=rtpmap:0 PCMU/8000"), "{u}");
+    }
+
+    #[test]
+    fn parse_sdp_takes_the_offers_first_g711() {
+        let offer = |m: &str| format!("v=0\r\nc=IN IP4 10.0.0.9\r\nt=0 0\r\nm=audio 5000 RTP/AVP {m}\r\n");
+        assert_eq!(parse_sdp(&offer("8 0 101")).unwrap(), ("10.0.0.9:5000".parse().unwrap(), Codec::Pcma));
+        assert_eq!(parse_sdp(&offer("18 0 101")).unwrap().1, Codec::Pcmu);
+        assert!(parse_sdp(&offer("18 101")).is_err());
+        assert!(parse_sdp("").is_err());
+    }
+
+    #[test]
     fn parses_sip_and_pjsip_endpoints() {
         assert_eq!(parse_endpoint("SIP/09876543210@voice_agent_230").unwrap().peer, "voice_agent_230");
         let t = parse_endpoint("PJSIP/9876543210@server225").unwrap();
@@ -135,19 +168,19 @@ pub(crate) mod tests {
         // server225's answer: no a=ptime, PCMU first.
         let a = "v=0\r\no=root 1 1 IN IP4 192.168.26.225\r\ns=Asterisk\r\nc=IN IP4 192.168.26.225\r\nt=0 0\r\n\
                  m=audio 10018 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n";
-        assert_eq!(parse_answer(a).unwrap(), ("192.168.26.225:10018".parse().unwrap(), Codec::Pcmu));
+        assert_eq!(parse_sdp(a).unwrap(), ("192.168.26.225:10018".parse().unwrap(), Codec::Pcmu));
         let a = a.replace("RTP/AVP 0 101", "RTP/AVP 101 8 0");
-        assert_eq!(parse_answer(&a).unwrap().1, Codec::Pcma, "the first audio codec listed");
+        assert_eq!(parse_sdp(&a).unwrap().1, Codec::Pcma, "the first audio codec listed");
         // a session-level c= is overridden by a media-level one
         let a = a.replace("t=0 0\r\nm=audio 10018 RTP/AVP 101 8 0\r\n", "t=0 0\r\nm=audio 10018 RTP/AVP 101 8 0\r\nc=IN IP4 10.0.0.9\r\n");
-        assert_eq!(parse_answer(&a).unwrap().0, "10.0.0.9:10018".parse().unwrap());
+        assert_eq!(parse_sdp(&a).unwrap().0, "10.0.0.9:10018".parse().unwrap());
         for bad in [
             "",
             "v=0\r\nc=IN IP4 1.2.3.4\r\nm=audio 4000 RTP/AVP 18\r\n",
             "v=0\r\nm=audio 4000 RTP/AVP 0\r\n",
             "c=IN IP4 1.2.3.4\r\nm=audio 0 RTP/AVP 0\r\n",
         ] {
-            assert!(parse_answer(bad).is_err(), "{bad:?}");
+            assert!(parse_sdp(bad).is_err(), "{bad:?}");
         }
     }
 

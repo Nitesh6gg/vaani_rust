@@ -1,5 +1,6 @@
 //! Direct SIP calling (`TELEPHONY=sip`): Vaani's outbound calls go straight to the SIP peers, no Asterisk.
 
+mod answer;
 #[cfg(test)]
 mod bench;
 mod call;
@@ -9,6 +10,8 @@ pub mod invite;
 pub mod media;
 pub mod peers;
 pub mod status;
+#[cfg(test)]
+mod testcaller;
 #[cfg(test)]
 mod testpeer;
 
@@ -20,10 +23,13 @@ use rsipstack::dialog::dialog_layer::DialogLayer;
 use rsipstack::sip::{self as rsip, prelude::HeadersExt};
 use rsipstack::transaction::TransactionReceiver;
 use rsipstack::transaction::endpoint::EndpointOption;
+use rsipstack::transaction::transaction::Transaction;
 use rsipstack::transport::{TransportLayer, udp::UdpConnection};
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// The SIP backend from the settings: the endpoint on `SIP_BIND`, the peers of `SIP_PEERS`, and the placer the
@@ -33,13 +39,32 @@ pub async fn start(cfg: Arc<Config>, store: Store) -> Result<Arc<dial::SipPlacer
     let peers = peers::Peers::load(&cfg.sip_peers_path, cfg.sip_peer_invite_rate)?;
     let stack = SipStack::start(cfg.clone(), CancellationToken::new()).await?;
     let post = Arc::new(crate::callagent::PostCall::new(cfg.clone(), store.clone()));
-    Ok(dial::SipPlacer::new(stack, peers, cfg, store, post))
+    let ips = peers.ips();
+    let placer = dial::SipPlacer::new(stack.clone(), peers, cfg.clone(), store, post);
+    open_inbound(&cfg, &stack, &placer, ips);
+    Ok(placer)
+}
+
+/// Where the peers' INVITEs go once inbound is on: the peers' addresses, and the answerer's queue.
+type InviteRoute = Arc<OnceLock<(HashSet<IpAddr>, mpsc::UnboundedSender<Transaction>)>>;
+
+/// Answers the peers' INVITEs when `DOGRAH_WORKFLOW_ID` is set (the workflow every inbound call runs); else they keep
+/// getting 403.
+pub(super) fn open_inbound(cfg: &Config, stack: &SipStack, placer: &dial::SipPlacer, peers: HashSet<IpAddr>) {
+    if cfg.dograh_workflow_id == 0 {
+        tracing::info!(event = "sip.inbound_off", port = stack.local.port(), "inbound SIP calls are off: DOGRAH_WORKFLOW_ID is not set");
+        return;
+    }
+    tracing::info!(event = "sip.inbound_on", port = stack.local.port(), workflow_id = cfg.dograh_workflow_id, peers = ?peers,
+        "inbound SIP calls on: the peers' INVITEs are answered");
+    answer::start(placer.shared(), stack.route_invites(peers));
 }
 
 /// The process's one SIP endpoint (UDP on `SIP_BIND`) and its dialog layer. The transport is created only here
 /// (encryption-ready: a TLS listener would be added here).
 pub struct SipStack {
     dialogs: Arc<DialogLayer>,
+    invites: InviteRoute,
     /// Our address as the peers see it (`SIP_PUBLIC_IP` and the bound port): Via, Contact and the SDP.
     pub local: SocketAddr,
     pub t1: Duration,
@@ -71,9 +96,18 @@ impl SipStack {
         let dialogs = Arc::new(DialogLayer::new(endpoint.inner.clone()));
         let inner = endpoint.inner.clone();
         tokio::spawn(async move { inner.serve().await });
-        tokio::spawn(serve_requests(dialogs.clone(), incoming));
+        let invites = InviteRoute::default();
+        tokio::spawn(serve_requests(dialogs.clone(), incoming, invites.clone()));
         tracing::info!(event = "sip.started", bind = %cfg.sip_bind, public = %public, port, "SIP endpoint listening");
-        Ok(Arc::new(Self { dialogs, local: SocketAddr::new(public, port), t1 }))
+        Ok(Arc::new(Self { dialogs, invites, local: SocketAddr::new(public, port), t1 }))
+    }
+
+    /// From now on, out-of-dialog INVITEs whose packets come from `from` go to the returned queue instead of getting 403.
+    /// Once per stack (a second call gets a queue nothing is sent to).
+    pub(super) fn route_invites(&self, from: HashSet<IpAddr>) -> mpsc::UnboundedReceiver<Transaction> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = self.invites.set((from, tx));
+        rx
     }
 
     pub fn dialog_layer(&self) -> &Arc<DialogLayer> {
@@ -82,9 +116,9 @@ impl SipStack {
 }
 
 /// Requests the peers send us: in-dialog ones go to their dialog (BYE, re-INVITE, UPDATE, OPTIONS: the call's state
-/// loop answers them); an out-of-dialog OPTIONS (a keepalive) gets 200; anything else, an INVITE included (inbound
-/// calls stay on Asterisk), 403.
-async fn serve_requests(dialogs: Arc<DialogLayer>, mut incoming: TransactionReceiver) {
+/// loop answers them); an out-of-dialog OPTIONS (a keepalive) gets 200; an INVITE from a peer goes to the answerer once
+/// inbound is on (`route_invites`); anything else, 403.
+async fn serve_requests(dialogs: Arc<DialogLayer>, mut incoming: TransactionReceiver, invites: InviteRoute) {
     while let Some(mut tx) = incoming.recv().await {
         let in_dialog = tx.original.to_header().ok().and_then(|t| t.tag().ok().flatten()).is_some();
         if in_dialog {
@@ -98,6 +132,17 @@ async fn serve_requests(dialogs: Arc<DialogLayer>, mut incoming: TransactionRece
             }
             continue;
         }
+        if tx.original.method == rsip::Method::Invite
+            && let Some((peers, queue)) = invites.get()
+        {
+            let source = source_ip(&tx.original);
+            if source.is_some_and(|ip| peers.contains(&ip)) {
+                let _ = queue.send(tx);
+                continue;
+            }
+            crate::metrics::call_rejected("not_a_peer", "inbound");
+            tracing::debug!(event = "sip.not_a_peer", source = ?source, "INVITE from an address that is not a peer: 403");
+        }
         let status = match tx.original.method {
             rsip::Method::Options => rsip::StatusCode::OK,
             rsip::Method::Ack => continue,
@@ -105,6 +150,20 @@ async fn serve_requests(dialogs: Arc<DialogLayer>, mut incoming: TransactionRece
         };
         tracing::debug!(event = "sip.request", method = %tx.original.method, status = %status, "out-of-dialog request");
         tokio::spawn(async move { tx.reply(status).await });
+    }
+}
+
+/// Where a request's packet came from: the top Via's `received` (rsipstack writes it when the packet's source differs
+/// from the Via), else the Via's own host. Never the Via alone: a header is the sender's word, the packet is not.
+fn source_ip(req: &rsip::Request) -> Option<IpAddr> {
+    use rsipstack::sip::prelude::ToTypedHeader;
+    let via = req.via_header().ok()?.typed().ok()?;
+    if let Some(r) = via.received() {
+        return r.ok();
+    }
+    match &via.sent_by().host {
+        rsip::Host::IpAddr(ip) => Some(ip.to_owned()),
+        rsip::Host::Domain(_) => None,
     }
 }
 

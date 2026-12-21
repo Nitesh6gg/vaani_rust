@@ -106,6 +106,10 @@ async fn main() -> Result<()> {
     if let (Some(f), Some((m, _))) = (overloaded.clone(), &manager) {
         m.set_overloaded(f);
     }
+    // The SIP peers' calls are refused while overloaded, as ARI's inbound callers are.
+    if let (Some(f), Some(p)) = (overloaded.clone(), &sip_placer) {
+        p.set_overloaded(f);
+    }
     let runner = if cfg.campaigns_enabled {
         let lim = campaign::limiter::Limiter::connect_with(&cfg.redis_url, cfg.outbound_max_calls, cfg.redis_pool_size).await?;
         let rcfg = campaign::runner::RunnerConfig {

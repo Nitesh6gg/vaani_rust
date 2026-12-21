@@ -64,7 +64,7 @@ pub struct TestPeer {
     state: Arc<Mutex<State>>,
 }
 
-fn header<'a>(msg: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn header<'a>(msg: &'a str, name: &str) -> Option<&'a str> {
     msg.split("\r\n\r\n").next()?.lines().skip(1).find_map(|l| {
         let (k, v) = l.split_once(':')?;
         k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
@@ -82,18 +82,18 @@ fn all_headers<'a>(msg: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-fn body(msg: &str) -> &str {
+pub(super) fn body(msg: &str) -> &str {
     msg.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")
 }
 
 /// The media address in an SDP (`c=` and `m=audio`).
-fn sdp_addr(sdp: &str) -> Option<SocketAddr> {
+pub(super) fn sdp_addr(sdp: &str) -> Option<SocketAddr> {
     let ip = sdp.lines().find_map(|l| l.strip_prefix("c=IN IP4 "))?.trim();
     let port = sdp.lines().find_map(|l| l.strip_prefix("m=audio "))?.split_whitespace().next()?;
     format!("{ip}:{port}").parse().ok()
 }
 
-fn uri_in(s: &str) -> String {
+pub(super) fn uri_in(s: &str) -> String {
     s.split_once('<').and_then(|(_, r)| r.split_once('>')).map(|(u, _)| u.to_string()).unwrap_or_else(|| s.to_string())
 }
 

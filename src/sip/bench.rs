@@ -1,11 +1,11 @@
 //! `bench_sip_calls`: N concurrent calls over the SIP path against SIPp peers on loopback, to measure what a SIP
-//! call costs. Each call is the placer's own pieces (endpoint, `invite_option`, `parse_answer`, `media::spawn`) with
+//! call costs. Each call is the placer's own pieces (endpoint, `invite_option`, `parse_sdp`, `media::spawn`) with
 //! the agent replaced by an echo of the newest caller frame each tick (the R&D's per-call work).
 //!
 //! `BENCH_CALLS=1000 cargo test --release bench_sip_calls -- --ignored --nocapture` (needs `sipp` on PATH).
 
 use super::SipStack;
-use super::invite::{Target, invite_option, parse_answer, sdp_offer};
+use super::invite::{Target, invite_option, parse_sdp, sdp_offer};
 use super::peers::Peers;
 use crate::config::{Config, Telephony};
 use crate::media::call::new_ticker;
@@ -89,7 +89,7 @@ async fn bench_sip_calls() {
                 Ok((_, Some(r))) if r.status_code.kind() == StatusCodeKind::Successful => String::from_utf8_lossy(&r.body).into_owned(),
                 _ => return failed.fetch_add(1, Relaxed),
             };
-            let (remote, codec) = parse_answer(&answer).unwrap();
+            let (remote, codec) = parse_sdp(&answer).unwrap();
             let mut io = super::media::spawn(id, socket, remote, codec, Duration::from_secs(30), cancel.child_token());
             active.fetch_add(1, Relaxed);
             let mut tick = new_ticker();

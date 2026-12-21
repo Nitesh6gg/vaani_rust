@@ -2,12 +2,12 @@
 
 use super::SipStack;
 use super::call::{Shared, discard_queued};
-use super::invite::{cli10, invite_option, parse_answer, parse_endpoint, sdp_offer};
+use super::invite::{cli10, invite_option, parse_endpoint, parse_sdp, sdp_offer};
 use super::peers::Peers;
 use super::status::{Final, outcome_for};
 use crate::ari::outbound::{DialRequest, Done, Outcome};
 use crate::callagent::{self, CallInfo, PostCall};
-use crate::campaign::runner::CallPlacer;
+use crate::campaign::runner::{CallPlacer, Probe};
 use crate::config::Config;
 use crate::dograh::Store;
 use crate::dograh::outbound::STATUS_FAILED;
@@ -46,6 +46,16 @@ struct SipCall {
 impl SipPlacer {
     pub fn new(stack: Arc<SipStack>, peers: Peers, cfg: Arc<Config>, store: Store, post: Arc<PostCall>) -> Arc<Self> {
         Arc::new(Self { shared: Shared::new(stack, cfg, store, post), peers })
+    }
+
+    /// What the peers' calls share with the dialer's (`answer`).
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
+    /// The CPU guard: while it says overloaded, the peers' new calls are refused (the dialer stops dialing by itself).
+    pub fn set_overloaded(&self, f: Probe<bool>) {
+        let _ = self.shared.overloaded.set(f);
     }
 
     /// Stops dialing, CANCELs the ringing calls (each reports failed), hangs up the answered ones, and waits for every
@@ -213,7 +223,7 @@ impl SipPlacer {
             variables: req.variables,
         };
         let live = sh.live(id.clone(), info, port_index, dialog, states, sdp);
-        let ready = match parse_answer(answer_sdp) {
+        let ready = match parse_sdp(answer_sdp) {
             Ok(media) => callagent::prepare(&sh.cfg, &sh.store, &live.info, &live.cancel).await.map(|p| (media, p)),
             Err(e) => Err(e),
         };

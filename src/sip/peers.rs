@@ -48,6 +48,11 @@ impl Peers {
         Ok(Self { by_name })
     }
 
+    /// The peers' addresses: the only sources whose INVITEs are answered.
+    pub fn ips(&self) -> std::collections::HashSet<std::net::IpAddr> {
+        self.by_name.values().filter_map(|(p, _)| p.host.parse().ok()).collect()
+    }
+
     pub fn get(&self, name: &str) -> Option<(&Peer, &RateLimiter)> {
         self.by_name.get(name).map(|(p, l)| (p, l))
     }

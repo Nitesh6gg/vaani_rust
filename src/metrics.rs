@@ -51,8 +51,19 @@ pub fn campaign_pause(reason: &str) {
 pub static CPU_LOAD_PERMILLE: AtomicU64 = AtomicU64::new(0);
 pub static OVERLOADED: AtomicBool = AtomicBool::new(false);
 /// `vaani_calls_rejected_total{reason,direction}`: calls refused or held back.
-pub static CALLS_REJECTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-const REJECTED_LABELS: [(&str, &str); 4] = [("cpu", "inbound"), ("cpu", "outbound"), ("setup", "outbound"), ("answer_wait", "inbound")];
+/// The `not_a_peer` .. `shutdown` reasons are the SIP peers' calls (`TELEPHONY=sip`).
+pub static CALLS_REJECTED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const REJECTED_LABELS: [(&str, &str); 9] = [
+    ("cpu", "inbound"),
+    ("cpu", "outbound"),
+    ("setup", "outbound"),
+    ("answer_wait", "inbound"),
+    ("not_a_peer", "inbound"),
+    ("setup_failed", "inbound"),
+    ("no_codec", "inbound"),
+    ("no_port", "inbound"),
+    ("shutdown", "inbound"),
+];
 /// Answered calls staged and not yet bridged.
 pub static CALLS_SETTING_UP: AtomicU64 = AtomicU64::new(0);
 pub static CALLS_SETUP_TIMEOUT: AtomicU64 = AtomicU64::new(0);

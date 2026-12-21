@@ -324,7 +324,8 @@ pub(crate) mod logs {
         fn on_event(&self, e: &Event<'_>, _: Context<'_, S>) {
             let mut v = Fields::default();
             e.record(&mut v);
-            if v.0.get("call_id").is_some_and(|c| c.starts_with("cap-") || c.starts_with("vaani-sip-")) {
+            let sip = v.0.get("event").is_some_and(|e| e.starts_with("sip."));
+            if sip || v.0.get("call_id").is_some_and(|c| c.starts_with("cap-") || c.starts_with("vaani-sip-")) {
                 EVENTS.lock().unwrap().push(v.0);
             }
         }
@@ -340,6 +341,12 @@ pub(crate) mod logs {
     /// The captured lines of `call_id`.
     pub fn of(call_id: &str) -> Vec<Logged> {
         EVENTS.lock().unwrap().iter().filter(|l| l.get("call_id").map(String::as_str) == Some(call_id)).cloned().collect()
+    }
+
+    /// The captured lines whose `event` is `event` and whose `field` is `value`.
+    pub fn with(event: &str, field: &str, value: &str) -> Vec<Logged> {
+        let is = |l: &Logged, k: &str, v: &str| l.get(k).map(String::as_str) == Some(v);
+        EVENTS.lock().unwrap().iter().filter(|l| is(l, "event", event) && is(l, field, value)).cloned().collect()
     }
 
     /// The captured line of `call_id` whose `event` is `event`, once it has been logged (waits up to 5 s).

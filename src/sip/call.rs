@@ -5,6 +5,7 @@ use super::SipStack;
 use super::media::{self, Codec};
 use crate::agent::handler;
 use crate::callagent::{CallEnd, CallInfo, PostCall, Prepared, log_summary};
+use crate::campaign::runner::Probe;
 use crate::config::Config;
 use crate::dograh::Store;
 use crate::dograh::run::RunCall;
@@ -14,10 +15,11 @@ use anyhow::{Context, Result};
 use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver, TerminatedReason};
 use rsipstack::dialog::invite_dialog::InviteDialog;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -38,6 +40,11 @@ pub(crate) struct Shared {
     pub(super) tracker: TaskTracker,
     /// Cancelled by shutdown: no new calls, ringing ones ended, answered ones hung up.
     pub(super) stopping: CancellationToken,
+    /// The CPU guard (`LOAD_SHED_CPU_PERCENT`): a peer's new call is refused while it says overloaded.
+    pub(super) overloaded: OnceLock<Probe<bool>>,
+    /// How many peers' calls get their agent ready at once (`PREPARE_CONCURRENCY`).
+    #[allow(dead_code)]
+    pub(super) prepare_sem: Semaphore,
 }
 
 /// An answered call's SIP side: its port, its dialog, and the task answering the dialog's requests. (Its RTP socket goes
@@ -57,7 +64,18 @@ pub(super) struct Live {
 impl Shared {
     pub(super) fn new(stack: Arc<SipStack>, cfg: Arc<Config>, store: Store, post: Arc<PostCall>) -> Arc<Self> {
         let ports = PortAllocator::new(0, (cfg.rtp_port_max.saturating_sub(cfg.rtp_port_min) / 2).max(1));
-        Arc::new(Self { stack, cfg, store, post, ports, tracker: TaskTracker::new(), stopping: CancellationToken::new() })
+        let cfg_prepare = cfg.prepare_concurrency.max(1);
+        Arc::new(Self {
+            stack,
+            cfg,
+            store,
+            post,
+            ports,
+            tracker: TaskTracker::new(),
+            stopping: CancellationToken::new(),
+            overloaded: OnceLock::new(),
+            prepare_sem: Semaphore::new(cfg_prepare),
+        })
     }
 
     /// A free RTP port, bound: its index and socket. `Err` when none is free or the bind fails (the index is freed).
