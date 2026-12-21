@@ -362,7 +362,8 @@ impl SipPlacer {
 }
 
 /// The answered dialog's events: Terminated (the peer's BYE, or ours completing) ends the call at once; re-INVITE
-/// and UPDATE get 200 (an INVITE with our offer as sent: same o= session id and version, RFC 3264 8), OPTIONS 200.
+/// and UPDATE get 200, with our offer as sent when they carry an offer (same o= session id and version, RFC 3264 8),
+/// OPTIONS 200.
 async fn serve_dialog(id: String, mut states: DialogStateReceiver, sdp: String, cancel: CancellationToken, bye: Arc<AtomicBool>) {
     use rsipstack::sip::{Header, Method, StatusCode};
     while let Some(st) = states.recv().await {
@@ -376,7 +377,9 @@ async fn serve_dialog(id: String, mut states: DialogStateReceiver, sdp: String, 
                 return;
             }
             DialogState::Updated(_, req, h) => {
-                let (headers, body) = if req.method == Method::Invite {
+                // An offer gets our SDP as the answer: a re-INVITE always (one without SDP asks us for an offer), an
+                // UPDATE when it carries one (RFC 3311).
+                let (headers, body) = if req.method == Method::Invite || !req.body.is_empty() {
                     (Some(vec![Header::ContentType("application/sdp".into())]), Some(sdp.clone().into_bytes()))
                 } else {
                     (None, None)
@@ -913,13 +916,17 @@ mod tests {
         };
         let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
         logs::wait_for(&id, "sip.answered").await;
-        for m in ["INVITE", "UPDATE", "OPTIONS"] {
-            assert_eq!(a.r.peer.send_in_dialog(m).await, 200, "{m}");
-        }
-        // Our media hasn't changed: the re-INVITE's answer is our offer as it was, o= line (session id, version) and all
-        // (RFC 3264 8).
+        // Our media hasn't changed: an offer (a re-INVITE, an UPDATE with SDP) is answered with our offer as it was, o= line
+        // (session id, version) and all (RFC 3264 8); an UPDATE or OPTIONS without one gets a bare 200 (RFC 3311).
         let offer = a.r.peer.invites()[0].split("\r\n\r\n").nth(1).unwrap().to_string();
-        assert_eq!(a.r.peer.reinvite_answer(), offer);
+        assert_eq!(a.r.peer.send_in_dialog("INVITE").await, 200);
+        assert_eq!(a.r.peer.last_answer(), offer, "re-INVITE");
+        assert_eq!(a.r.peer.send_update_with_offer().await, 200);
+        assert_eq!(a.r.peer.last_answer(), offer, "UPDATE with an offer");
+        for m in ["UPDATE", "OPTIONS"] {
+            assert_eq!(a.r.peer.send_in_dialog(m).await, 200, "{m}");
+            assert_eq!(a.r.peer.last_answer(), "", "{m} without an offer");
+        }
         assert!(a.r.outcomes.try_recv().is_err(), "the call goes on");
         assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
         assert_eq!(a.r.outcome().await, Outcome::connected());

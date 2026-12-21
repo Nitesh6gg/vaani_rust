@@ -46,8 +46,8 @@ struct State {
     byes: usize,
     /// BYEs are counted but never answered (a peer that lost them).
     ignore_byes: bool,
-    /// The body of the last 2xx to a re-INVITE we sent (the engine's SDP answer).
-    reinvite_answer: String,
+    /// The body of the last 2xx to an in-dialog request we sent (the engine's SDP answer, or nothing).
+    last_answer: String,
     cancels: usize,
     rtp: usize,
     cseq: u32,
@@ -150,8 +150,8 @@ impl TestPeer {
     pub fn acks(&self) -> usize {
         self.state.lock().unwrap().acks
     }
-    pub fn reinvite_answer(&self) -> String {
-        self.state.lock().unwrap().reinvite_answer.clone()
+    pub fn last_answer(&self) -> String {
+        self.state.lock().unwrap().last_answer.clone()
     }
     pub fn ignore_byes(&self) {
         self.state.lock().unwrap().ignore_byes = true;
@@ -188,8 +188,14 @@ impl TestPeer {
     }
 
     /// Sends `method` (INVITE, UPDATE, OPTIONS, BYE) inside the last call's dialog; returns the final response code.
+    /// An in-dialog request; an INVITE carries an SDP offer, nothing else does.
     pub async fn send_in_dialog(&self, method: &str) -> u16 {
-        self.handle().send_in_dialog(method).await
+        self.handle().send_in_dialog(method, method == "INVITE").await
+    }
+
+    /// An UPDATE carrying an SDP offer (RFC 3311).
+    pub async fn send_update_with_offer(&self) -> u16 {
+        self.handle().send_in_dialog("UPDATE", true).await
     }
 }
 
@@ -241,8 +247,8 @@ impl Handle {
             let code: u16 = code.split_whitespace().next().and_then(|c| c.parse().ok()).unwrap_or(0);
             let cseq: u32 = header(&msg, "CSeq").and_then(|c| c.split_whitespace().next()?.parse().ok()).unwrap_or(0);
             if code >= 200 {
+                self.state.lock().unwrap().last_answer = body(&msg).to_string();
                 if header(&msg, "CSeq").is_some_and(|c| c.ends_with("INVITE")) {
-                    self.state.lock().unwrap().reinvite_answer = body(&msg).to_string();
                     self.ack_reinvite(&msg, from, cseq).await;
                 }
                 if let Some(tx) = self.state.lock().unwrap().pending.remove(&cseq) {
@@ -349,14 +355,14 @@ impl Handle {
                     }
                     if let Some(after) = bye_after {
                         tokio::time::sleep(after).await;
-                        me.send_in_dialog("BYE").await;
+                        me.send_in_dialog("BYE", false).await;
                     }
                 });
             }
         }
     }
 
-    async fn send_in_dialog(&self, method: &str) -> u16 {
+    async fn send_in_dialog(&self, method: &str, offer: bool) -> u16 {
         let (leg, cseq, rx) = {
             let mut st = self.state.lock().unwrap();
             let leg = st.last_call.as_ref().and_then(|c| st.legs.get(c)).cloned().expect("no call");
@@ -367,7 +373,7 @@ impl Handle {
             (leg, cseq, rx)
         };
         let to = header(&leg.raw, "To").unwrap_or("");
-        let b = if method == "INVITE" { self.sdp() } else { String::new() };
+        let b = if offer { self.sdp() } else { String::new() };
         let mut r = format!("{method} {} SIP/2.0\r\n", leg.contact);
         r += &format!("Via: SIP/2.0/UDP {};branch=z9hG4bK{};rport\r\nMax-Forwards: 70\r\n", self.addr, rand::random::<u64>());
         r += &format!("From: {to};tag={}\r\nTo: {}\r\n", leg.tag, header(&leg.raw, "From").unwrap_or(""));
