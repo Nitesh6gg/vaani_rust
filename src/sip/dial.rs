@@ -154,7 +154,7 @@ impl SipPlacer {
         let give_up = tokio::time::sleep(Duration::from_secs(86400));
         tokio::pin!(give_up);
         let mut cancelled = false;
-        let mut early: Option<String> = None;
+        let mut early_media = false;
         let span = crate::telemetry::dial_span(&id, &call.peer);
         let result = loop {
             tokio::select! {
@@ -171,11 +171,11 @@ impl SipPlacer {
                 _ = &mut give_up, if cancelled => break None,
                 Some(st) = call.states.recv() => {
                     if let DialogState::Early(_, resp) = st
-                        && early.is_none()
+                        && !early_media
                         && !resp.body.is_empty()
                     {
                         tracing::info!(call_id = %id, component = "sip", event = "sip.early_media", code = u16::from(resp.status_code.clone()), "early media");
-                        early = Some(String::from_utf8_lossy(&resp.body).into_owned());
+                        early_media = true;
                     }
                 }
             }
@@ -774,8 +774,11 @@ mod tests {
         assert_eq!(a.run_row().await.0, "running", "the dialer's run, not a new one");
         assert!(metrics::CALLS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) >= 1, "vaani_calls_active");
         assert!(metrics::MEDIA_PORTS_IN_USE.load(std::sync::atomic::Ordering::Relaxed) >= 1, "vaani_media_ports_in_use");
+        let read_before = metrics::RTP_PACKETS_IN.load(std::sync::atomic::Ordering::Relaxed);
         a.r.peer.send_rtp_tone(25).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The BYE only once the engine has read the tone (RTP and SIP are separate sockets: a BYE sent at once could be
+        // handled first). Other tests' calls also count here, so this can only let the BYE go early, never hang.
+        poll_until("the tone read", || metrics::RTP_PACKETS_IN.load(std::sync::atomic::Ordering::Relaxed) >= read_before + 25).await;
         assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
         assert_eq!(a.r.outcome().await, Outcome::connected());
         assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "peer");
@@ -796,13 +799,14 @@ mod tests {
         };
         let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
         poll_until("the agent speaking", || a.r.peer.rtp_received() > 25).await;
+        // Our RTP never stops while the call is up (agent audio or silence, every 20 ms), so the last packet the peer gets
+        // marks the end of the call's media, to the packet.
+        let bye_sent = tokio::time::Instant::now();
         assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
-        // The call token is cancelled when `sip.bye` is logged; the agent's own teardown (STT close) comes after.
-        let bye_answered = tokio::time::Instant::now();
         assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "peer");
-        let took = bye_answered.elapsed();
-        assert!(took < Duration::from_millis(100), "the call ended {took:?} after the BYE");
         assert_eq!(a.r.outcome().await, Outcome::connected());
+        let rtp_after_bye = a.r.peer.last_rtp_at().unwrap().saturating_duration_since(bye_sent);
+        assert!(rtp_after_bye <= Duration::from_millis(40), "our RTP went on {rtp_after_bye:?} after the BYE (one tick is 20 ms)");
         logs::wait_for(&id, "call.summary").await;
         a.wait_completed().await;
     }

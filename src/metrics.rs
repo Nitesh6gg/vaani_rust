@@ -323,6 +323,8 @@ pub static ARI_RECONNECTS: AtomicU64 = AtomicU64::new(0);
 // Direct SIP (`TELEPHONY=sip`).
 /// Set in SIP mode: there is no ARI connection to report, so /healthz is 200 while the process is up.
 pub static SIP_MODE: AtomicBool = AtomicBool::new(false);
+/// `vaani_rtp_packets_in_total`: RTP packets of the calls' codec read and decoded (SIP; AudioSocket has its own).
+pub static RTP_PACKETS_IN: AtomicU64 = AtomicU64::new(0);
 /// `vaani_rtp_dropped_total{why}`: RTP packets dropped, by why (an indexed array).
 pub static RTP_DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub const RTP_DROPPED_PT: usize = 0;
@@ -580,6 +582,7 @@ vaani_redis_errors_total {}
     for (k, n) in ["apology", "hangup"].iter().zip(&LLM_FALLBACK) {
         out.push_str(&format!("vaani_llm_fallback_total{{kind=\"{k}\"}} {}\n", c(n)));
     }
+    out.push_str(&format!("# TYPE vaani_rtp_packets_in_total counter\nvaani_rtp_packets_in_total {}\n", c(&RTP_PACKETS_IN)));
     out.push_str("# TYPE vaani_rtp_dropped_total counter\n");
     for (why, n) in RTP_DROPPED_WHY.iter().zip(&RTP_DROPPED) {
         out.push_str(&format!("vaani_rtp_dropped_total{{why=\"{why}\"}} {}\n", c(n)));
@@ -754,6 +757,7 @@ mod tests {
             "vaani_audiosocket_silence_sent_total",
             "vaani_audiosocket_send_errors_total",
             "vaani_audiosocket_malformed_total",
+            "vaani_rtp_packets_in_total",
             "vaani_media_queue_dropped_total",
             "vaani_media_watchdog_timeouts_total",
             "vaani_recording_truncated_total",

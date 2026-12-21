@@ -98,6 +98,7 @@ impl Depacketizer {
         }
         self.last_seq = Some(seq);
         stats.packets_in.fetch_add(1, Relaxed);
+        metrics::RTP_PACKETS_IN.fetch_add(1, Relaxed);
         for &b in payload {
             self.carry[self.carried] = self.codec.decode(b);
             self.carried += 1;

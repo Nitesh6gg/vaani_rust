@@ -50,6 +50,8 @@ struct State {
     last_answer: String,
     cancels: usize,
     rtp: usize,
+    /// When the last RTP packet from the engine arrived.
+    last_rtp_at: Option<Instant>,
     cseq: u32,
     pending: HashMap<u32, oneshot::Sender<u16>>,
 }
@@ -122,7 +124,9 @@ impl TestPeer {
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             while rtp.recv_from(&mut buf).await.is_ok() {
-                state.lock().unwrap().rtp += 1;
+                let mut st = state.lock().unwrap();
+                st.rtp += 1;
+                st.last_rtp_at = Some(Instant::now());
             }
         });
         let me = peer.handle();
@@ -161,6 +165,9 @@ impl TestPeer {
     }
     pub fn cancels(&self) -> usize {
         self.state.lock().unwrap().cancels
+    }
+    pub fn last_rtp_at(&self) -> Option<Instant> {
+        self.state.lock().unwrap().last_rtp_at
     }
     pub fn rtp_received(&self) -> usize {
         self.state.lock().unwrap().rtp
