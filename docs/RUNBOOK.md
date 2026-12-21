@@ -153,7 +153,7 @@ as `caller_number`, and the call is saved in Dograh as an inbound run.
   ```
   The peer must also allow RTP from .88 (`RTP_PORT_MIN..MAX`).
 - **What the caller gets:** 100, then 180 (their side plays the ringback) while the workflow loads and the STT opens,
-  then 200 once the agent is ready; the greeting follows at once.
+  then 200 once the agent is ready; the greeting follows their ACK at once (no ACK: `sip.no_ack`, no call).
 - **Refusals** (`sip.refused` with `code` and `reason`; `vaani_calls_rejected_total{reason,direction="inbound"}`):
 
   | Code | `reason` | When |
@@ -168,7 +168,7 @@ as `caller_number`, and the call is saved in Dograh as an inbound run.
 
   A 503 lets the peer try another server. A caller who hangs up while ringing (CANCEL) gets 487 and nothing is recorded.
 - **Logs:** `sip.invite_in` (caller, called, `sip_call_id` to find it in Homer) → `sip.ringing` → `sip.answered` →
-  `sip.bye` (`who`: peer, agent, vaani), or `sip.refused` / `sip.cancel` (`who=caller`). The call's id is `vaani-sip-in-…`.
+  `sip.bye` (`who`: peer, agent, vaani), or `sip.refused` / `sip.cancel` (`who=caller`) / `sip.no_ack`. The call's id is `vaani-sip-in-…`.
 
 ### Before the first SIP campaign: the real-calls checklist
 

@@ -5,7 +5,7 @@ use super::call::Shared;
 use super::invite::{parse_sdp, sdp_answer};
 use crate::callagent::{self, CallInfo, Prepared};
 use crate::metrics;
-use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver};
+use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver, TerminatedReason};
 use rsipstack::dialog::invite_dialog::InviteDialog;
 use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::sip::{Header, Request, StatusCode};
@@ -89,27 +89,30 @@ async fn answer(sh: Arc<Shared>, mut tx: Transaction) {
         let _turn = sh.prepare_sem.acquire().await?;
         callagent::prepare(&sh.cfg, &sh.store, &info, &preparing).await
     };
+    // Biased: a CANCEL (or shutdown) that is already in wins over a prepare that finished in the same poll.
     let ready = tokio::select! {
+        biased;
+        _ = caller_gone(&mut states) => Ready::Cancelled,
+        _ = sh.stopping.cancelled() => Ready::Shutdown,
         r = async {
             match deadline {
                 Some(d) => tokio::time::timeout_at(d, prepare).await.ok(),
                 None => Some(prepare.await),
             }
         } => Ready::Done(r),
-        _ = caller_gone(&mut states) => Ready::Cancelled,
-        _ = sh.stopping.cancelled() => Ready::Shutdown,
     };
     let given_up = || {
         preparing.cancel();
         sh.free_port(port_index);
     };
+    let cancelled = || {
+        given_up();
+        sh.stack.dialog_layer().remove_dialog(&dialog.id());
+        tracing::info!(call_id = %id, component = "sip", event = "sip.cancel", who = "caller", "the caller hung up while ringing");
+    };
     let prepared = match ready {
         Ready::Done(Some(Ok(p))) => p,
-        Ready::Cancelled => {
-            given_up();
-            sh.stack.dialog_layer().remove_dialog(&dialog.id());
-            return tracing::info!(call_id = %id, component = "sip", event = "sip.cancel", who = "caller", "the caller hung up while ringing");
-        }
+        Ready::Cancelled => return cancelled(),
         Ready::Shutdown => {
             given_up();
             return refuse(&sh, &dialog, &id, StatusCode::ServiceUnavailable, "shutdown");
@@ -135,6 +138,16 @@ async fn answer(sh: Arc<Shared>, mut tx: Transaction) {
         sh.stack.dialog_layer().remove_dialog(&dialog.id());
         return;
     }
+    // The call starts at the caller's ACK. Until then a CANCEL can still win inside rsipstack (it answers 487 and the 200
+    // we queued is never sent, or `accept` was already a no-op), and with no ACK within 64·T1 there is no call.
+    if let Err(reason) = acked(&mut states).await {
+        if matches!(reason, Some(TerminatedReason::UacCancel)) {
+            return cancelled();
+        }
+        given_up();
+        sh.stack.dialog_layer().remove_dialog(&dialog.id());
+        return tracing::warn!(call_id = %id, component = "sip", event = "sip.no_ack", reason = ?reason, "no ACK for our 200; the call never started");
+    }
     crate::telemetry::start_call(&id, &[("direction", "inbound".to_string())], None);
     tracing::info!(call_id = %id, component = "sip", event = "sip.answered", remote = %remote, codec = ?codec, "call answered");
     let live = sh.live(id, info, port_index, dialog, states, sdp);
@@ -147,6 +160,18 @@ enum Ready {
     Done(Option<anyhow::Result<Prepared>>),
     Cancelled,
     Shutdown,
+}
+
+/// Waits for the ACK to our 200: `Err` with the reason when the dialog ends first.
+async fn acked(states: &mut DialogStateReceiver) -> Result<(), Option<TerminatedReason>> {
+    while let Some(st) = states.recv().await {
+        match st {
+            DialogState::Confirmed(..) => return Ok(()),
+            DialogState::Terminated(_, reason) => return Err(Some(reason)),
+            _ => {}
+        }
+    }
+    Err(None)
 }
 
 /// Returns once the dialog has ended before it was answered: the caller's CANCEL (or its transaction gone).
@@ -537,6 +562,49 @@ mod tests {
         assert!(runs(&env.store).await.len() <= 1);
     }
 
+    /// A CANCEL that lands as the agent becomes ready: each call is either answered (200, then its run) or cancelled
+    /// (487, never `sip.answered`, no run), never both. 20 callers, their CANCELs spread over the moment the STT opens.
+    #[tokio::test]
+    async fn a_cancel_as_the_agent_becomes_ready_is_answered_or_cancelled_never_both() {
+        let Some((r, env)) = with_agent("t_in_cancel_race", 10, Some(Duration::from_millis(200)), |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let engine = r.engine;
+        let calls = (0..20u64).map(|i| {
+            tokio::spawn(async move {
+                let c = TestCaller::start().await;
+                c.invite(engine, Offer::Pcmu).await;
+                poll_until("ringing", || c.codes().contains(&180)).await;
+                tokio::time::sleep(Duration::from_millis(215 + 2 * i)).await;
+                c.cancel().await;
+                let code = c.final_code().await;
+                if code == 200 {
+                    assert_eq!(c.bye().await, 200);
+                }
+                (code, call_id(&c).await)
+            })
+        });
+        let mut answered = 0;
+        for call in calls.collect::<Vec<_>>() {
+            let (code, id) = call.await.unwrap();
+            let ev = events(&id);
+            match code {
+                200 => answered += 1,
+                487 => assert!(!ev.iter().any(|e| e == "sip.answered"), "cancelled (487) but run as answered: {ev:?}"),
+                other => panic!("final response {other}"),
+            }
+        }
+        r.assert_released().await;
+        for _ in 0..200 {
+            let rows = runs(&env.store).await;
+            if rows.len() == answered && rows.iter().all(|r| r.1) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{answered} calls answered, but the runs are {:?}", runs(&env.store).await);
+    }
+
     #[tokio::test]
     async fn with_no_free_port_the_caller_gets_503() {
         let Some((r, _env)) = with_agent("t_in_no_port", 10, Some(Duration::from_secs(5)), |c| c.rtp_port_max = c.rtp_port_min + 2).await
@@ -610,17 +678,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_ack_ends_the_call() {
-        let Some((r, _env)) = with_agent("t_in_no_ack", 10, None, |_| {}).await else {
+    async fn a_missing_ack_means_the_call_never_starts() {
+        let Some((r, env)) = with_agent("t_in_no_ack", 10, None, |_| {}).await else {
             return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
         };
         r.caller.skip_ack();
         r.caller.invite(r.engine, Offer::Pcmu).await;
         assert_eq!(r.caller.final_code().await, 200);
         let id = call_id(&r.caller).await;
-        // 64·T1 (T1 = 20 ms in tests) without the ACK ends the dialog, and with it the call.
-        logs::wait_for(&id, "call.summary").await;
+        // 64·T1 (T1 = 20 ms in tests) without the ACK ends the dialog before the call starts.
+        logs::wait_for(&id, "sip.no_ack").await;
         r.assert_released().await;
+        let ev = events(&id);
+        assert!(!ev.iter().any(|e| e == "sip.answered" || e == "call.summary"), "{ev:?}");
+        assert!(runs(&env.store).await.is_empty());
     }
 
     #[tokio::test]

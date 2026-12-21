@@ -107,9 +107,10 @@ inbound needs anyway. The peers only send INVITEs to the engine once someone con
    in the layer. `call.answer_wait_expired` / `call.setup_failed` logged as ARI does.
 5. **Caller hung up while ringing** (CANCEL): rsipstack answers 487; preparing stops (its cancel token), the port is
    freed, nothing recorded. Logged as `sip.cancel` with `who="caller"`.
-6. **Answer**: 200 OK with our SDP answer (5.4) on the already-bound port. From here it is **the same answered call as
-   outbound**: media, agent, backstop, `serve_dialog` for BYE/re-INVITE/UPDATE/OPTIONS, `end`, post-call record.
-   No ACK within 64·T1 → the dialog terminates (`Timeout`) and the call ends like a BYE.
+6. **Answer**: 200 OK with our SDP answer (5.4) on the already-bound port, then wait for the caller's ACK. From the ACK
+   it is **the same answered call as outbound**: media, agent, backstop, `serve_dialog` for BYE/re-INVITE/UPDATE/OPTIONS,
+   `end`, post-call record. A CANCEL that crosses the 200 (caller gets 487) ends it before the ACK as `sip.cancel`; no
+   ACK within 64·T1 → `sip.no_ack`, port freed, nothing recorded (the call never started).
 7. **Record**: a new Dograh run is created while the agent runs (as ARI inbound: `RunCall`, `direction: "inbound"`),
    completed after the call with the recording and transcript.
 
