@@ -192,8 +192,14 @@ async fn run(
         let took = started.elapsed();
         if took >= SLOW_SEND {
             // While this send waits, the loop reads no transcripts and the frame queue fills (drops follow).
-            tracing::warn!(call_id, event = "stt.send_slow", request_id = req_id, took_ms = took.as_millis() as u64, ok,
-                "stt send stalled");
+            tracing::warn!(
+                call_id,
+                event = "stt.send_slow",
+                request_id = req_id,
+                took_ms = took.as_millis() as u64,
+                ok,
+                "stt send stalled"
+            );
         }
         if !ok {
             *sink = None;
