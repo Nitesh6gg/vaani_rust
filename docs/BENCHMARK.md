@@ -471,6 +471,34 @@ frame each tick. Process CPU and RSS over a 30 s window after a 10 s settle. The
 - Not yet measured: the audio check (20 Dec 11 recordings through the SIP path vs through Asterisk, real STT,
   transcripts side by side). It needs the recordings, Sarvam keys and the Asterisk box; it is on the real-calls checklist.
 
+### Rerun on the production engine box, Dec 22
+
+The same `bench_sip_calls` on 192.168.26.88 (32 cores, 62 GB, Debian 12), as user `claude` beside the production
+engine (idle then: load average 0.2). SIPp is Debian's `sip-tester` 3.6.1, which has no `-min_rtp_port`/`-max_rtp_port`
+(SIPp 3.7+). Unwrapped, every SIPp exits at start and every call fails while the bench still prints `ok`. A wrapper
+script mapped `-min_rtp_port X` to `-mp X` and dropped `-max_rtp_port`. Built from `sip-test-call` (`eef21dc`).
+
+| Calls | Worker threads | Up | Failed | Cores | Core per call | RSS | Caller frames dropped | RTP dropped (pt / malformed) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 32 (default) | 100 | 0 | 0.51 | 0.0051 | 26 MB | 0 | 0 / 0 |
+| 500 | 32 (default) | 500 | 0 | 2.43 | 0.0049 | 84 MB | 0 | 0 / 0 |
+| 1,000 | 32 (default) | 1,000 | 0 | 6.90 | 0.0069 | 142 MB | 0 | 0 / 0 |
+| 1,000 | 8 | 1,000 | 0 | 3.04 | 0.0030 | 135 MB | 0 | 0 / 0 |
+| 1,000 | **4** | 1,000 | 0 | **2.06** | **0.0021** | 134 MB | 0 | 0 / 0 |
+
+- Every call came up and stayed up; no caller frame or RTP packet was dropped.
+- **The CPU follows the runtime's worker count, not the work.** The same 1,000 calls cost 2.06 cores on 4 workers and
+  6.90 on 32 (`TOKIO_WORKER_THREADS`; the test runtime defaults to one per core). The extra is threads waking and
+  stealing work, not media. With 4 workers it is 0.0021, near the sandbox's 0.0009 on its 4 cores and at the pass mark.
+- The production binary (`#[tokio::main]`) also starts one worker per core, 32 on .88, so it likely pays the same
+  overhead. Measure with `loadgen` and `TOKIO_WORKER_THREADS` before changing it: the real agent needs far more CPU
+  per call than this echo.
+- **Late ticks can't be read from this bench:** it printed −64, −132, −140 and −298. It reads the `le="5"` bucket and
+  the count from two separate `/metrics` renders, and about 50,000 ticks a second pass between them at 1,000 calls, so
+  the difference is noise of a few hundred. Reading both from one render fixes it. The true count is within that noise
+  of zero, out of 1.5 M ticks.
+- SIPp's own CPU (up to 12 processes on the same box) is not in these numbers.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
