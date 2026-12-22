@@ -271,13 +271,33 @@ impl Config {
                 v if v.is_empty() => None,
                 v => Some(v.parse().with_context(|| format!("config: SIP_PUBLIC_IP={v:?} is not an IP address"))?),
             },
-            rtp_port_min: get_num("RTP_PORT_MIN", 20000)?,
-            rtp_port_max: get_num("RTP_PORT_MAX", 40000)?,
+            rtp_port_min: get_num("RTP_PORT_MIN", RTP_PORT_MIN)?,
+            rtp_port_max: get_num("RTP_PORT_MAX", RTP_PORT_MAX)?,
             sip_peers_path: get("SIP_PEERS", ""),
             sip_peer_invite_rate: get_num("SIP_PEER_INVITE_RATE", 20)?,
         };
         c.validate()?;
+        c.check_ports(ephemeral_ports())?;
         Ok(c)
+    }
+
+    /// Our media ports must be outside Linux's ephemeral range (`ip_local_port_range`), which outgoing connections and
+    /// DNS lookups take ports from: an audio port taken there fails its call's bind. `None` (not Linux): no check.
+    fn check_ports(&self, ephemeral: Option<(u16, u16)>) -> Result<()> {
+        let Some((lo, hi)) = ephemeral else { return Ok(()) };
+        let (names, first, last) = match self.telephony {
+            Telephony::Ari => {
+                ("MEDIA_PORT_BASE/MEDIA_PORT_COUNT", self.media_port_base, self.media_port_base + (self.media_port_count - 1))
+            }
+            Telephony::Sip => ("RTP_PORT_MIN/RTP_PORT_MAX", self.rtp_port_min, self.rtp_port_max),
+        };
+        if first <= hi && last >= lo {
+            bail!(
+                "config: {names} ({first}-{last}) overlaps Linux's ephemeral ports ({lo}-{hi}, net.ipv4.ip_local_port_range), which \
+                 outgoing connections use: keep the media ports below {lo}, or move Linux's range above them"
+            );
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -360,6 +380,20 @@ impl Config {
     }
 }
 
+/// The default RTP range: below Linux's default ephemeral range (32768-60999), about 6,380 calls.
+const RTP_PORT_MIN: u16 = 20000;
+const RTP_PORT_MAX: u16 = 32766;
+
+/// Linux's ephemeral port range, from `/proc/sys/net/ipv4/ip_local_port_range`.
+fn ephemeral_ports() -> Option<(u16, u16)> {
+    parse_port_range(&std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?)
+}
+
+fn parse_port_range(s: &str) -> Option<(u16, u16)> {
+    let mut it = s.split_whitespace().map(str::parse);
+    Some((it.next()?.ok()?, it.next()?.ok()?))
+}
+
 #[cfg(test)]
 impl Config {
     /// A config for tests: loopback media on a small port range, no caps.
@@ -427,8 +461,8 @@ impl Config {
             telephony: Telephony::Ari,
             sip_bind: "127.0.0.1:0".parse().unwrap(),
             sip_public_ip: None,
-            rtp_port_min: 20000,
-            rtp_port_max: 40000,
+            rtp_port_min: RTP_PORT_MIN,
+            rtp_port_max: RTP_PORT_MAX,
             sip_peers_path: String::new(),
             sip_peer_invite_rate: 20,
         }
@@ -471,6 +505,35 @@ mod tests {
         }
         (c.post_call_workers, c.shutdown_wait, c.redis_pool_size) = (8, Duration::from_secs(120), 64);
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn linuxs_port_range_is_read_from_proc() {
+        assert_eq!(parse_port_range("32768\t60999\n"), Some((32768, 60999)));
+        assert_eq!(parse_port_range("1024 65535"), Some((1024, 65535)));
+        assert_eq!(parse_port_range("junk"), None);
+    }
+
+    #[test]
+    fn media_ports_must_be_below_linuxs_ephemeral_range() {
+        let linux = Some((32768, 60999));
+        let mut c = valid();
+        (c.media_port_base, c.media_port_count) = (20000, 256);
+        assert!(c.check_ports(linux).is_ok());
+        (c.media_port_base, c.media_port_count) = (32700, 100);
+        let err = c.check_ports(linux).unwrap_err().to_string();
+        assert!(err.contains("MEDIA_PORT_BASE") && err.contains("32768-60999"), "{err}");
+        assert!(c.check_ports(Some((40000, 60999))).is_ok(), "Linux's range moved up");
+        assert!(c.check_ports(None).is_ok(), "no /proc: no check");
+
+        c.telephony = Telephony::Sip;
+        (c.rtp_port_min, c.rtp_port_max) = (RTP_PORT_MIN, RTP_PORT_MAX);
+        assert!(c.check_ports(linux).is_ok(), "the defaults fit, whatever the ARI range says");
+        c.rtp_port_max = 40000;
+        let err = c.check_ports(linux).unwrap_err().to_string();
+        assert!(err.contains("RTP_PORT_MAX") && err.contains("32768-60999"), "{err}");
+        c.rtp_port_max = 32768;
+        assert!(c.check_ports(linux).is_err(), "32768 itself is Linux's");
     }
 
     #[test]

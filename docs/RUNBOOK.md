@@ -101,6 +101,10 @@ answers the peers' INVITEs (below): no ARI WebSocket, no Asterisk in the call. T
 
 - **Settings:** `SIP_BIND` (UDP, `0.0.0.0:5060`), `SIP_PUBLIC_IP` (our address in Via, Contact and SDP: 192.168.26.88),
   `RTP_PORT_MIN`/`RTP_PORT_MAX` (one even port per call), `SIP_PEERS`, `SIP_PEER_INVITE_RATE` (README table).
+- **RTP ports stay below 32768** (default 20000–32766, ~6,380 calls): Linux hands ports from 32768 up
+  (`net.ipv4.ip_local_port_range`) to outgoing connections and DNS lookups, and an audio port taken there fails its call.
+  Vaani refuses to start on an overlap and names both ranges. Need more ports: move Linux's range up (e.g.
+  `sysctl net.ipv4.ip_local_port_range="40000 60999"`, and in `/etc/sysctl.d/`), then raise `RTP_PORT_MAX` below it.
 - **The peers file** (`SIP_PEERS`), one entry per peer, named as the dialer names it (`sip_trunks.asterisk_peer`, the
   org's `outbound_trunk`); `host` must be an IP:
   ```json
