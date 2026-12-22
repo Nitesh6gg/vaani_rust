@@ -121,6 +121,16 @@ async fn main() -> Result<()> {
             }
         });
     }
+    // One test call needs the store and the placer only (no Redis limiter), so it runs with campaigns off too.
+    if !cfg.outbound_test_call.is_empty() {
+        let tc = campaign::testcall::parse(&cfg.outbound_test_call)?;
+        let (st, ring, placer) = (store.clone(), cfg.outbound_ring_timeout, placer.clone());
+        tokio::spawn(async move {
+            if let Err(e) = campaign::testcall::run(st, placer, tc, ring).await {
+                tracing::error!(error = %format!("{e:#}"), "outbound test call failed");
+            }
+        });
+    }
     let runner = if cfg.campaigns_enabled {
         let lim = campaign::limiter::Limiter::connect_with(&cfg.redis_url, cfg.outbound_max_calls, cfg.redis_pool_size).await?;
         let rcfg = campaign::runner::RunnerConfig {
@@ -143,15 +153,6 @@ async fn main() -> Result<()> {
             dial_workers = cfg.campaign_dial_workers,
             "outbound campaigns enabled"
         );
-        if !cfg.outbound_test_call.is_empty() {
-            let tc = campaign::testcall::parse(&cfg.outbound_test_call)?;
-            let (st, ring) = (store.clone(), cfg.outbound_ring_timeout);
-            tokio::spawn(async move {
-                if let Err(e) = campaign::testcall::run(st, placer, tc, ring).await {
-                    tracing::error!(error = %format!("{e:#}"), "outbound test call failed");
-                }
-            });
-        }
         Some(tokio::spawn(runner.run()))
     } else {
         None
