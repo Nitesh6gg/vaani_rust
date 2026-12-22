@@ -2,7 +2,9 @@
 //! call costs. Each call is the placer's own pieces (endpoint, `invite_option`, `parse_sdp`, `media::spawn`) with
 //! the agent replaced by an echo of the newest caller frame each tick (the R&D's per-call work).
 //!
-//! `BENCH_CALLS=1000 cargo test --release bench_sip_calls -- --ignored --nocapture` (needs `sipp` on PATH).
+//! `BENCH_CALLS=1000 cargo test --release bench_sip_calls -- --ignored --nocapture` (needs `sipp` on PATH; 3.6, Debian
+//! 12's, gets `-mp`). Fails if a SIPp exits at start or any call fails. `TOKIO_WORKER_THREADS` sets the runtime's
+//! workers (default one per core), which the CPU follows (BENCHMARK.md, Dec 22).
 
 use super::SipStack;
 use super::invite::{Target, invite_option, parse_sdp, sdp_offer};
@@ -23,9 +25,32 @@ const CPS: u64 = 20;
 const SIPP_PORT: u16 = 5200;
 const OUR_RTP: u16 = 20000;
 
-/// The value of one series in the /metrics page (0 if it isn't there).
-fn series(name: &str) -> f64 {
-    metrics::render().lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok()).unwrap_or(0.0)
+/// The value of one series in a /metrics page (0 if it isn't there).
+fn series(page: &str, name: &str) -> f64 {
+    page.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok()).unwrap_or(0.0)
+}
+
+/// Pacer ticks over 5 ms late and all ticks so far, from ONE render: two renders are ~50,000 ticks apart at 1,000 calls.
+fn ticks() -> (f64, f64) {
+    let page = metrics::render();
+    let count = series(&page, "vaani_pacer_drift_ms_count");
+    (count - series(&page, r#"vaani_pacer_drift_ms_bucket{le="5"}"#), count)
+}
+
+/// `sipp -v`'s major and minor version.
+fn sipp_version(out: &str) -> Option<(u32, u32)> {
+    let v = out.split("SIPp v").nth(1)?;
+    let mut parts = v.split(|c: char| !c.is_ascii_digit()).map(str::parse);
+    Some((parts.next()?.ok()?, parts.next()?.ok()?))
+}
+
+/// SIPp's RTP port arguments: the range from 3.7, only the base (`-mp`) before (Debian 12 ships 3.6.1).
+fn sipp_rtp_args(version: (u32, u32), lo: usize) -> Vec<String> {
+    if version >= (3, 7) {
+        vec!["-min_rtp_port".into(), lo.to_string(), "-max_rtp_port".into(), (lo + 399).to_string()]
+    } else {
+        vec!["-mp".into(), lo.to_string()]
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -34,23 +59,32 @@ async fn bench_sip_calls() {
     let n: usize = std::env::var("BENCH_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     let instances = n.div_ceil(PER_SIPP);
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/rnd/direct-sip/sipp");
+    let v = std::process::Command::new("sipp").arg("-v").output().expect("sipp on PATH");
+    let version = sipp_version(&String::from_utf8_lossy(&v.stdout)).expect("sipp -v names a version");
     let mut sipps = Vec::new();
     for i in 0..instances {
         let (lo, port) = (42000 + i * 400, SIPP_PORT + i as u16);
-        sipps.push(
+        let err = std::env::temp_dir().join(format!("bench-sipp-{i}.err"));
+        sipps.push((
             tokio::process::Command::new("sipp")
                 .current_dir(dir)
                 .args(["-sf", "uas_pcmu.xml", "-i", "127.0.0.1", "-p", &port.to_string(), "-nostdin", "-rtp_threadtasks", "50"])
-                .args(["-min_rtp_port", &lo.to_string(), "-max_rtp_port", &(lo + 399).to_string()])
+                .args(sipp_rtp_args(version, lo))
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::fs::File::create(&err).unwrap())
                 .kill_on_drop(true)
                 .spawn()
                 .expect("sipp on PATH"),
-        );
+            err,
+        ));
     }
     // ponytail: SIPp has no readiness signal; a second is ample on loopback.
     tokio::time::sleep(Duration::from_secs(1)).await;
+    for (sipp, err) in &mut sipps {
+        if let Some(status) = sipp.try_wait().unwrap() {
+            panic!("SIPp exited at start ({status}): {}", std::fs::read_to_string(err).unwrap_or_default());
+        }
+    }
 
     let mut cfg = Config::for_test("postgres://unused@127.0.0.1:1/x");
     cfg.telephony = Telephony::Sip;
@@ -116,7 +150,7 @@ async fn bench_sip_calls() {
 
     // Settle, then a 30 s window: process CPU over it, active calls sampled each second.
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let (late0, ticks0) = (series(r#"vaani_pacer_drift_ms_bucket{le="5"}"#), series("vaani_pacer_drift_ms_count"));
+    let (late0, ticks0) = ticks();
     let (cpu0, t0) = (metrics::proc_stats().cpu_seconds, Instant::now());
     let mut samples = Vec::new();
     for _ in 0..30 {
@@ -124,7 +158,7 @@ async fn bench_sip_calls() {
         samples.push(active.load(Relaxed));
     }
     let cores = (metrics::proc_stats().cpu_seconds - cpu0) / t0.elapsed().as_secs_f64();
-    let (late1, ticks1) = (series(r#"vaani_pacer_drift_ms_bucket{le="5"}"#), series("vaani_pacer_drift_ms_count"));
+    let (late1, ticks1) = ticks();
     let avg = samples.iter().sum::<usize>() as f64 / samples.len() as f64;
     println!(
         "bench_sip_calls calls={n} active_avg={avg:.0} failed={} cores={cores:.3} core_per_call={:.5} rss_mb={} inbound_dropped={} \
@@ -133,7 +167,7 @@ async fn bench_sip_calls() {
         cores / avg.max(1.0),
         metrics::proc_stats().resident_bytes / (1 << 20),
         metrics::MEDIA_INBOUND_DROPPED.load(Relaxed) - dropped0,
-        (ticks1 - ticks0) - (late1 - late0),
+        late1 - late0,
         ticks1 - ticks0,
         metrics::RTP_DROPPED[metrics::RTP_DROPPED_PT].load(Relaxed) - rtp_pt0,
         metrics::RTP_DROPPED[metrics::RTP_DROPPED_MALFORMED].load(Relaxed) - rtp_bad0,
@@ -143,4 +177,15 @@ async fn bench_sip_calls() {
         let _ = c.await;
     }
     drop(sipps);
+    assert_eq!(failed.load(Relaxed), 0, "calls failed: SIPp's errors are in {}", std::env::temp_dir().join("bench-sipp-*.err").display());
+}
+
+#[test]
+fn sipp_below_3_7_gets_mp_instead_of_the_rtp_port_range() {
+    assert_eq!(sipp_version(" SIPp v3.7.2-TLS-SCTP-PCAP.\n"), Some((3, 7)));
+    assert_eq!(sipp_version("SIPp v3.6.1-TLS-SCTP-PCAP-RTPSTREAM.\n"), Some((3, 6)));
+    assert_eq!(sipp_version("command not found"), None);
+    assert_eq!(sipp_rtp_args((3, 7), 42000), ["-min_rtp_port", "42000", "-max_rtp_port", "42399"]);
+    assert_eq!(sipp_rtp_args((4, 0), 42000), ["-min_rtp_port", "42000", "-max_rtp_port", "42399"]);
+    assert_eq!(sipp_rtp_args((3, 6), 42000), ["-mp", "42000"]);
 }

@@ -498,6 +498,19 @@ script mapped `-min_rtp_port X` to `-mp X` and dropped `-max_rtp_port`. Built fr
   the difference is noise of a few hundred. Reading both from one render fixes it. The true count is within that noise
   of zero, out of 1.5 M ticks.
 - SIPp's own CPU (up to 12 processes on the same box) is not in these numbers.
+- Since fixed in the bench (`sip` branch): SIPp below 3.7 gets `-mp` (no wrapper needed), a SIPp that exits at start or
+  any failed call fails the bench, and the late-tick count reads the bucket and the count from one render (100 calls in
+  the sandbox: `late_ticks_over_5ms=0 of 150200`).
+- **Worker threads, what to do:** `TOKIO_WORKER_THREADS` already works for the engine (tokio reads it; no code). Don't
+  hard-cap it in `main`: the right number depends on the box and on the real agent's load (STT/TTS WebSockets, LLM
+  streams, VAD), which this echo bench doesn't have. Run `loadgen` (`docs/LOADTEST.md`) on .88 at the target call count
+  with 32, 16 and 8 workers; if a smaller count holds the same calls with no late ticks and lower CPU, set it in the
+  service's environment. Not measured yet.
+- **First real test call** (org 7 / workflow 27, caller ID 7317185739 → server225, 17:55:12 IST, Call-ID
+  `vaani-sip-34310930b5ea6`): server225 sent `100 Trying`, then `603 Declined` 0.2 s later. Our INVITE matched
+  `src/sip/fixtures/`, so the decline is server225's own dialplan: check on .225 which context the call from
+  192.168.26.88 lands in and what it does with that caller ID and number (`asterisk -rvvv`, `sip set debug ip
+  192.168.26.88`, the `[from-...]` context for the peer).
 
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
