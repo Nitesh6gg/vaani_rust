@@ -28,7 +28,7 @@ use rsipstack::transaction::transaction::Transaction;
 use rsipstack::transport::{TransportLayer, udp::UdpConnection};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -47,7 +47,7 @@ pub async fn start(cfg: Arc<Config>, store: Store) -> Result<Arc<dial::SipPlacer
 }
 
 /// Where the peers' INVITEs go once inbound is on: the peers' addresses, and the answerer's queue.
-type InviteRoute = Arc<OnceLock<(HashSet<IpAddr>, mpsc::UnboundedSender<Transaction>)>>;
+type InviteRoute = Arc<OnceLock<(RwLock<HashSet<IpAddr>>, mpsc::UnboundedSender<Transaction>)>>;
 
 /// Answers the peers' INVITEs when `DOGRAH_WORKFLOW_ID` is set (the workflow every inbound call runs); else they keep
 /// getting 403.
@@ -107,8 +107,15 @@ impl SipStack {
     /// Once per stack (a second call gets a queue nothing is sent to).
     pub(super) fn route_invites(&self, from: HashSet<IpAddr>) -> mpsc::UnboundedReceiver<Transaction> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let _ = self.invites.set((from, tx));
+        let _ = self.invites.set((RwLock::new(from), tx));
         rx
+    }
+
+    /// The peers whose INVITEs are answered, after a reload (nothing to do while inbound is off).
+    pub(super) fn set_invite_peers(&self, from: HashSet<IpAddr>) {
+        if let Some((peers, _)) = self.invites.get() {
+            *peers.write().unwrap_or_else(PoisonError::into_inner) = from;
+        }
     }
 
     pub fn dialog_layer(&self) -> &Arc<DialogLayer> {
@@ -137,7 +144,7 @@ async fn serve_requests(dialogs: Arc<DialogLayer>, mut incoming: TransactionRece
             && let Some((peers, queue)) = invites.get()
         {
             let source = source_ip(&tx.original);
-            if source.is_some_and(|ip| peers.contains(&ip)) {
+            if source.is_some_and(|ip| peers.read().unwrap_or_else(PoisonError::into_inner).contains(&ip)) {
                 let _ = queue.send(tx);
                 continue;
             }

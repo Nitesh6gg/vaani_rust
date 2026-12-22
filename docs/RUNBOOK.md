@@ -110,6 +110,10 @@ answers the peers' INVITEs (below): no ARI WebSocket, no Asterisk in the call. T
                          "from_host": "192.168.26.230:5080", "contact_user": "voice_agent" }
   }
   ```
+- **Changing the peers file without a restart:** edit it, then `kill -HUP <vaani pid>` (systemd: `systemctl kill -s HUP
+  vaani`). New dials and the peers' INVITEs use the new list at once; calls already up keep going, even to a removed peer.
+  Logs `sip.peers_reloaded` (`peers`, `ips`); a bad file logs `sip.peers_reload_failed` and the old list stays. Only the
+  file reloads: `SIP_PEER_INVITE_RATE` and the other settings still need a restart.
   A peer the dialer names but the file lacks fails the dial (`sip.peer_unknown`) and the contact is requeued.
 - **The allow-list:** the peers trust by source IP and never see a REGISTER from us (the engine never sends one); each peer
   must allow .88 for SIP (its SIP port) and RTP (`RTP_PORT_MIN..MAX`, UDP).

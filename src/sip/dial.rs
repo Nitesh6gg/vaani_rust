@@ -19,15 +19,16 @@ use rsipstack::dialog::invitation::InviteAsyncResult;
 use rsipstack::dialog::invite_dialog::InviteDialog;
 use rsipstack::sip::StatusCodeKind;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
 /// Places Vaani's outbound calls straight to the SIP peers (`TELEPHONY=sip`).
 pub struct SipPlacer {
     shared: Arc<Shared>,
-    peers: Peers,
+    /// Swapped whole by `reload_peers`; a dial takes its own `Arc` for the call.
+    peers: RwLock<Arc<Peers>>,
 }
 
 /// One dialed call, from the INVITE on.
@@ -45,7 +46,7 @@ struct SipCall {
 
 impl SipPlacer {
     pub fn new(stack: Arc<SipStack>, peers: Peers, cfg: Arc<Config>, store: Store, post: Arc<PostCall>) -> Arc<Self> {
-        Arc::new(Self { shared: Shared::new(stack, cfg, store, post), peers })
+        Arc::new(Self { shared: Shared::new(stack, cfg, store, post), peers: RwLock::new(Arc::new(peers)) })
     }
 
     /// What the peers' calls share with the dialer's (`answer`).
@@ -56,6 +57,19 @@ impl SipPlacer {
     /// The CPU guard: while it says overloaded, the peers' new calls are refused (the dialer stops dialing by itself).
     pub fn set_overloaded(&self, f: Probe<bool>) {
         let _ = self.shared.overloaded.set(f);
+    }
+
+    /// Re-reads `SIP_PEERS` (SIGHUP): new dials and the peers' INVITEs use the new list; calls already up are untouched.
+    /// A bad file is an `Err` and the old list stays.
+    // ponytail: each reload refills the peers' INVITE-rate buckets (at most one extra second's burst).
+    pub fn reload_peers(&self) -> Result<usize> {
+        let cfg = &self.shared.cfg;
+        let peers = Peers::load(&cfg.sip_peers_path, cfg.sip_peer_invite_rate)?;
+        let (count, ips) = (peers.len(), peers.ips());
+        *self.peers.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(peers);
+        self.shared.stack.set_invite_peers(ips.clone());
+        tracing::info!(event = "sip.peers_reloaded", peers = count, ips = ?ips, "SIP_PEERS reloaded");
+        Ok(count)
     }
 
     /// Stops dialing, CANCELs the ringing calls (each reports failed), hangs up the answered ones, and waits for every
@@ -84,7 +98,8 @@ impl SipPlacer {
             bail!("sip: shutting down");
         }
         let target = parse_endpoint(&req.endpoint)?;
-        let Some((peer, limiter)) = self.peers.get(&target.peer) else {
+        let peers = self.peers.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let Some((peer, limiter)) = peers.get(&target.peer) else {
             tracing::error!(component = "sip", event = "sip.peer_unknown", peer = %target.peer, endpoint = %req.endpoint, "no such peer in SIP_PEERS");
             bail!("sip: peer {:?} is not in SIP_PEERS", target.peer);
         };
@@ -462,6 +477,30 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(r.peer.invites().is_empty());
         assert!(r.outcomes.try_recv().is_err(), "done is not called for a call never dialed");
+    }
+
+    #[tokio::test]
+    async fn a_reload_adds_peers_and_a_bad_file_keeps_the_old_list() {
+        let path = std::env::temp_dir().join(format!("vaani-peers-{}.json", rand::random::<u32>()));
+        let p = path.to_string_lossy().into_owned();
+        let r = rig(Script::Silent, |c| c.sip_peers_path = p).await;
+        assert!(r.placer.dial(r.request("SIP/123@p2", Duration::from_secs(5))).await.is_err(), "p2 is not a peer yet");
+
+        let port = r.peer.addr.port();
+        std::fs::write(
+            &path,
+            format!(r#"{{"p": {{"host": "127.0.0.1", "port": {port}}}, "p2": {{"host": "127.0.0.1", "port": {port}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(r.placer.reload_peers().unwrap(), 2);
+        r.placer.dial(r.request("SIP/123@p2", Duration::from_secs(5))).await.expect("p2 after the reload");
+        poll_until("p2's INVITE", || r.peer.invites().len() == 1).await;
+
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(r.placer.reload_peers().is_err());
+        r.placer.dial(r.request("SIP/124@p2", Duration::from_secs(5))).await.expect("a bad file keeps p2");
+        poll_until("the second INVITE", || r.peer.invites().len() == 2).await;
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

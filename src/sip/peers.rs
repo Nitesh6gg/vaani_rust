@@ -53,6 +53,10 @@ impl Peers {
         self.by_name.values().filter_map(|(p, _)| p.host.parse().ok()).collect()
     }
 
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
     pub fn get(&self, name: &str) -> Option<(&Peer, &RateLimiter)> {
         self.by_name.get(name).map(|(p, l)| (p, l))
     }

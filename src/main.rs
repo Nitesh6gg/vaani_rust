@@ -110,6 +110,17 @@ async fn main() -> Result<()> {
     if let (Some(f), Some(p)) = (overloaded.clone(), &sip_placer) {
         p.set_overloaded(f);
     }
+    // SIGHUP re-reads SIP_PEERS (`kill -HUP <pid>`); a bad file is logged and the old peers stay.
+    if let Some(p) = sip_placer.clone() {
+        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).context("SIGHUP handler")?;
+        tokio::spawn(async move {
+            while hup.recv().await.is_some() {
+                if let Err(e) = p.reload_peers() {
+                    tracing::error!(event = "sip.peers_reload_failed", error = %format!("{e:#}"), "SIP_PEERS reload failed; the old peers stay");
+                }
+            }
+        });
+    }
     let runner = if cfg.campaigns_enabled {
         let lim = campaign::limiter::Limiter::connect_with(&cfg.redis_url, cfg.outbound_max_calls, cfg.redis_pool_size).await?;
         let rcfg = campaign::runner::RunnerConfig {

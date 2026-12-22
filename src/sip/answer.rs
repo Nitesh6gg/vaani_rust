@@ -297,6 +297,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reload_opens_and_closes_the_door_to_a_peer() {
+        let path = std::env::temp_dir().join(format!("vaani-peers-{}.json", rand::random::<u32>()));
+        let p = path.to_string_lossy().into_owned();
+        let r = inbound("127.0.0.2", |c| c.sip_peers_path = p).await;
+        r.caller.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(r.caller.final_code().await, 403, "127.0.0.1 is not a peer yet");
+
+        std::fs::write(&path, r#"{"p": {"host": "127.0.0.1", "port": 5999}}"#).unwrap();
+        r.placer.reload_peers().unwrap();
+        let c = TestCaller::start().await;
+        c.invite(r.engine, Offer::Pcmu).await;
+        poll_until("ringing after the reload", || c.codes().contains(&180)).await;
+        c.final_code().await; // 503: the rig has no Dograh
+
+        std::fs::write(&path, r#"{"p": {"host": "127.0.0.2", "port": 5999}}"#).unwrap();
+        r.placer.reload_peers().unwrap();
+        let c = TestCaller::start().await;
+        c.invite(r.engine, Offer::Pcmu).await;
+        assert_eq!(c.final_code().await, 403, "removed by the reload");
+        r.assert_released().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn a_forged_via_host_is_not_trusted() {
         // The Via names the peer, but the packets come from 127.0.0.1.
         let r = inbound("127.0.0.2", |_| {}).await;
