@@ -131,6 +131,39 @@ lanes reproduced the screenshot's numbers exactly.
 
 ## Sessions
 
+### 8 · Dec 21 · 0.6 min · office, colleagues talking nearby, tester silent · no Space marks
+Saved as `vadlab-2026-12-21-11-09-54.wav` (37.5 s). Room background −48 dBFS. The babble never stopped: hops at a median
+of −41 dBFS with peaks at −28, and no quiet second in the file. Every stop is false.
+
+Live, every default lane was stopped for most of the file: 4–5 false stops, 22–32 s of dead air out of 37 s, and up to 3
+stuck. The sweep below replays this file and sessions A and B from "Sweep · Dec 16" through the same lab code.
+
+| Setup | A: caught | A: false | B: false / dead air / stuck | Dec 21: false / dead air / stuck |
+|---|---|---|---|---|
+| 2.0 @ 0.65, 200 ms | 24/24 | 7 | 33 / 188 s / 9 | 4 / 30 s / 3 |
+| **1.2 @ 0.65, 200 ms (production since Dec 17)** | **24/24** | 4 | 23 / 60 s / 0 | 5 / 30 s / 2 |
+| 1.2 @ 0.65, 200 ms, floor −44 | 24/24 | 4 | 20 / 52 s / 0 | 5 / 30 s / 2 |
+| 1.2 @ 0.65, 200 ms, floor −40 | 22/24 | 4 | 12 / 25 s / 0 | 5 / 27 s / 1 |
+| 1.2 @ 0.65, 200 ms, floor −36 | 19/24 | 2 | 2 / 3 s / 0 | 4 / 9 s / 0 |
+| 1.2 @ 0.65, 200 ms, floor −33 | 10/24 | 2 | 2 / 3 s / 0 | **0** |
+| 1.2 @ 0.65, 200 ms, floor −30 | 5/24 | 1 | 0 | 0 |
+| 1.2 @ 0.65, 200 ms, gap 10 / 12 / 15 / 18 | 22 / 18 / 10 / 1 of 24 | 4 / 4 / 3 / 1 | 21 / 19 / 11 / 4 | 5 / 6 / 4 / 3 |
+| 1.2 @ 0.75, 200 ms | 15/24 | 2 | 8 / 13 s / 0 | 6 / 14 s / 0 |
+| 1.2 @ 0.8, 200 ms | 9/24 | 0 | 3 / 5 s / 0 | 3 / 4 s / 0 |
+| 1.2 @ 0.85, 200 ms | 3/24 | 0 | 0 | **0** |
+| 1.2 @ 0.65, 300 ms | 20/24 | 2 | 16 / 43 s / 0 | 5 / 30 s / 2 |
+| 2.0 @ 0.85, 200 ms, floor −36 | 18/24 | 1 | 2 / 3 s / 0 | 4 / 16 s / 0 |
+| TinySilero 0.5, 200 ms | 23/24 | 8 | 24 / 92 s / 2 | 5 / 32 s / 3 |
+
+- Only two setups have no false stops on this file: threshold 0.85, and a −33 floor. They catch 3 and 10 of the 24 real
+  interruptions. On the laptop mic, colleagues a desk away are as loud as the tester, and they are real speech. No
+  threshold, floor or gap separates them without deafening the agent.
+- The leader stays 1.2 @ 0.65, 200 ms. A floor of −44 is free on this mic, but floor values don't carry over to the phone.
+- The next useful test is on the phone path, not the laptop: a real call from this office with the handset on the desk,
+  tester silent for 2 min, then the same call with the tester speaking. The pause lines' `speech_db` then show whether
+  nearby colleagues reach the line below the callers' −25 to −27 dBFS (run 37829). If they do, `VAD_MIN_DBFS` can go
+  in between them.
+
 ### 7 · Dec 16 · 1.9 min · office, 24 real interruptions (Space held)
 Room background −49 dBFS. Saved as `vadlab-2026-12-16-10-09-29.wav`. The gap lane was set to 20 dB.
 

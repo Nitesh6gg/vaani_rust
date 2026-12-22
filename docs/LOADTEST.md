@@ -145,3 +145,36 @@ workers = end rate per second x seconds one record takes (30 s calls, 500 calls 
 ## Burst runs (Nov 13, 2026)
 
 See `TECH_DEBT.md` ("Burst runs"): 300 at 150 calls/s and 800 at 20 calls/s kept audio at 1.00; 1,000 started at once on the shared 4-core sandbox did not (0.66), with the cause not isolated. Re-run with the generator on another machine.
+
+## Worker threads (Dec 22, 2026, production box 192.168.26.88)
+
+Does the engine need a Tokio worker per core? `#[tokio::main]` starts one per core: 32 on .88. The same engine ran with
+`TOKIO_WORKER_THREADS` = 32, 8 and 4. Engine (ARI build `eef21dc`) and generator on the same box (32 cores, 62 GB), as
+user `claude` beside the idle production engine; a throwaway Postgres in Docker on localhost; mock providers;
+`--call-secs 60 --duration 180`, ramp 20/s, a caller turn every 8 s; `LOG_LEVEL=warn`, OTLP off,
+`LOAD_SHED_CPU_PERCENT=0`. CPU per talking call = `process_cpu_seconds_total` / `vaani_call_duration_seconds_sum` over
+the whole run (driver: `~/lt/run.sh` on .88). Production showed `vaani_calls_active 0` throughout.
+
+| Concurrent | Workers | Calls | Setup failed / lost | Agent audio | Gaps > 60 ms | **Core per call** | Peak RSS | Setup p95 | Box CPU peak |
+|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 300 | 32 | 984 | 0 / 0 | 1.00 | 0 | 0.0062 | 1.06 GB | 6 ms | 8% |
+| 300 | 8 | 978 | 0 / 0 | 1.00 | 0 | 0.0059 | 0.92 GB | 7 ms | 9% |
+| 300 | 4 | 990 | 0 / 0 (1 engine hangup) | 1.00 | 0 | 0.0049 | 0.87 GB | 7 ms | 8% |
+| 1,000 | 32 | 3,089 | 0 / 0 | 1.00 | 0 | 0.0054 | 2.68 GB | 9 ms | 24% |
+| 1,000 | **8** | 3,082 | 0 / 0 | 1.00 | 0 | **0.0040** | 2.36 GB | 8 ms | 21% |
+| 1,000 | 4 | 3,074 | 0 / 0 (1 engine hangup) | 1.00 | 0 | 0.0034 | 2.34 GB | **17 ms** | 21% |
+
+- **Fewer workers cost less CPU for the same calls:** −27% at 8 and −38% at 4 at 1,000 calls (−5% and −21% at 300).
+  The difference is idle workers waking and stealing work, not call work. Audio stayed at 1.00 with no gaps in every run.
+- **4 is too tight:** call setup p95 doubled (9 → 17 ms), so work starts to queue, and each 4-worker run had one call
+  hung up by the engine (the cause wasn't logged at `warn`). Real calls cost about 3× these mocks (TLS, real providers;
+  see "Production-box run"), so 4 would run out much sooner.
+- **Recommendation: `TOKIO_WORKER_THREADS=8` on .88**, which at the real cost carries about 400 concurrent calls with
+  room to spare; 16 for larger campaigns. It must go in the systemd unit (`systemctl edit vaani`,
+  `Environment=TOKIO_WORKER_THREADS=8`), not in `.env`: the runtime is built before `main` reads `.env`. Confirm with
+  the next campaign's core per call in SigNoz.
+- **The first 1,000-call runs were redone.** They used `MEDIA_PORT_BASE=40000`, inside Linux's ephemeral range
+  (`ip_local_port_range` 32768–60999). On one box the generator's and engine's outgoing connections took some of those
+  ports: 13 / 37 / 89 setups failed with "bind media port: Address already in use", plus 49 gaps at 4 workers. With
+  `MEDIA_PORT_BASE=10000` every setup succeeded and the gaps were gone. Production's media ports (20000–23999) are below
+  the ephemeral range. Keep any `MEDIA_PORT_BASE` range out of it.
