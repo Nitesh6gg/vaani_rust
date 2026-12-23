@@ -580,6 +580,31 @@ Same setup (one call each, the tester's mobile, peers file with voice_agent_230 
 - Not SIP: the workflow 27 LLM called the previous node's `move_to_main_agenda` after the transition (37917, 37918;
   ignored with a WARN), and a bare "हाँ" said as acknowledgement is taken as the answer.
 
+### One call's CPU: direct SIP vs the Asterisk path, Dec 23
+
+The SIP test engine's own CPU (`utime + stime` from `/proc/<pid>/stat`, sampled every second; 32 tokio workers, the
+default, as production had on Dec 17), first idle for 59 s, then through one full call: run 37922, 23:28–23:30 IST, answered
+at 23:28:35, agent's BYE at 23:30:02 (87.8 s), 10 caller turns, 5 barge-ins (1 false), `user_qualified`, recording 2.8 MB.
+Compared with the single test calls on the production engine over ARI on Dec 17 (SigNoz `process_cpu_seconds_total`,
+1-minute rate, also 32 workers, `vaani_calls_active` 1 and nothing else running).
+
+| | Direct SIP, run 37922 | ARI, run 37828 | ARI, run 37829 |
+|---|---:|---:|---:|
+| Call length | 87.8 s | 56 s | 84 s |
+| Engine CPU during the call | 1.82 CPU-s | 1.12 CPU-s (2 min) | 1.67 CPU-s (3 min) |
+| Engine idle, subtracted | 0.0003 core | 0.0006 core | 0.0006 core |
+| **Engine core per call** | **0.0204** | **0.0187** | **0.0186** |
+| Asterisk (26.249) | not in the path | not measurable for one call | not measurable for one call |
+
+- Ringing (23 s) cost 0.01 CPU-s; the engine's RSS went 14.3 → 25.0 MB during the call and 21.2 MB after the BYE.
+- **The SIP engine spends about 0.002 core more per call**: the RTP, G.711 and 8↔16 kHz work Asterisk did, in line with
+  the bench (0.0009–0.0031). Asterisk spends 0.0040 per talking call on its own box at scale (Dec 11), so direct SIP
+  costs less in total, on one box instead of two.
+- **One call is not the per-call cost at scale:** the 20 ms ticks, worker wake-ups and connection overheads are shared
+  across calls, so 300 talking cost 0.0077 per call on Dec 11, not 0.019. Size capacity from campaign figures.
+- Indicative only: one SIP call against two ARI calls of different length and content, and 1-minute buckets on the ARI
+  side (their idle share is subtracted). The comparison at scale is still `loadgen` over SIP (not built) or a SIP campaign.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
