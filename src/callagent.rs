@@ -144,6 +144,7 @@ impl Prepared {
             ack_filter: cfg.ack_filter,
             ack_end_margin: cfg.ack_end_margin,
             idle_timeout: wf.idle_timeout,
+            no_caller_audio: cfg.no_caller_audio,
             max_duration: wf.max_duration,
             llm_max_failed_turns: cfg.llm_max_failed_turns,
             llm_fallback_text: cfg.llm_fallback_text.clone(),

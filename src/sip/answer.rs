@@ -151,7 +151,7 @@ async fn answer(sh: Arc<Shared>, mut tx: Transaction) {
     crate::telemetry::start_call(&id, &[("direction", "inbound".to_string())], None);
     tracing::info!(call_id = %id, component = "sip", event = "sip.answered", remote = %remote, codec = ?codec, "call answered");
     let live = sh.live(id, info, port_index, dialog, states, sdp);
-    sh.run_live(live, socket, remote, codec, prepared, || {}).await;
+    sh.run_live(live, socket, remote, codec, prepared, |_| {}).await;
 }
 
 #[allow(clippy::large_enum_variant)] // one per call, briefly

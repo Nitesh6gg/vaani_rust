@@ -104,6 +104,9 @@ pub struct Config {
     pub tts_ws_url: String,
     pub max_call_duration: Duration,
     pub media_dead_timeout: Duration,
+    /// After the agent's first reply, this long without one audible frame from the caller ends the call as dead air
+    /// (`no_caller_audio`), with no "are you there?" turns. 0 = off.
+    pub no_caller_audio: Duration,
     pub llm_retries: u32,
     pub llm_retry_max_wait: Duration,
     pub llm_max_failed_turns: u32,
@@ -261,6 +264,7 @@ impl Config {
             stt_gate_rms_floor: get_num("STT_GATE_RMS_FLOOR", 400.0)?,
             max_call_duration: secs("MAX_CALL_DURATION_SECONDS", 0)?,
             media_dead_timeout: secs("MEDIA_DEAD_TIMEOUT_SECONDS", 30)?,
+            no_caller_audio: secs("NO_CALLER_AUDIO_SECONDS", 10)?,
             llm_retries: get_num("LLM_RETRIES", 2)?,
             llm_retry_max_wait: ms("LLM_RETRY_MAX_WAIT_MS", 2000)?,
             llm_max_failed_turns: get_num("LLM_MAX_FAILED_TURNS", 3)?,
@@ -454,6 +458,7 @@ impl Config {
             stt_gate_rms_floor: 400.0,
             max_call_duration: Duration::ZERO,
             media_dead_timeout: Duration::from_secs(5),
+            no_caller_audio: Duration::ZERO,
             llm_retries: 0,
             llm_retry_max_wait: Duration::from_millis(50),
             llm_max_failed_turns: 3,

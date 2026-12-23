@@ -254,7 +254,7 @@ impl SipPlacer {
                 return done(Outcome::unanswered(STATUS_FAILED, 0));
             }
         };
-        sh.run_live(live, socket, remote, codec, prepared, move || done(Outcome::connected())).await;
+        sh.run_live(live, socket, remote, codec, prepared, move |end| done(Outcome::after(end))).await;
     }
 }
 
@@ -840,5 +840,20 @@ mod tests {
         let o = tokio::time::timeout(Duration::from_secs(5), a.r.outcomes.recv()).await.expect("the call never ended").unwrap();
         assert_eq!(o, Outcome::connected());
         assert_eq!(logs::wait_for(&id, "sip.peer_gone").await["answer"], "481");
+    }
+
+    /// A callee whose audio never reaches us (no RTP at all, the peer still answering for the call) is dead air: the agent
+    /// ends the call, and the outcome says so for the dialer to retry the contact.
+    #[tokio::test]
+    async fn a_dead_air_call_reports_its_end_reason() {
+        let Some(mut a) = answered_with("t_sip_dead_air", ANSWER, 10, "{}", |c| c.no_caller_audio = Duration::from_millis(300)).await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        logs::wait_for(&id, "sip.answered").await;
+        let o = tokio::time::timeout(Duration::from_secs(5), a.r.outcomes.recv()).await.expect("the call never ended").unwrap();
+        assert_eq!(o, Outcome { status: "no_caller_audio", ..Outcome::connected() });
+        assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "agent");
     }
 }

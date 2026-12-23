@@ -94,6 +94,7 @@ async fn rig_tuned(
         ack_filter: true,
         ack_end_margin: Duration::from_millis(300),
         idle_timeout: Duration::ZERO,
+        no_caller_audio: Duration::ZERO,
         max_duration: Duration::ZERO,
         llm_max_failed_turns: 3,
         llm_fallback_text: String::new(),
@@ -401,6 +402,7 @@ async fn bench_concurrent_agents() {
             ack_filter: true,
             ack_end_margin: Duration::from_millis(300),
             idle_timeout: Duration::ZERO,
+            no_caller_audio: Duration::ZERO,
             max_duration: Duration::ZERO,
             llm_max_failed_turns: 3,
             llm_fallback_text: String::new(),
@@ -916,4 +918,73 @@ async fn after_its_hangup_the_agent_takes_no_turns_and_max_duration_hangs_up_aga
     assert!(drain_until(&mut r, Duration::from_secs(4), |r| r.hangups.load(SeqCst) == 2).await, "max duration hangs up again");
     r.cancel.cancel();
     let _ = r.done.await.unwrap();
+}
+
+/// Feeds the agent one frame of `level` (±, alternating samples) every 20 ms until cancelled, as a line does.
+fn feed(r: &Rig, level: i16) -> CancellationToken {
+    let (tx, stop) = (r.inbound.clone(), CancellationToken::new());
+    let mut f = SILENCE;
+    for (i, c) in f.chunks_exact_mut(2).enumerate() {
+        c.copy_from_slice(&(if i % 2 == 0 { level } else { -level }).to_le_bytes());
+    }
+    let s = stop.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        while !s.is_cancelled() {
+            tick.tick().await;
+            let _ = tx.try_send(f);
+        }
+    });
+    stop
+}
+
+/// A dead line from the start: nothing but digital silence after the greeting (as Asterisk sends when the caller's
+/// audio never reaches it; over SIP, no packets at all, which the agent hears as the same zeros). The call ends after
+/// `no_caller_audio` with no "are you there?" turns, even though the idle timer is shorter.
+#[tokio::test]
+async fn a_caller_who_sends_no_audio_is_hung_up_without_idle_turns() {
+    let wf =
+        Workflow { start: 0, nodes: vec![Node { name: "start".into(), prompt: "p".into(), allow_interrupt: true, ..Default::default() }] };
+    let mut r = rig_tuned(
+        wf,
+        5,
+        |_| sse("Hello."),
+        |c| {
+            c.idle_timeout = Duration::from_millis(150);
+            c.no_caller_audio = Duration::from_millis(400);
+        },
+    )
+    .await;
+    let stop = feed(&r, 0);
+    assert!(drain_until(&mut r, Duration::from_secs(3), |r| r.hangups.load(SeqCst) == 1).await, "a dead line is hung up");
+    assert_eq!(r.llm_reqs.lock().unwrap().len(), 1, "the greeting only: no LLM turn spent on a dead line");
+    stop.cancel();
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.end_reason, Some("no_caller_audio"));
+}
+
+/// A live line carries background noise even when nobody speaks (-65 to -70 dBFS on real calls): that is a quiet
+/// caller, not dead air. The idle prompts handle them as before.
+#[tokio::test]
+async fn a_quiet_caller_on_a_live_line_gets_the_idle_prompts_not_dead_air() {
+    let wf =
+        Workflow { start: 0, nodes: vec![Node { name: "start".into(), prompt: "p".into(), allow_interrupt: true, ..Default::default() }] };
+    let mut r = rig_tuned(
+        wf,
+        5,
+        |_| sse("Hello."),
+        |c| {
+            c.idle_timeout = Duration::from_millis(300);
+            c.no_caller_audio = Duration::from_millis(200);
+        },
+    )
+    .await;
+    let stop = feed(&r, 20); // about -64 dBFS
+    assert!(drain_until(&mut r, Duration::from_secs(4), |r| r.hangups.load(SeqCst) == 1).await, "silent twice: the agent hangs up");
+    assert_eq!(r.llm_reqs.lock().unwrap().len(), 3, "the greeting, \"are you there?\" and the goodbye");
+    stop.cancel();
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.end_reason, Some(super::calllog::CALLER_SILENT));
 }

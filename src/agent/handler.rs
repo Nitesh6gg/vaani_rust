@@ -68,6 +68,8 @@ const FALSE_INTERRUPTION: Duration = Duration::from_millis(1200);
 const FALSE_INTERRUPTION_MAX_PAUSE: Duration = Duration::from_secs(10);
 const MAX_TOOL_ROUNDS: usize = 5;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+/// RMS (sample units) of an audible frame: -80 dBFS. Digital silence is 0; a live line's background is ~10 (-70 dBFS).
+const AUDIBLE_RMS: f64 = 3.3;
 /// An STT speech start older than this belongs to an earlier utterance.
 const MAX_UTTERANCE_AGE: Duration = Duration::from_secs(60);
 
@@ -112,6 +114,8 @@ pub struct AgentConfig {
     pub ack_end_margin: Duration,
     /// 0 disables caller-silence handling.
     pub idle_timeout: Duration,
+    /// 0 = off: see `Config::no_caller_audio`.
+    pub no_caller_audio: Duration,
     /// 0 = no cap.
     pub max_duration: Duration,
     pub llm_max_failed_turns: u32,
@@ -173,6 +177,8 @@ enum Event {
     LlmDone(LlmDone),
     Resume(u64),
     Idle(u64),
+    /// `no_caller_audio` has passed since the agent's first reply ended.
+    NoCallerAudio,
     MaxDuration,
     /// end_call ran in a turn that an interruption then cancelled: the call must still end.
     EndCallTool,
@@ -338,6 +344,10 @@ struct Agent {
     prev_speech_end_at: Option<Instant>,
     agent_quiet_since: Instant,
 
+    // dead air: whether one audible frame has come from the caller, and whether its clock was started
+    caller_heard: bool,
+    dead_air_armed: bool,
+
     // idle / ending
     idle_task: Option<tokio::task::AbortHandle>,
     idle_seq: u64,
@@ -424,6 +434,8 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
         speech_end_at: None,
         prev_speech_end_at: None,
         agent_quiet_since: now,
+        caller_heard: false,
+        dead_air_armed: false,
         idle_task: None,
         idle_seq: 0,
         idle_count: 0,
@@ -637,6 +649,7 @@ impl Agent {
     /// One 20ms tick: feed the caller's frame onward, return the agent's frame
     /// (None = nothing to play; the writer sends silence).
     fn process_frame(&mut self, pcm: &Frame) -> Option<Frame> {
+        self.listen_for_caller(pcm);
         // The caller's audio always reaches the STT, whatever the agent is
         // doing: feeding only while listening clipped the first syllable of
         // answers given over the agent. What to do with each transcript is
@@ -665,11 +678,21 @@ impl Agent {
     /// A caller frame that arrived behind others in one tick: it reaches the STT and the VAD like any
     /// frame, but takes no tick of its own (nothing is played for it, and it decides no barge-in).
     fn hear_late(&mut self, pcm: &Frame) {
+        self.listen_for_caller(pcm);
         if self.hold.is_some() {
             return; // during a transfer nothing reaches the STT
         }
         self.feed_stt(pcm);
         self.cfg.vad.detect(pcm);
+    }
+
+    /// Until the caller's line has carried one audible frame. A live line always carries some background noise (-65 to
+    /// -70 dBFS on real calls, Dec 2025); a dead one carries digital silence (Asterisk's zeros) or nothing (the frames
+    /// we fill in are zeros too).
+    fn listen_for_caller(&mut self, pcm: &Frame) {
+        if !self.caller_heard && crate::media::rms(pcm) >= AUDIBLE_RMS {
+            self.caller_heard = true;
+        }
     }
 
     fn process_hold_frame(&mut self) -> Option<Frame> {
@@ -853,6 +876,7 @@ impl Agent {
             Event::LlmDone(e) => self.on_llm_done(e),
             Event::Resume(seq) => self.on_resume_check(seq),
             Event::Idle(seq) => self.on_idle(seq),
+            Event::NoCallerAudio => self.on_no_caller_audio(),
             Event::MaxDuration => {
                 tracing::info!(call_id = %self.id, event = "call.max_duration", hung_up_before = self.hung_up, "max call duration reached; ending the call");
                 self.log.ending(calllog::MAX_DURATION);
@@ -1072,6 +1096,11 @@ impl Agent {
         if seq != self.idle_seq || self.ending || self.state != State::Listening {
             return;
         }
+        if self.dead_air_armed && !self.caller_heard {
+            // Not one sound from the caller yet: the dead-air rule ends this call without an LLM turn. Asked again
+            // later, in case the line comes alive and the caller then stays silent.
+            return self.start_idle_timer();
+        }
         self.idle_task = None;
         self.idle_count += 1;
         let mut prompt = IDLE_FIRST;
@@ -1084,6 +1113,28 @@ impl Agent {
         tracing::info!(call_id = %self.id, event = "caller.silent", times = self.idle_count, ending_call = self.ending, "caller silent");
         self.history.push(Message::new("user", prompt));
         self.start_turn();
+    }
+
+    /// Starts the dead-air clock once, when the agent's first reply has ended and nothing has been heard yet.
+    fn arm_dead_air(&mut self) {
+        if self.dead_air_armed || self.caller_heard || self.cfg.no_caller_audio.is_zero() {
+            return;
+        }
+        self.dead_air_armed = true;
+        self.post_after(self.cfg.no_caller_audio, Event::NoCallerAudio);
+    }
+
+    /// Not one audible frame from the caller since the answer, `no_caller_audio` after the agent's first reply: the
+    /// caller's audio never reaches us (one-way audio) or nobody is there. No "are you there?" turns: nobody would hear
+    /// the answer to them. Dograh sees `no_caller_audio`; the dialer retries the contact as unanswered.
+    fn on_no_caller_audio(&mut self) {
+        if self.caller_heard || self.ending {
+            return;
+        }
+        tracing::info!(call_id = %self.id, event = "caller.no_audio", after_ms = self.cfg.no_caller_audio.as_millis() as u64,
+            "no audio from the caller since the answer: dead air, ending the call");
+        self.log.ending(calllog::NO_CALLER_AUDIO);
+        self.end_call(calllog::NO_CALLER_AUDIO);
     }
 
     // ------------------------------------------------------------- ending ---
@@ -1313,6 +1364,7 @@ impl Agent {
         // The agent has finished speaking: now the caller-silence clock runs.
         self.idle_armed = true;
         self.start_idle_timer();
+        self.arm_dead_air();
         // The TTS connection stays open for the next turn (billed once per call).
     }
 

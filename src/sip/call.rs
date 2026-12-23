@@ -138,7 +138,8 @@ impl Shared {
         });
     }
 
-    /// The agent runs the answered call; then the call is released, `on_end` called, and its Dograh record written: the
+    /// The agent runs the answered call; then the call is released, `on_end` called with the agent's end reason, and its
+    /// Dograh record written: the
     /// run the dialer made (`info.run_id`), else one created now, as over ARI.
     pub(super) async fn run_live(
         self: &Arc<Self>,
@@ -147,7 +148,7 @@ impl Shared {
         remote: SocketAddr,
         codec: Codec,
         prepared: Prepared,
-        on_end: impl FnOnce() + Send,
+        on_end: impl FnOnce(Option<&'static str>) + Send,
     ) {
         let id = live.id.clone();
         let cancel = live.cancel.clone();
@@ -230,7 +231,7 @@ impl Shared {
             gaps = stats.rtp_gaps.load(Relaxed), dropped_pt = stats.rtp_dropped_pt.load(Relaxed), malformed = stats.malformed.load(Relaxed),
             dropped_source = stats.rtp_dropped_source.load(Relaxed),
             "RTP received");
-        on_end();
+        on_end(summary.end_reason);
         self.post.record(&id, CallEnd { meta, run, summary, finisher, duration }).await;
         crate::telemetry::forget_call(&id);
     }

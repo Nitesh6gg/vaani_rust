@@ -597,6 +597,9 @@ impl Manager {
         let started = std::time::Instant::now();
         let (summary, finisher) = handler::run(agent_cfg, io, call.media_cancel.clone()).await;
         let duration = started.elapsed();
+        if let Some(out) = &call.out {
+            out.agent_done(summary.end_reason);
+        }
 
         log_summary(&id, duration, &summary, &stats);
         Some(CallEnd { meta, run, summary, finisher, duration })
@@ -1367,6 +1370,71 @@ mod tests {
         let row = row.expect("the dialer's run is completed by the agent");
         assert_eq!((row.get::<_, String>(1).as_str(), row.get::<_, i64>(2)), ("completed", 1));
         assert!(row.get::<_, String>(3).contains("\"called_number\":\"+919876543210\""), "the dialer's initial context survives");
+    }
+
+    /// A dialed call that was dead air (not one sound from the callee) reports its end reason with the outcome, for
+    /// the dialer to retry the contact. The outcome waits for the agent's summary: the hangup's StasisEnd usually comes
+    /// before the agent has returned.
+    #[tokio::test]
+    async fn a_dead_air_outbound_call_reports_its_end_reason() {
+        use super::super::outbound::Outcome;
+        use crate::dograh::campaign::{Campaign, QueuedRun};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (tts_url, _tts) = mock_tts(10).await;
+        let (stt_url, _stt_tx, _stt_audio, _) = mock_stt().await;
+        let (llm_url, _llm_reqs) = mock_llm(|_| sse("Namaste.")).await;
+        let (ari_url, log, mut ext_req) = mock_ari().await;
+        let Some((store, db_url)) = Store::for_test(
+            "t_outbound_dead_air",
+            &format!(
+                r#"{CAMPAIGN_SCHEMA}
+                CREATE TABLE user_configurations (id serial PRIMARY KEY, user_id int, configuration jsonb);
+                INSERT INTO user_configurations (user_id, configuration) VALUES (7, '{{
+                  "llm": {{"provider":"speaches","base_url":"{llm_url}","api_key":"k","model":"m"}},
+                  "stt": {{"provider":"sarvam","api_key":"k"}}, "tts": {{"provider":"sarvam","api_key":"k"}}}}');
+                INSERT INTO workflows (id, user_id, organization_id) VALUES (42, 7, 3);
+                INSERT INTO workflow_definitions (workflow_id, workflow_json, is_current)
+                  VALUES (42, '{{"nodes":[{{"id":"1","type":"startCall","data":{{"name":"Start","prompt":"Greet","is_start":true}}}}]}}', true);"#
+            ),
+        )
+        .await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let mut cfg = Config::for_test(&db_url);
+        cfg.stt_ws_url = stt_url;
+        cfg.tts_ws_url = tts_url;
+        cfg.no_caller_audio = Duration::from_millis(300);
+        let mgr = Manager::new(Ari::new(&ari_url, "u", "p", "vaani"), Arc::new(cfg), store.clone());
+        let run = store
+            .create_outbound_run(&Campaign { workflow_id: 42, ..Default::default() }, &QueuedRun::default(), "+919876543210", "0739999")
+            .await
+            .unwrap();
+        let (req, mut done) = dial_request(run, Duration::from_secs(30));
+        let id = mgr.dial(req).await.unwrap();
+        mgr.on_event(Event::StasisStart { channel: channel(&id), args: vec!["outbound".into(), run.to_string()] });
+        let ext = tokio::time::timeout(Duration::from_secs(5), ext_req.recv()).await.unwrap().unwrap();
+        let mut asterisk = TcpStream::connect(ext["external_host"].as_str().unwrap()).await.unwrap();
+        let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];
+        audiosocket::write_frame(&mut asterisk, &mut scratch, 0x01, ext["data"].as_str().unwrap().as_bytes()).await.unwrap();
+        mgr.on_event(Event::StasisStart { channel: channel(ext["channelId"].as_str().unwrap()), args: vec![] });
+        // Digital silence, as Asterisk sends when the callee's audio never reaches it.
+        let (mut rd, mut wr) = asterisk.into_split();
+        tokio::spawn(async move {
+            let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];
+            let mut tick = media_call::new_ticker();
+            loop {
+                tick.tick().await;
+                if audiosocket::write_frame(&mut wr, &mut scratch, audiosocket::KIND_SLIN16, &[0u8; FRAME_SIZE]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move { while audiosocket::read_frame(&mut rd).await.is_ok() {} });
+        wait_for("the agent's hangup", || logged(&log, &format!("DELETE /ari/channels/{id}"))).await;
+        mgr.on_event(Event::StasisEnd { channel: channel(&id) });
+        let out = tokio::time::timeout(Duration::from_secs(5), done.recv()).await.unwrap().unwrap();
+        assert_eq!(out, Outcome { status: "no_caller_audio", ..Outcome::connected() });
     }
 
     async fn guard_mgr(schema: &str, tweak: impl FnOnce(&mut Config)) -> Option<(Arc<Manager>, Arc<Mutex<Vec<String>>>)> {
