@@ -181,7 +181,8 @@ as `caller_number`, and the call is saved in Dograh as an inbound run.
 ### Before the first SIP campaign: the real-calls checklist
 
 Tick these on .88, in order; write what you measured in `BENCHMARK.md` ("Direct SIP calls").
-- [ ] Both peers allow 192.168.26.88 for SIP and RTP; heplify on .88 shows our SIP in Homer.
+- [ ] Both peers allow 192.168.26.88 for SIP and RTP; heplify on .88 shows our SIP in Homer. Dec 23: voice_agent_230
+  does (a call connected, run 37915); server225 answers 603 Declined (Dec 22).
 - [ ] 10–20 test calls to voice_agent_230 (`OUTBOUND_TEST_CALL`), then to server225: the INVITEs in Homer match
   `src/sip/fixtures/*.invite`; audio both ways; the peer's BYE ends the call at once; each Dograh run completes
   (recording, transcript, `telephony` for the ones that did not connect).

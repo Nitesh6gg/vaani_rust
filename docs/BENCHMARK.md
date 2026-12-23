@@ -512,6 +512,43 @@ script mapped `-min_rtp_port X` to `-mp X` and dropped `-max_rtp_port`. Built fr
   192.168.26.88 lands in and what it does with that caller ID and number (`asterisk -rvvv`, `sip set debug ip
   192.168.26.88`, the `[from-...]` context for the peer).
 
+### Bench rerun and first connected call, Dec 23
+
+**Bench, latest `sip` (`8d6a088`), Debian's SIPp 3.6.1 with no wrapper** (the bench now passes `-mp` itself). Late
+ticks now come from one render, so these are the first readable ones:
+
+| Calls | Worker threads | Up | Failed | Cores | Core per call | RSS | Ticks late > 5 ms | Caller frames / RTP dropped |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 32 | 100 | 0 | 0.51 | 0.0051 | 25 MB | 0 of 150,200 | 0 / 0 |
+| 500 | 32 | 500 | 0 | 2.59 | 0.0052 | 81 MB | 0 of 751,000 | 0 / 0 |
+| 1,000 | 32 | 1,000 | 0 | 6.99 | 0.0070 | 141 MB | **0 of 1,501,888** | 0 / 0 |
+| 1,000 | 8 | 1,000 | 0 | 3.08 | 0.0031 | 134 MB | **0 of 1,501,823** | 0 / 0 |
+
+- Not one 20 ms tick was more than 5 ms late at 1,000 calls, on 32 or 8 workers. CPU repeats Dec 22 within 3%.
+
+**First connected call over direct SIP** (16:46:47 IST, run 37915, Call-ID `vaani-sip-ce134331c5be8`): engine on .88,
+`TELEPHONY=sip`, `CAMPAIGNS_ENABLED=0`, `OUTBOUND_TEST_CALL` to a tester's mobile as org 7 / workflow 27; the release
+binary was built Dec 22 from `sip-test-call` (`eef21dc`). The peers file listed only voice_agent_230, so a wrong route
+could not dial anything.
+
+- **Caller ID first.** The engine keeps one caller ID per workflow (`workflow_cli` in `dograh/outbound.rs`); with
+  several numbers mapped to one workflow the last one stored wins. Org 7 had all four of its numbers on workflow 27, so
+  it always picked 7317185739 (server225, which declines .88 with 603). After 7317185738/39 were moved to workflow 56,
+  workflow 27 dials as 7313744525, in voice_agent_230's range.
+- **SIP:** `100 Trying` in 3 ms, `183` with SDP after 1.1 s (98 early-media frames discarded), answered after 8 s.
+  The agent's BYE got `200 OK`. So .230 already accepts INVITEs from .88; no allow-list change was needed there.
+- **Media:** PCMU, 2,956 RTP packets in, 0 gaps, 0 dropped (payload type, malformed or wrong source). The tester
+  heard clear audio both ways and the recording (1.9 MB, in MinIO) is clear.
+- **The agent:** 59 s, 5 caller turns and 5 replies, all four answers transcribed correctly and extracted
+  (`name`, `voter_primary_issue`, `preferred_party`), ended by the workflow's End Call node. Barge-in: 1 confirmed
+  (reply cut), 3 false interruptions resumed. Caller wait (end of speech to the agent's first audio) 0.67–1.59 s,
+  1.15 s on average; LLM first token 1.49 s and 0.98 s in the two turns that logged it. No WARN or ERROR in the log.
+- **Dograh:** run completed, `user_qualified`, 33 events, recording uploaded. `run.usage_cycle_missing` for org 7: the
+  org has no current usage cycle in Dograh, so its usage wasn't updated (org setup, not the call).
+- **Not measured:** the call's CPU and memory. The test engine's metrics (`:9093`) aren't scraped and SigNoz has no
+  process metrics for `vaani-sip-test`; one call is also below what a process-wide counter can resolve. Per-call cost
+  needs a load test through a peer (the bench above covers the SIP media path; `loadgen` covers the agent).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
