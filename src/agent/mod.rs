@@ -2,6 +2,7 @@ pub mod backchannel;
 pub mod calllog;
 pub mod extract;
 pub mod handler;
+pub mod hearing;
 pub mod recorder;
 pub mod recordings;
 pub mod sttgate;

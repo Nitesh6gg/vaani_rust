@@ -1004,3 +1004,58 @@ async fn a_reply_that_sent_no_sound_is_counted_as_audio_missing() {
     let (s, _) = r.done.await.unwrap();
     assert!(s.errors.get("audio_missing").is_some_and(|n| *n >= 1), "{:?}", s.errors);
 }
+
+/// Sends a final transcript and waits until the agent has had time to take it.
+async fn say(r: &mut Rig, text: &str) {
+    r.stt_tx.send(format!(r#"{{"type":"data","data":{{"transcript":"{text}"}}}}"#)).unwrap();
+    drain_until(r, Duration::from_millis(150), |_| false).await;
+}
+
+/// E3: "hello? hello? hello?" after the agent has really spoken (2.4 s of audible greeting here) is a caller who
+/// can't hear it: the call ends, as `caller_cannot_hear`, whatever the agent was doing.
+#[tokio::test]
+async fn three_hellos_after_the_agent_spoke_end_the_call_as_caller_cannot_hear() {
+    let mut r = rig(120, true, "Namaste, main Vaani bol rahi hoon.").await;
+    assert_eq!(collect_tone(&mut r, 120, Duration::from_secs(5)).await, 120, "the greeting plays");
+    say(&mut r, "हेलो?").await;
+    say(&mut r, "Hello? Hello?").await;
+    assert!(drain_until(&mut r, Duration::from_secs(2), |r| r.hangups.load(SeqCst) == 1).await, "three hellos: the agent hangs up");
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.end_reason, Some("caller_cannot_hear"));
+}
+
+#[tokio::test]
+async fn saying_the_agent_cant_be_heard_ends_the_call() {
+    let mut r = rig(120, true, "Namaste.").await;
+    assert_eq!(collect_tone(&mut r, 120, Duration::from_secs(5)).await, 120);
+    say(&mut r, "आवाज़ नहीं आ रही").await;
+    assert!(drain_until(&mut r, Duration::from_secs(2), |r| r.hangups.load(SeqCst) == 1).await);
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.end_reason, Some("caller_cannot_hear"));
+}
+
+/// Before the agent has been audible for 2 s, "hello?" is how a caller answers the phone, and an answer between hellos
+/// starts the count over.
+#[tokio::test]
+async fn hellos_before_the_agent_was_heard_or_between_answers_dont_end_the_call() {
+    let mut r = rig(10, true, "Namaste.").await; // 0.2 s of audible speech per reply
+    assert_eq!(collect_tone(&mut r, 10, Duration::from_secs(5)).await, 10);
+    for t in ["हेलो?", "हेलो?", "हेलो?"] {
+        say(&mut r, t).await;
+    }
+    assert_eq!(r.hangups.load(SeqCst), 0, "the agent was never audible for long: these hellos are no sign");
+    r.cancel.cancel();
+    let _ = r.done.await.unwrap();
+
+    let mut r = rig(120, true, "Namaste.").await;
+    assert_eq!(collect_tone(&mut r, 120, Duration::from_secs(5)).await, 120);
+    for t in ["हेलो?", "हेलो?", "हाँ बोलिए", "हेलो?"] {
+        say(&mut r, t).await;
+    }
+    drain_until(&mut r, Duration::from_millis(300), |_| false).await;
+    assert_eq!(r.hangups.load(SeqCst), 0, "an answer resets the count");
+    r.cancel.cancel();
+    let _ = r.done.await.unwrap();
+}

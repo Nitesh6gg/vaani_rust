@@ -89,6 +89,18 @@ story of one call.
   the call; `max_caller_gap_ms`), `stopped` (nothing for the last 5 s; `caller_audio_end_gap_ms`) or `ok`. Count the calls by
   `caller_audio` to separate silent callers from broken audio before looking at Asterisk; for `none` calls, group by
   destination number prefix and trunk gateway.
+- **Dead air and one-way audio** (Dograh dispositions `no_caller_audio` and `caller_cannot_hear`; campaigns retry both under
+  their no-answer setting):
+  - **The caller's audio never reaches us:** after the agent's first reply, `NO_CALLER_AUDIO_SECONDS` (10) without one audible
+    frame from the caller (above -80 dBFS: a live line's background noise counts, digital silence and missing RTP don't) ends
+    the call (`caller.no_audio`) with no "are you there?" turns. A caller heard even once gets the normal idle prompts.
+  - **The caller can't hear us:** once the agent has been audible for 2 s, "hello" three times in a row, or a complaint
+    ("आवाज़ नहीं आ रही", "sunai nahi de raha", "can't hear you"), ends the call at once (`caller.cannot_hear`, with `why` and
+    the text). The words are in `src/agent/hearing.rs`.
+  - **Our own audio went missing:** `agent.audio_missing` (an error, counted in `errors`) is a reply that ran to its end with
+    text sent to the TTS but not one audible frame sent out: our bug, not the line's. `turn.agent` lines carry `audible_ms`.
+  - **SIP: a quiet peer.** No RTP for `MEDIA_DEAD_TIMEOUT_SECONDS` sends an in-dialog OPTIONS; the call ends only when the peer
+    stops answering for it (`sip.peer_gone`, `answer` none/408/481). `sip.keepalive` (debug) is a quiet peer that answered.
 - **Long silences after a pause:** a `false interruption; resuming the reply` line with `paused_ms` near 10000 is a pause on
   line noise that ran to the 10 s cap (`TECH_DEBT.md` #23).
 - **Asterisk looks busy:** read per-thread CPU, not the `htop` process row (which sums all threads); the monitor script

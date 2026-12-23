@@ -24,6 +24,7 @@ use super::{
     backchannel::backchannel,
     calllog::{self, CallLog, Summary},
     extract::{self, Finisher},
+    hearing,
     recorder::MixRecorder,
     recordings::{ClipRouter, RECORDING_MARKER, strip_recording_refs},
     sttgate::{GateConfig, SttGate},
@@ -68,6 +69,10 @@ const FALSE_INTERRUPTION: Duration = Duration::from_millis(1200);
 const FALSE_INTERRUPTION_MAX_PAUSE: Duration = Duration::from_secs(10);
 const MAX_TOOL_ROUNDS: usize = 5;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+/// E3 counts what the caller says only once the agent has been audible this long (frames: 2 s), and ends the call at
+/// this many "hello"s in a row.
+const CANNOT_HEAR_AFTER: u32 = 100;
+const HELLOS_CANNOT_HEAR: usize = 3;
 /// RMS (sample units) of an audible frame: -80 dBFS. Digital silence is 0; a live line's background is ~10 (-70 dBFS).
 const AUDIBLE_RMS: f64 = 3.3;
 /// An STT speech start older than this belongs to an earlier utterance.
@@ -348,6 +353,8 @@ struct Agent {
     turn_tts_chars: u64,
     turn_audible: u32,
     audible_total: u32,
+    /// "hello"s in a row from the caller since the agent was audible for `CANNOT_HEAR_AFTER` (`hearing`).
+    hellos: usize,
 
     // dead air: whether one audible frame has come from the caller, and whether its clock was started
     caller_heard: bool,
@@ -442,6 +449,7 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
         turn_tts_chars: 0,
         turn_audible: 0,
         audible_total: 0,
+        hellos: 0,
         caller_heard: false,
         dead_air_armed: false,
         idle_task: None,
@@ -960,6 +968,9 @@ impl Agent {
             // yet. No new turns: on Dec 2 one such call went on for 14 more replies after its goodbye.
             return ignore(self, "hung_up");
         }
+        if self.caller_cannot_hear(&text) {
+            return;
+        }
 
         if self.silence_until.is_some_and(|t| Instant::now() < t) {
             // Arrived too soon after the pause to be what the caller says now:
@@ -1156,6 +1167,36 @@ impl Agent {
             "no audio from the caller since the answer: dead air, ending the call");
         self.log.ending(calllog::NO_CALLER_AUDIO);
         self.end_call(calllog::NO_CALLER_AUDIO);
+    }
+
+    /// E3: whether `text`, said once the agent has been audible for `CANNOT_HEAR_AFTER`, shows a caller who can't hear
+    /// it: "hello" three times in a row (`HELLOS_CANNOT_HEAR`; any other answer starts the count over) or a complaint
+    /// ("आवाज़ नहीं आ रही"). Then the call ends at once, whatever the agent was doing: nothing more it says is heard.
+    /// Dograh sees `caller_cannot_hear`; the dialer retries the contact as unanswered.
+    fn caller_cannot_hear(&mut self, text: &str) -> bool {
+        if self.ending || self.audible_total < CANNOT_HEAR_AFTER {
+            return false;
+        }
+        let why = if hearing::cannot_hear(text) {
+            "complaint"
+        } else if let Some(n) = hearing::hellos(text) {
+            self.hellos += n;
+            if self.hellos < HELLOS_CANNOT_HEAR {
+                return false;
+            }
+            "hellos"
+        } else {
+            if !junk_transcript(text) {
+                self.hellos = 0;
+            }
+            return false;
+        };
+        tracing::info!(call_id = %self.id, event = "caller.cannot_hear", why, text = %text, agent_audible_ms = self.audible_total * 20,
+            "the caller can't hear the agent; ending the call");
+        self.log.ending(calllog::CALLER_CANNOT_HEAR);
+        self.end_call(calllog::CALLER_CANNOT_HEAR);
+        self.hangup();
+        true
     }
 
     // ------------------------------------------------------------- ending ---
