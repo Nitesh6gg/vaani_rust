@@ -549,6 +549,37 @@ could not dial anything.
   process metrics for `vaani-sip-test`; one call is also below what a process-wide counter can resolve. Per-call cost
   needs a load test through a peer (the bench above covers the SIP media path; `loadgen` covers the agent).
 
+### More real calls, Dec 23: hangups, unanswered calls, the barge-in floor
+
+Same setup (one call each, the tester's mobile, peers file with voice_agent_230 only); runs 37918–37921 add
+`VAD_MIN_DBFS=-45`. Every call ended with the right SIP exchange and no stuck dialog or port.
+
+| Run | IST | Case | What .230 sent | Engine | Dograh |
+|---|---|---|---|---|---|
+| 37916 | 18:04 | Rejected while ringing | 183, then 480 after 23 s | ACK | no-answer (cause 19) |
+| 37917 | 18:13 | Answered; caller hung up mid-reply | 200 after 5.7 s, then BYE after 45 s | 200 to the BYE, reply cut | `user_hangup`, recording 1.5 MB |
+| 37918 | 18:20 | Answered; barge-in floor test | 200, 58 s; agent's BYE got 200 | 2/2 interruptions, 0 false stops | `user_qualified` |
+| 37919 | 21:59 | Busy (on another call) | 183 after 7.8 s, then nothing | CANCEL at 30 s; 200 + 487, ACK | no-answer (`ring_timeout`) |
+| 37920 | 22:00 | Busy, again | 183 after 1.1 s, then nothing | CANCEL at 30 s; 200 + 487, ACK | no-answer (`ring_timeout`) |
+| 37921 | 22:04 | Switched off (airplane mode) | 183 (`P-Early-Media: sendonly`), then 480 after 15 s | ACK | no-answer (cause 19) |
+
+- **The network can't tell the unconnected cases apart.** Both 480s (rejected, switched off) carry
+  `Reason: Q.850;cause=31;text="Normal, unspecified"`, and a busy phone (call waiting on) only rings. No 486, 603 or
+  404 came back. So every unconnected call is no-answer, which campaigns retry. Telling them apart (Q.850 20
+  unreachable, 21 rejected, 17 busy, 1 invalid number) needs .230's carrier cause passed through unchanged, or reading
+  the network's announcement in the early media (discarded today). Left for later; the provider is another team.
+- **Hangups:** the caller's BYE (37917) ended the call at once: summary logged within 1 ms, Dograh run with its
+  recording 0.9 s later. The agent's BYE (37915, 37918) got 200.
+- **Sparse RTP:** 37917 and 37918 got 86 and 631 packets in 45 and 58 s: the far end sent audio only while the caller
+  spoke (37915 got a steady 50/s). The engine fills missing ticks with silence for the STT and VAD, so turns,
+  barge-in and the recording were unaffected. The tester heard every word; Sarvam turned one "बीजेपी" into "हाँ।"
+  (37918; it is in the recording, so an STT miss, not lost audio).
+- **Barge-in floor:** run 37915 (no floor) had 3 false stops, two from sound at −52 dBFS. Run 37918 at −45 had none
+  while the tester made background noise, and caught both real interruptions (−22.4, −25.8). Production has
+  `VAD_MIN_DBFS=-45` since 18:29 IST Dec 23 (`tools/vadlab/RESULTS.md`, "Real calls · Dec 23").
+- Not SIP: the workflow 27 LLM called the previous node's `move_to_main_agenda` after the transition (37917, 37918;
+  ignored with a WARN), and a bare "हाँ" said as acknowledgement is taken as the answer.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
