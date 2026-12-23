@@ -20,6 +20,41 @@ same audio. A stop with no Space held counts as false.
   4 of 24 (see "Sweep").
 - **Dec 17:** the server's `.env` has `BARGE_IN_MIN_SPEECH_MS=500` (the code default is 200). Earshot 1.2 needs the
   200 ms wait: at 500 ms it catches only 10/24. Set both together (see "Wait sweep · Dec 17").
+- **Dec 23:** add the floor `VAD_MIN_DBFS=-45` on phone lines (see "Real calls · Dec 23"). In production since 18:29
+  IST Dec 23 (systemd drop-in `vad-floor.conf`; `.env` doesn't set it).
+
+## Real calls · Dec 23 (direct SIP via voice_agent_230; Earshot 1.2 @ 0.65, 200 ms wait)
+
+Test engine on .88 (`TELEPHONY=sip`), same barge-in settings as production, tester on a mobile handset.
+
+Every pause logged in SigNoz over 30 days (`speech_db` = the loudest hop the model called speech; runs 37828–37830 on
+Dec 17 over ARI, 37915 and 37917 on Dec 23 over SIP, no floor):
+
+| Outcome | Count | `speech_db` |
+|---|---:|---|
+| Real interruption, confirmed | 15 | −7.3 to −27.0 (one at −72.2, below) |
+| False, quiet | 2 | **−51.8, −52.2** (agent silent 2.5 s and 4.2 s) |
+| False, loud | 1 | −28.6 (no words: a cough or a voice nearby) |
+| Held as acknowledgement | 1 | −20.1 |
+
+- The background sat at −65 to −70 dBFS on every call. The −72.2 confirmed one (run 37830) was a quiet trigger whose
+  pause the caller happened to talk into; with a floor, the caller's speech would have paused the agent by itself.
+- **Floor −45:** 7 dB above both quiet false stops and 18 dB below the quietest real interruption. The lab's −33 lost
+  real interruptions on the laptop mic, whose voices sit far lower than a handset's.
+- A level floor can't fix the −28.6 kind: loud non-speech is left to the 2 s false-interruption resume.
+
+Run 37918 (18:20 IST, 58 s), `VAD_MIN_DBFS=-45`. The tester made quiet background noise during the agent's turns and
+interrupted twice:
+
+| Time (IST) | What the caller said | `speech_db` | `background_db` | Result |
+|---|---|---|---|---|
+| 18:21:07 | "मैम बिजली, मैम" over the agent | −22.4 | −65.8 | confirmed, cut after 604 ms paused |
+| 18:21:17 | "बिल्कुल असंतुष्ट" over the agent | −25.8 | −67.1 | confirmed, cut after 1084 ms paused |
+
+- **0 false stops** (run 37915, no floor: 3), both real interruptions caught, and the tester heard no stray pauses.
+- Not VAD: the caller's "बीजेपी" is in the recording but Sarvam returned only "हाँ।" for it (STT, same on ARI).
+- The peer sent RTP only while the caller spoke on runs 37917–37918 (86 and 631 packets in 45 and 58 s); the engine
+  fills the gaps with silence for the STT and VAD, so the floor sees the same levels.
 
 ## Production check · Dec 17 (first call on Earshot 1.2 @ 0.65, 200 ms wait)
 Run 37828, 56 s, phone handset. The caller tried close to the mic, loud, and 1 m away.
