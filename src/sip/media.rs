@@ -154,16 +154,10 @@ impl Packetizer {
 
 /// Starts the call's two media tasks on `socket`. RTP goes to `remote` (the SDP's) until the first audio packet of the
 /// call's codec arrives, then to that packet's source (symmetric RTP); from then on only that source is heard, other
-/// sources are dropped (`vaani_rtp_dropped_total{why="source"}`). No packet from the peer for `dead_after` (0 = never)
-/// closes the media, as over AudioSocket.
-pub fn spawn(
-    call_id: String,
-    socket: UdpSocket,
-    remote: SocketAddr,
-    codec: Codec,
-    dead_after: Duration,
-    cancel: CancellationToken,
-) -> MediaIo {
+/// sources are dropped (`vaani_rtp_dropped_total{why="source"}`). No packets is no reason to end the media: a peer with
+/// silence suppression sends none while the caller is quiet. Whether the peer is still there is asked over SIP
+/// (`call::keepalive`), from the last frame `stats` saw.
+pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Codec, cancel: CancellationToken) -> MediaIo {
     let socket = Arc::new(socket);
     let remote = Arc::new(Mutex::new(remote));
     let (in_tx, in_rx) = mpsc::channel::<Frame>(INBOUND_QUEUE);
@@ -171,17 +165,7 @@ pub fn spawn(
     let closed = CancellationToken::new();
     let stats = Arc::new(MediaStats::default());
 
-    tokio::spawn(read_loop(
-        call_id,
-        socket.clone(),
-        remote.clone(),
-        codec,
-        in_tx,
-        dead_after,
-        cancel.clone(),
-        closed.clone(),
-        stats.clone(),
-    ));
+    tokio::spawn(read_loop(call_id, socket.clone(), remote.clone(), codec, in_tx, cancel.clone(), closed.clone(), stats.clone()));
 
     let (closed_w, stats_w) = (closed.clone(), stats.clone());
     tokio::spawn(async move {
@@ -250,7 +234,6 @@ async fn read_loop(
     remote: Arc<Mutex<SocketAddr>>,
     codec: Codec,
     tx: mpsc::Sender<Frame>,
-    dead_after: Duration,
     cancel: CancellationToken,
     closed: CancellationToken,
     stats: Arc<MediaStats>,
@@ -259,18 +242,10 @@ async fn read_loop(
     let mut buf = [0u8; 2048];
     let mut latched: Option<SocketAddr> = None;
     let mut errors = ErrorBackoff::default();
-    let has_timeout = !dead_after.is_zero();
-    let deadline = time::sleep(dead_after);
-    tokio::pin!(deadline);
     loop {
         let (n, from) = tokio::select! {
             _ = cancel.cancelled() => break,
             _ = closed.cancelled() => break,
-            _ = &mut deadline, if has_timeout => {
-                metrics::MEDIA_WATCHDOG_TIMEOUTS.fetch_add(1, Relaxed);
-                tracing::warn!(call_id = %call_id, event = "media.dead", secs = dead_after.as_secs(), "no inbound RTP; ending call media");
-                break;
-            }
             r = socket.recv_from(&mut buf) => match r {
                 Ok(r) => {
                     errors.on_ok();
@@ -294,7 +269,7 @@ async fn read_loop(
         };
         match latched {
             // After the latch, only the peer's packets are the call's: anything else is neither heard nor counted as the
-            // media being alive.
+            // peer's audio (the keep-alive's clock).
             Some(src) if src != from => {
                 stats.rtp_dropped_source.fetch_add(1, Relaxed);
                 metrics::RTP_DROPPED[metrics::RTP_DROPPED_SOURCE].fetch_add(1, Relaxed);
@@ -311,10 +286,6 @@ async fn read_loop(
                 }
             }
             None => {}
-        }
-        // Only the peer's packets keep the media alive (before the latch there is no peer yet: nothing does).
-        if has_timeout && latched == Some(from) {
-            deadline.as_mut().reset(time::Instant::now() + dead_after);
         }
         dp.push(&buf[..n], &stats, &mut |f| {
             stats.caller_frame();
@@ -455,7 +426,7 @@ mod tests {
         let (ours, peer) = pair().await;
         let remote = peer.local_addr().unwrap();
         let our_addr = ours.local_addr().unwrap();
-        let mut io = spawn("t".into(), ours, remote, Codec::Pcmu, Duration::from_secs(5), CancellationToken::new());
+        let mut io = spawn("t".into(), ours, remote, Codec::Pcmu, CancellationToken::new());
         for i in 0..50u16 {
             let tone: Vec<u8> = (0..160)
                 .map(|n| {
@@ -494,7 +465,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, actual) = pair().await;
-        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, Duration::from_secs(5), CancellationToken::new());
+        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new());
         actual.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         let mut buf = [0u8; 2048];
         // the first packets may still go to the SDP's address; after the latch every one goes to the source
@@ -517,7 +488,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (peer, stray) = pair().await;
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, Duration::from_secs(5), CancellationToken::new());
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new());
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), io.inbound.recv()).await.expect("the peer's audio is heard");
         let before = metrics::RTP_DROPPED[metrics::RTP_DROPPED_SOURCE].load(Relaxed);
@@ -537,21 +508,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stray_packets_after_the_latch_dont_keep_the_media_alive() {
+    async fn stray_packets_after_the_latch_dont_count_as_the_peers_audio() {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (peer, stray) = pair().await;
-        let io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, Duration::from_millis(300), CancellationToken::new());
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new());
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), io.inbound.recv()).await.expect("the peer's audio is heard");
         // The peer goes quiet; something else keeps sending well-formed audio to our port.
-        for seq in 2..50 {
-            if io.closed.is_cancelled() {
-                return;
-            }
+        for seq in 2..20 {
             stray.send_to(&rtp(0, seq, &[0xff; 160]), our_addr).await.unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("stray packets kept the media alive ~1 s past the 300 ms dead timeout");
+        poll_until("the strays read", || io.stats.rtp_dropped_source.load(Relaxed) == 18).await;
+        let gap = io.stats.caller_audio().end_gap_ms;
+        assert!(gap >= 300, "stray packets counted as the peer's audio ({gap} ms since): the keep-alive would never ask");
+        assert!(!io.closed.is_cancelled(), "a quiet peer is no reason to end the media");
+        io.closed.cancel();
     }
 
     #[test]
@@ -571,7 +544,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, stray) = pair().await;
-        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, Duration::from_secs(5), CancellationToken::new());
+        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new());
         // An RTCP sender report (PT 200) and a telephone-event from elsewhere: neither moves our RTP.
         let mut rtcp = rtp(200, 1, &[0; 16]);
         rtcp[1] = 200;
@@ -584,15 +557,5 @@ mod tests {
         }
         assert!(stray.try_recv_from(&mut buf).is_err(), "latched to a non-audio packet");
         io.closed.cancel();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn no_rtp_for_the_dead_timeout_closes_the_call() {
-        let (ours, peer) = pair().await;
-        let io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, Duration::from_secs(30), CancellationToken::new());
-        tokio::time::sleep(Duration::from_secs(29)).await;
-        assert!(!io.closed.is_cancelled());
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(io.closed.is_cancelled());
     }
 }

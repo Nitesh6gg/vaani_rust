@@ -46,6 +46,9 @@ struct State {
     byes: usize,
     /// BYEs are counted but never answered (a peer that lost them).
     ignore_byes: bool,
+    /// In-dialog OPTIONS received, and the answer each gets: `None` never answers (a peer that is gone).
+    options: usize,
+    options_reply: Option<u16>,
     /// The body of the last 2xx to an in-dialog request we sent (the engine's SDP answer, or nothing).
     last_answer: String,
     cancels: usize,
@@ -118,7 +121,7 @@ impl TestPeer {
             rtp_addr: rtp.local_addr().unwrap(),
             sip,
             rtp,
-            state: Arc::new(Mutex::new(State { cseq: 100, ..Default::default() })),
+            state: Arc::new(Mutex::new(State { cseq: 100, options_reply: Some(200), ..Default::default() })),
         };
         let (rtp, state) = (peer.rtp.clone(), peer.state.clone());
         tokio::spawn(async move {
@@ -162,6 +165,13 @@ impl TestPeer {
     }
     pub fn byes_received(&self) -> usize {
         self.state.lock().unwrap().byes
+    }
+    /// How the peer answers our in-dialog OPTIONS from now on (200 by default; `None`: never).
+    pub fn options_reply(&self, code: Option<u16>) {
+        self.state.lock().unwrap().options_reply = code;
+    }
+    pub fn options_received(&self) -> usize {
+        self.state.lock().unwrap().options
     }
     pub fn cancels(&self) -> usize {
         self.state.lock().unwrap().cancels
@@ -312,8 +322,18 @@ impl Handle {
                 self.send(&self.response(&msg, 200, &leg.tag, false), from).await;
                 self.send(&self.response(&leg.raw, code, &leg.tag, code == 200), leg.from).await;
             }
+            "OPTIONS" => {
+                let reply = {
+                    let mut st = self.state.lock().unwrap();
+                    st.options += 1;
+                    st.options_reply
+                };
+                let Some(code) = reply else { return };
+                let tag = self.tag_of(&call_id);
+                self.send(&self.response(&msg, code, &tag, false), from).await;
+            }
             _ => {
-                // In-dialog INVITE/UPDATE/OPTIONS from our side, if any: 200.
+                // In-dialog INVITE/UPDATE from our side, if any: 200.
                 let tag = self.tag_of(&call_id);
                 self.send(&self.response(&msg, 200, &tag, false), from).await;
             }

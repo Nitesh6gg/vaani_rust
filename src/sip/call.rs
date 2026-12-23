@@ -193,9 +193,13 @@ impl Shared {
             }
         };
 
-        let media = media::spawn(id.clone(), socket, remote, codec, self.cfg.media_dead_timeout, cancel.child_token());
+        let media = media::spawn(id.clone(), socket, remote, codec, cancel.child_token());
         tracing::info!(call_id = %id, component = "media", event = "media.started", remote = %remote, codec = ?codec, "RTP media running");
         let stats = media.stats.clone();
+        if self.cfg.media_dead_timeout > Duration::ZERO {
+            let quiet = self.cfg.media_dead_timeout;
+            self.tracker.spawn(keepalive(id.clone(), live.dialog.clone(), stats.clone(), quiet, cancel.clone()));
+        }
 
         let (d, c, b, hang_id) = (live.dialog.clone(), cancel.clone(), live.bye.clone(), id.clone());
         let hangup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -276,6 +280,53 @@ async fn serve_dialog(
                 let _ = h.reply(StatusCode::NotImplemented).await;
             }
             _ => {}
+        }
+    }
+}
+
+/// How long the peer gets to answer the keep-alive's OPTIONS (over UDP it is resent meanwhile, from 0.5 s).
+const KEEPALIVE_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(8) };
+
+/// Whether the peer still has the call, asked only when it has sent no RTP for `quiet` (MEDIA_DEAD_TIMEOUT_SECONDS): an
+/// in-dialog OPTIONS, again every `quiet` while it stays quiet. A peer with silence suppression sends no RTP while the
+/// caller is quiet (.230 did, Dec 23), so no RTP alone never ends a call: any answer but 481/408 is a yes and the call goes
+/// on (its silence is the agent's to handle). No answer, 481 or 408: the peer is gone, and the call ends.
+async fn keepalive(
+    id: String,
+    dialog: InviteDialog,
+    stats: Arc<crate::media::call::MediaStats>,
+    quiet: Duration,
+    cancel: CancellationToken,
+) {
+    use rsipstack::sip::{Method, StatusCode};
+    loop {
+        let since = Duration::from_millis(stats.caller_audio().end_gap_ms);
+        let wait = quiet.saturating_sub(since);
+        if !wait.is_zero() {
+            tokio::select! { _ = cancel.cancelled() => return, _ = tokio::time::sleep(wait) => continue }
+        }
+        let answer = tokio::select! {
+            _ = cancel.cancelled() => return,
+            r = tokio::time::timeout(KEEPALIVE_WAIT, dialog.request(Method::Options, None, None)) => r,
+        };
+        let code = match answer {
+            Ok(Ok(Some(r))) => Some(r.status_code),
+            _ => None,
+        };
+        match code {
+            Some(c) if !matches!(c, StatusCode::CallTransactionDoesNotExist | StatusCode::RequestTimeout) => {
+                tracing::debug!(call_id = %id, component = "sip", event = "sip.keepalive", quiet_ms = since.as_millis() as u64,
+                    answer = c.code(), "no RTP, but the peer still has the call");
+                tokio::select! { _ = cancel.cancelled() => return, _ = tokio::time::sleep(quiet) => {} }
+            }
+            _ => {
+                let answer = code.map_or_else(|| "none".to_string(), |c| c.code().to_string());
+                tracing::warn!(call_id = %id, component = "sip", event = "sip.peer_gone", quiet_ms = since.as_millis() as u64, answer,
+                    "no RTP and the peer no longer answers for the call; ending it");
+                metrics::MEDIA_WATCHDOG_TIMEOUTS.fetch_add(1, Relaxed);
+                cancel.cancel();
+                return;
+            }
         }
     }
 }

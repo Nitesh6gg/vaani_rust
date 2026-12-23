@@ -791,4 +791,54 @@ mod tests {
         assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
         assert_eq!(a.r.outcome().await, Outcome::connected());
     }
+
+    /// A peer that sends no RTP while the caller is quiet (silence suppression, as .230 does) but answers our OPTIONS
+    /// keeps its call: no packets for MEDIA_DEAD_TIMEOUT_SECONDS only asks the peer, it never hangs up by itself.
+    #[tokio::test]
+    async fn a_quiet_peer_that_answers_options_keeps_its_call() {
+        let Some(mut a) = answered_with("t_sip_quiet_alive", ANSWER, 10, "{}", |c| c.media_dead_timeout = Duration::from_millis(500)).await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        logs::wait_for(&id, "sip.answered").await;
+        poll_until("three OPTIONS", || a.r.peer.options_received() >= 3).await;
+        assert!(a.r.outcomes.try_recv().is_err(), "the call ended while the peer was answering");
+        assert_eq!(a.r.peer.byes_received(), 0);
+        assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
+        assert_eq!(a.r.outcome().await, Outcome::connected());
+    }
+
+    /// A peer that stops answering (crashed, cut off) is gone: its call ends after one unanswered OPTIONS.
+    #[tokio::test]
+    async fn a_quiet_peer_that_never_answers_options_is_hung_up() {
+        let Some(mut a) = answered_with("t_sip_quiet_gone", ANSWER, 10, "{}", |c| c.media_dead_timeout = Duration::from_millis(500)).await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        a.r.peer.options_reply(None);
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        logs::wait_for(&id, "sip.answered").await;
+        let o = tokio::time::timeout(Duration::from_secs(10), a.r.outcomes.recv()).await.expect("the call never ended").unwrap();
+        assert_eq!(o, Outcome::connected());
+        // rsipstack's own 408 when its retransmissions went unanswered, or ours ("none") when the wait ran out first.
+        let answer = logs::wait_for(&id, "sip.peer_gone").await["answer"].clone();
+        assert!(answer == "408" || answer == "none", "{answer}");
+        a.wait_completed().await;
+    }
+
+    /// 481 to our OPTIONS: the peer no longer has the call (it lost our dialog). Ends at once.
+    #[tokio::test]
+    async fn a_481_to_our_options_ends_the_call() {
+        let Some(mut a) = answered_with("t_sip_quiet_481", ANSWER, 10, "{}", |c| c.media_dead_timeout = Duration::from_millis(500)).await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        a.r.peer.options_reply(Some(481));
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        logs::wait_for(&id, "sip.answered").await;
+        let o = tokio::time::timeout(Duration::from_secs(5), a.r.outcomes.recv()).await.expect("the call never ended").unwrap();
+        assert_eq!(o, Outcome::connected());
+        assert_eq!(logs::wait_for(&id, "sip.peer_gone").await["answer"], "481");
+    }
 }

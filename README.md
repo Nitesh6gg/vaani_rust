@@ -83,7 +83,7 @@ Same names as the Go server.
 | `VAD_MIN_SNR_DB` | unset (off) | barge-in speech must be this many dB above the line's background (learned per call) |
 | `VAD_MIN_DBFS` | unset (off) | barge-in speech must be at least this loud |
 | `MAX_CALL_DURATION_SECONDS` | `0` | backstop; 0 = off |
-| `MEDIA_DEAD_TIMEOUT_SECONDS` | `30` | no inbound audio at all |
+| `MEDIA_DEAD_TIMEOUT_SECONDS` | `30` | ARI: no inbound audio at all ends the call. SIP: no RTP for this long sends the peer an in-dialog OPTIONS (again every interval while quiet); only no answer, 481 or 408 ends the call (`sip.peer_gone`), since peers with silence suppression send no RTP while the caller is quiet |
 | `STT_FLUSH_AFTER_MS` | `400` | ask Sarvam to finalize once the VAD heard this much quiet after the caller (0 = off); replies ~0.2-0.3s sooner |
 | `STT_SPEECH_ONLY` `STT_PREROLL_MS` `STT_HANGOVER_MS` `STT_GATE_RMS_FLOOR` | `0` `1000` `700` `400` | send the STT only the caller's speech (Sarvam bills audio sent; ~half the cost); hangover must exceed the flush wait |
 | `LLM_RETRIES` `LLM_RETRY_MAX_WAIT_MS` `LLM_MAX_FAILED_TURNS` `LLM_FALLBACK_TEXT` | `2` `2000` `3` `` | |
