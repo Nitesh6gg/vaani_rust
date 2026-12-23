@@ -344,6 +344,11 @@ struct Agent {
     prev_speech_end_at: Option<Instant>,
     agent_quiet_since: Instant,
 
+    // what the caller was sent: characters given to the TTS this turn, and audible frames that left this turn and in all
+    turn_tts_chars: u64,
+    turn_audible: u32,
+    audible_total: u32,
+
     // dead air: whether one audible frame has come from the caller, and whether its clock was started
     caller_heard: bool,
     dead_air_armed: bool,
@@ -434,6 +439,9 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
         speech_end_at: None,
         prev_speech_end_at: None,
         agent_quiet_since: now,
+        turn_tts_chars: 0,
+        turn_audible: 0,
+        audible_total: 0,
         caller_heard: false,
         dead_air_armed: false,
         idle_task: None,
@@ -486,10 +494,12 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
                 }
                 let out = a.process_frame(&pcm);
                 a.recorder.frame(&pcm, out.as_ref());
-                if let Some(out) = out
-                    && media.outbound.try_send(out).is_err()
-                {
-                    metrics::MEDIA_QUEUE_DROPPED.fetch_add(1, Relaxed); // queue full: dropped, never blocks the tick
+                if let Some(out) = out {
+                    if media.outbound.try_send(out).is_ok() {
+                        a.sent(&out);
+                    } else {
+                        metrics::MEDIA_QUEUE_DROPPED.fetch_add(1, Relaxed); // queue full: dropped, never blocks the tick
+                    }
                 }
             }
             Some(ev) = stt_events.recv() => a.on_stt(ev),
@@ -695,6 +705,14 @@ impl Agent {
         }
     }
 
+    /// A frame of ours left for the caller.
+    fn sent(&mut self, pcm: &Frame) {
+        if crate::media::rms(pcm) >= AUDIBLE_RMS {
+            self.turn_audible += 1;
+            self.audible_total += 1;
+        }
+    }
+
     fn process_hold_frame(&mut self) -> Option<Frame> {
         if let Some(f) = self.out_q.pop_front() {
             self.playing_req = f.req;
@@ -872,7 +890,10 @@ impl Agent {
                 let key = self.llm_usage_key.clone();
                 self.log.llm_used(&key, u);
             }
-            Event::TtsChars(n) => self.log.tts_chars += n,
+            Event::TtsChars(n) => {
+                self.log.tts_chars += n;
+                self.turn_tts_chars += n;
+            }
             Event::LlmDone(e) => self.on_llm_done(e),
             Event::Resume(seq) => self.on_resume_check(seq),
             Event::Idle(seq) => self.on_idle(seq),
@@ -1165,6 +1186,7 @@ impl Agent {
 
     fn turn_ctx(&mut self, greeting: Option<Greeting>) -> TurnCtx {
         self.generation += 1;
+        (self.turn_tts_chars, self.turn_audible) = (0, 0);
         self.turn_started = Instant::now();
         self.start_turn_chunks();
         let cancel = self.cancel.child_token();
@@ -1350,6 +1372,14 @@ impl Agent {
         tracing::debug!(call_id = %self.id, event = "agent.turn.completed", generation = self.generation,
             total_latency_ms = self.turn_started.elapsed().as_millis() as u64, "turn complete");
         self.agent_quiet_since = Instant::now();
+        if self.turn_tts_chars > 0 && self.turn_audible == 0 {
+            // E1: text went to the TTS, the reply ran to its end, and not one audible frame left: whatever the line does,
+            // the caller heard nothing of this reply, and the fault is on our side (a TTS that returned nothing or
+            // silence, audio lost on its way out).
+            tracing::error!(call_id = %self.id, event = "agent.audio_missing", generation = self.generation,
+                tts_chars = self.turn_tts_chars, "the reply ended without one audible frame sent to the caller");
+            self.agent_error("audio_missing");
+        }
         self.record_reply(false);
         self.tts_buf.clear();
 
@@ -1420,7 +1450,7 @@ impl Agent {
             self.log.agent_said(&spoken, Some(self.turn_started));
         }
         tracing::info!(call_id = %self.id, event = "turn.agent", turn = self.turn, node = %self.node().name,
-            generation = self.generation, cut, text = %spoken, recordings = ?recordings,
+            generation = self.generation, cut, text = %spoken, recordings = ?recordings, audible_ms = self.turn_audible * 20,
             llm_ttft_ms = self.turn_ttft.map(|d| d.as_millis() as u64),
             tts_ttfa_ms = self.turn_ttfa.map(|d| d.as_millis() as u64), "agent turn");
     }

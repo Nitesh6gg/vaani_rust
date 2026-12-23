@@ -197,6 +197,7 @@ async fn llm_opening_is_spoken_in_full_then_agent_listens() {
     let (mut s, fin) = r.done.await.unwrap();
     fin.finish(&mut s).await;
     assert_eq!(s.user_turns, 1);
+    assert_eq!(s.errors.get("audio_missing"), None, "every reply was heard: {:?}", s.errors);
 }
 
 #[tokio::test]
@@ -987,4 +988,19 @@ async fn a_quiet_caller_on_a_live_line_gets_the_idle_prompts_not_dead_air() {
     r.cancel.cancel();
     let (s, _) = r.done.await.unwrap();
     assert_eq!(s.end_reason, Some(super::calllog::CALLER_SILENT));
+}
+
+/// E1: a reply that played to its end but sent the caller no sound (the TTS returned nothing, or silence) is our own
+/// fault, never the line's: it is counted as an error of the call (`audio_missing`), and logged.
+#[tokio::test]
+async fn a_reply_that_sent_no_sound_is_counted_as_audio_missing() {
+    let mut r = rig(0, true, "Hello caller.").await; // the TTS answers every text with no audio
+    assert!(drain_until(&mut r, Duration::from_secs(3), |r| r.llm_reqs.lock().unwrap().len() == 1).await);
+    // The caller speaks and gets a turn: the first reply had ended (a transcript during it would be ignored).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"hello?"}}"#.into()).unwrap();
+    assert!(drain_until(&mut r, Duration::from_secs(3), |r| r.llm_reqs.lock().unwrap().len() == 2).await, "the caller's turn");
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert!(s.errors.get("audio_missing").is_some_and(|n| *n >= 1), "{:?}", s.errors);
 }
