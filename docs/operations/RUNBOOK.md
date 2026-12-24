@@ -1,7 +1,7 @@
 # Runbook: running the Rust engine
 
 Everything here is read from the code and the existing docs; "not built" marks what an operator might expect and does not
-exist yet. Settings are in the `README.md` environment table, measured numbers in `BENCHMARK.md`.
+exist yet. Settings are in the `README.md` environment table, measured numbers in `docs/performance/BENCHMARK.md`.
 
 ## Start, health, stop
 
@@ -83,7 +83,7 @@ story of one call.
 - **Callers say the agent does not hear them:** in `call.summary`, compare `packets_in` with `packets_out` (both count the
   same connection; the agent sends every 20 ms). `packets_in` far below `packets_out` means caller audio did not reach the
   engine. With `inbound_dropped` at 0 the loss is before the engine: check that call's channel in `sip show channelstats`
-  on Asterisk (`ASTERISK.md` section 6). Nov 17: 8.4% of calls under half (`CAMPAIGN_26_REPORT.md`).
+  on Asterisk (`ASTERISK.md` section 6). Nov 17: 8.4% of calls under half (`docs/reports/CAMPAIGN_26_REPORT.md`).
   `call.summary` also says *how* the caller audio arrived: `caller_audio` is `none` (no frame ever: a silent caller, or audio
   that never came), `late_start` (the first frame after 2 s; see `first_caller_frame_ms`), `gaps` (a wait of 1 s or more inside
   the call; `max_caller_gap_ms`), `stopped` (nothing for the last 5 s; `caller_audio_end_gap_ms`) or `ok`. Count the calls by
@@ -102,7 +102,7 @@ story of one call.
   - **SIP: a quiet peer.** No RTP for `MEDIA_DEAD_TIMEOUT_SECONDS` sends an in-dialog OPTIONS; the call ends only when the peer
     stops answering for it (`sip.peer_gone`, `answer` none/408/481). `sip.keepalive` (debug) is a quiet peer that answered.
 - **Long silences after a pause:** a `false interruption; resuming the reply` line with `paused_ms` near 10000 is a pause on
-  line noise that ran to the 10 s cap (`TECH_DEBT.md` #23).
+  line noise that ran to the 10 s cap (`docs/architecture/TECH_DEBT.md` #23).
 - **Asterisk looks busy:** read per-thread CPU, not the `htop` process row (which sums all threads); the monitor script
   and what to read in it are in `ASTERISK.md` section 6.
 
@@ -192,7 +192,7 @@ as `caller_number`, and the call is saved in Dograh as an inbound run.
 
 ### Before the first SIP campaign: the real-calls checklist
 
-Tick these on .88, in order; write what you measured in `BENCHMARK.md` ("Direct SIP calls").
+Tick these on .88, in order; write what you measured in `docs/performance/BENCHMARK.md` ("Direct SIP calls").
 - [ ] Both peers allow 192.168.26.88 for SIP and RTP; heplify on .88 shows our SIP in Homer. Dec 23: voice_agent_230
   does (a call connected, run 37915); server225 answers 603 Declined (Dec 22).
 - [ ] 10–20 test calls to voice_agent_230 (`OUTBOUND_TEST_CALL`), then to server225: the INVITEs in Homer match
@@ -206,7 +206,7 @@ Tick these on .88, in order; write what you measured in `BENCHMARK.md` ("Direct 
 - [ ] One small campaign with `TELEPHONY=sip`: its statuses (busy / no-answer / rejected / failed), pause lengths and
   CPU next to an ARI campaign's.
 
-## Known limits (see `TECH_DEBT.md`, `SYSTEM_DESIGN.md`)
+## Known limits (see `docs/architecture/TECH_DEBT.md`, `docs/architecture/SYSTEM_DESIGN.md`)
 
 - No drain mode; a stop drops live calls.
 - Not safe to run several engines against the same campaigns yet: the startup recovery and the capacity counter assume one

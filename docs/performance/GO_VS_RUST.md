@@ -1,7 +1,7 @@
 # Go vs Rust: resource use, scalability and readiness
 
 Report date: Nov 10, 2026. Sources: SigNoz (`service.name = 'vaani-engine'` for Go, `'vaani-engine-rust'` for
-Rust), the Go repo's `docs/BENCHMARK.md` and this repo's `docs/BENCHMARK.md`. Every number in the measured tables
+Rust), the Go repo's `docs/BENCHMARK.md` and this repo's `docs/performance/BENCHMARK.md`. Every number in the measured tables
 comes from a real run; extrapolations are marked as such.
 
 ## Summary
@@ -14,7 +14,7 @@ comes from a real run; extrapolations are marked as such.
 - **Neither engine is the limit today.** At 141 talking calls Go used 26% of the box. The limits measured so far are
   the SIP trunk (cause-34 rejects) and, on Nov 15, the LLM's rate limit (HTTP 429). Asterisk was first read as a
   saturated single thread (96%); that was corrected on Nov 15, because the `htop` row was the whole process, and at
-  ~650 channels its busiest thread was at 2.6% (`ASTERISK.md`). Switching engines does not raise the number of calls
+  ~650 channels its busiest thread was at 2.6% (`docs/operations/ASTERISK.md`). Switching engines does not raise the number of calls
   the system can carry until the trunk and the LLM quota are raised.
 - **Recommendation:** keep Go in production for now and make Rust the target. Switch after one sustained
   head-to-head test (≥150 talking calls, ≥10 minutes) where Rust stays error-free, and after QA analysis is ported.
@@ -89,7 +89,7 @@ Rust's advantage grows with load: no GC pauses that grow with the heap, and a fi
 whole system's ceiling is set elsewhere today:
 
 - **Asterisk** (separate 4-core box): the process row at 96% of a core during a campaign, total CPU 27%. *Corrected
-  Nov 15: this was the whole process, not one thread (`ASTERISK.md`).*
+  Nov 15: this was the whole process, not one thread (`docs/operations/ASTERISK.md`).*
 - **SIP trunk**: 54 cause-34 ("no circuit/channel available") rejects in a 385-dial burst on Nov 9.
 - **Sarvam STT**: 113 STT errors at 120–140 talking calls on Nov 9 (Go); cause unconfirmed.
 
@@ -126,7 +126,7 @@ failure counts are not comparable; its CPU and load are.
 | Agent errors | 113 (all STT, at 120–140 talking) | 0 |
 | LLM first token p95 | 512 ms | 1,186 ms |
 | Trunk "no circuit" (cause 34) | not seen that run (54 on Nov 9 19:18) | 0 |
-| Asterisk process (the `htop` row, not one thread: `ASTERISK.md`) | 96% of a core | 74–86% of a core |
+| Asterisk process (the `htop` row, not one thread: `docs/operations/ASTERISK.md`) | 96% of a core | 74–86% of a core |
 
 What this adds to the comparison:
 - **The 3× CPU gap holds on real traffic at ~150 calls**, not only in the 55-call burst.
@@ -136,7 +136,7 @@ What this adds to the comparison:
 - Latency p95 was worse on Rust's run (LLM 1.2 s, TTS 2.6 s); at 6% CPU the engine is unlikely to be the cause, so
   provider latency under load is the first suspect.
 - At ~150 talking, Asterisk used about half to one core of four with either engine. It was first read as "the main
-  thread is closest to its limit"; that was corrected on Nov 15 (no thread was saturated, `ASTERISK.md`).
+  thread is closest to its limit"; that was corrected on Nov 15 (no thread was saturated, `docs/operations/ASTERISK.md`).
 
 **Update, Nov 15 (Rust only, campaign 25 again, ~153 talking, 1,245 answered).** CPU per talking call was **0.0104 core**
 (Nov 11: 0.0101), so the 3x gap to Go's 0.031 holds on a second real run. New this time: the LLM answered HTTP 429 on

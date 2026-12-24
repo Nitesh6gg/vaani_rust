@@ -29,7 +29,7 @@ The same names, labels and histogram buckets the Go engine exports, so one set o
 | `vaani_post_call_running`, `vaani_post_call_waiting` | ended calls writing their Dograh record (`POST_CALL_WORKERS` at most), and waiting for a worker. Waiting that keeps growing means MinIO or Postgres is slower than calls end: recordings pile up in memory |
 | `vaani_db_pool_in_use`, `vaani_db_pool_waiting`, `vaani_db_pool_max`, `vaani_db_pool_timeouts_total` | the Dograh Postgres pool: connections in use, callers waiting, its size, callers that gave up waiting. Waiting above 0 for more than a moment means the pool is too small or something holds connections |
 | `vaani_cpu_load_ratio`, `vaani_overloaded`, `vaani_calls_rejected_total{reason,direction}`, `vaani_calls_setup_timeout_total`, `vaani_orphan_channels_hung_up_total` | CPU guard and call-setup safety nets |
-| `vaani_campaign_*` | outbound campaigns (see `OUTBOUND.md`) |
+| `vaani_campaign_*` | outbound campaigns (see `docs/architecture/OUTBOUND.md`) |
 
 Differences to keep in mind when comparing:
 - `vaani_media_watchdog_timeouts_total` counts the event of a call's media ending after `MEDIA_DEAD_TIMEOUT_SECONDS`
@@ -162,13 +162,13 @@ metrics scraped every 10 s. Release build.
   out (`campaign.release_failed`, `campaign.breaker_failed`, `campaign.limit_failed`). An unreleased slot holds one
   of the 400 until its stale timeout expires, so the effective cap was a little lower. Three bursts (17:41:10,
   17:44:15-20, 17:45:25-30 IST), each with a dip in the dial rate and in caller transcripts. The Go engine logged
-  none, but go-redis waits 5 s and retries 3 times, which hides a short stall; see `CAMPAIGN_25_REPORT.md`.
+  none, but go-redis waits 5 s and retries 3 times, which hides a short stall; see `docs/reports/CAMPAIGN_25_REPORT.md`.
 - 4 setup failures: 3 `bind media port …: Address already in use` (a port handed out again while still in use) and
   1 externalMedia 500 from Asterisk.
 - Asterisk (separate 4-core box, `htop` during the run): its process row at 74–86% of one core, the box at
   19–26%. **Corrected Nov 15:** this was first read as "the main thread, close to its limit". The row was the whole
   process summed over its threads (the first thread's own counter shows 0.8 CPU-seconds in 17 weeks), so no thread was
-  saturated. See `ASTERISK.md`.
+  saturated. See `docs/operations/ASTERISK.md`.
 - STT audio sent: 20,672 s for 34,807 s of calls (59%).
 
 **Nov 15, 2026 — campaign 25 again (`test_R_4K`), second sustained real campaign on Rust, ~150 talking**
@@ -177,7 +177,7 @@ metrics scraped every 10 s. Release build.
   15:43 IST (10:13 UTC) onward; the campaign was started by hand, and an Asterisk monitor and SigNoz were read during
   it. Org limits were not re-checked in this run (they were 400 concurrent / 35 per second on Nov 11). This was not a
   clean end-to-end figure set: the run was read while it was still ramping, and the monitor script stopped at 15:40
-  (before the campaign), so the Asterisk numbers are 10-second hand samples (`ASTERISK.md`).
+  (before the campaign), so the Asterisk numbers are 10-second hand samples (`docs/operations/ASTERISK.md`).
 - Outcomes (`vaani_campaign_outcomes_total`, 2,697 resolved): **1,245 connected (46%)**, 1,016 no-answer, 421
   rejected, 10 failed, 5 busy. `call.summary` count 1,245 = connected. Average call **18.2 s** (22,692 s / 1,245).
 - **CPU: 235.7 CPU-s for 22,692 talk-s = 0.0104 core per talking call**, the same as Nov 11 (0.0101). Peak RSS 674 MB.
@@ -200,10 +200,10 @@ metrics scraped every 10 s. Release build.
   "Rate limit exceeded" from Sarvam through Bifrost, on the key named `sarvam_test_key` (`sarvam-105b-conversations`).
 - **Redis still stalls in bursts**, with the pool of 4 and the 5 s timeout in place: 103 `campaign.redis_slow` logs, the
   slowest 1,813 ms (slot release), 1,285 ms (rate limiter), 1,240 ms (slot limiter), concentrated at 15:44-15:45 IST as
-  the dial burst began. Redis runs in Docker on the shared `master` box; the cause is not found (`TECH_DEBT.md` #15).
+  the dial burst began. Redis runs in Docker on the shared `master` box; the cause is not found (`docs/architecture/TECH_DEBT.md` #15).
 - Caller audio: **11,850 frames dropped** (1.0% of the ~1.13 M frames in 22,692 s) and **137,048 heard late** (12%: kept,
   not lost, thanks to the late-frame path). Nov 11 dropped 0.9% (that report had no late count). Which calls lost
-  frames was not looked at yet (`TECH_DEBT.md` #18).
+  frames was not looked at yet (`docs/architecture/TECH_DEBT.md` #18).
 - Database pool: at most 4.8 connections in use of 80. Post-call backlog: up to ~23 jobs waiting (1-min average).
   ARI event queue in the engine: at most 5.5.
 - 36 `tts.clip_missing` (the recording `34bk399q` still missing), 17 `channel.orphan` warnings, 1 `tts.error`.
@@ -214,7 +214,7 @@ metrics scraped every 10 s. Release build.
 - **What it does not show:** the Asterisk limit (the run stayed at about 150 talking), a steady-state CPU figure (it
   was read mid-ramp), or why Redis stalls.
 
-**Nov 17, 2026 — campaign 26 resumed, first run with the engine next to Asterisk** (full report: `CAMPAIGN_26_REPORT.md`)
+**Nov 17, 2026 — campaign 26 resumed, first run with the engine next to Asterisk** (full report: `docs/reports/CAMPAIGN_26_REPORT.md`)
 
 - **Box changed:** 192.168.26.88 (32 cores, 62 GB, Docker), on Asterisk's and the data server's network (0.5 ms), instead of
   192.168.36.19 at the other site (18.5 ms through firewalls). Same media code as Nov 15 (only `e7a29a2`, barge-in, since).
@@ -227,11 +227,11 @@ metrics scraped every 10 s. Release build.
 - **Media:** caller frames dropped **1** (Nov 15: 11,850), late 162,668 (9.4%, heard), agent frames dropped 0, pacer
   p99 ≤ 0.5 ms, 2 `media.dead`. Asterisk: **0** AudioSocket poll timeouts (Nov 15: 241). Dialer: **0** `redis_slow` (Nov 15: 103).
 - **Caller audio missing** in 121 calls (8.4%) under half, 35 (2.4%) under a tenth: trunk or Asterisk, not the engine
-  (`TECH_DEBT.md` #22).
+  (`docs/architecture/TECH_DEBT.md` #22).
 - **Latency** (histograms): STT endpoint p50 86 / p95 171 ms; LLM first token 288 / 905 ms; TTS first audio 397 / 1,085 ms
   (Nov 15 TTS p95 1,951). Per-call reply p95 (p95 across calls) 2.1 s.
 - LLM: 2,460 HTTP 429 attempts, 321 failed turns, 320 fallback lines (209 calls). 87 `tts.clip_missing`.
-- Interruptions: 1,023 pauses, 677 confirmed (66%); 157 resumed on noise with p90 **10 s** of silence (`TECH_DEBT.md` #23).
+- Interruptions: 1,023 pauses, 677 confirmed (66%); 157 resumed on noise with p90 **10 s** of silence (`docs/architecture/TECH_DEBT.md` #23).
 - Asterisk peak 1.03 of 4 cores busy; data server 0.85 of 8.
 
 **Dec 1, 2026 — campaign 26 resumed, a 30-second burst over two trunks**
@@ -503,7 +503,7 @@ script mapped `-min_rtp_port X` to `-mp X` and dropped `-max_rtp_port`. Built fr
   the sandbox: `late_ticks_over_5ms=0 of 150200`).
 - **Worker threads, what to do:** `TOKIO_WORKER_THREADS` already works for the engine (tokio reads it; no code). Don't
   hard-cap it in `main`: the right number depends on the box and on the real agent's load (STT/TTS WebSockets, LLM
-  streams, VAD), which this echo bench doesn't have. Run `loadgen` (`docs/LOADTEST.md`) on .88 at the target call count
+  streams, VAD), which this echo bench doesn't have. Run `loadgen` (`docs/performance/LOADTEST.md`) on .88 at the target call count
   with 32, 16 and 8 workers; if a smaller count holds the same calls with no late ticks and lower CPU, set it in the
   service's environment. Not measured yet.
 - **First real test call** (org 7 / workflow 27, caller ID 7317185739 → server225, 17:55:12 IST, Call-ID

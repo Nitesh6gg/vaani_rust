@@ -48,7 +48,7 @@
 | `src/sip/dial.rs` | `SipPlacer`: the call from dial to teardown |
 | `src/sip/testpeer.rs` (`#[cfg(test)]`) | scripted mock peer on rsipstack |
 | `src/callagent.rs` | + `PostCall` and `CallEnd` moved from `src/ari/manager.rs` |
-| `src/config.rs`, `src/main.rs`, `README.md`, `docs/RUNBOOK.md`, `docs/BENCHMARK.md` | settings, wiring, docs |
+| `src/config.rs`, `src/main.rs`, `README.md`, `docs/operations/RUNBOOK.md`, `docs/performance/BENCHMARK.md` | settings, wiring, docs |
 
 ---
 
@@ -287,12 +287,12 @@
 
 ### Task 11: Wire `TELEPHONY=sip` (milestones 1–2 done)
 
-**Files:** Modify `src/main.rs`, `src/sip/mod.rs` (metrics and shutdown), `src/metrics.rs`, `README.md`, `docs/RUNBOOK.md`.
+**Files:** Modify `src/main.rs`, `src/sip/mod.rs` (metrics and shutdown), `src/metrics.rs`, `README.md`, `docs/operations/RUNBOOK.md`.
 
 **Interfaces — Consumes:** everything above.
 - `main.rs`: with `Telephony::Sip`, do not start `ari::run_events` or `ari::manager::Manager`; build `SipStack` + `SipPlacer` and pass the placer to `Runner::new` and `testcall::run` where the ARI manager is passed today. Shutdown: stop dialing, CANCEL ringing calls (each reports `failed`, as `hangup_ringing_outbound`), wait for live calls up to `SHUTDOWN_WAIT_SECONDS`, then the post-call pool.
 - Metrics (spec 5.7): `vaani_sip_invites_total{peer}`, `vaani_sip_responses_total{peer,code}`, `vaani_sip_rate_wait_seconds`, `vaani_rtp_dropped_total{why}` (`pt`, `malformed`); an `sip.dial` child span of the call span from INVITE to final response.
-- `README.md`: the settings table rows of spec 5.1. `RUNBOOK.md`: "Running Vaani's outbound over SIP" — the peers file, the allow-list, a HEP agent (heplify) on .88 pointing at Homer, how to switch back (`TELEPHONY=ari`).
+- `README.md`: the settings table rows of spec 5.1. `docs/operations/RUNBOOK.md`: "Running Vaani's outbound over SIP" — the peers file, the allow-list, a HEP agent (heplify) on .88 pointing at Homer, how to switch back (`TELEPHONY=ari`).
 
 - [ ] **Step 1:** Write the failing test `sip_mode_starts_without_asterisk` in `main.rs`' test module (or `sip/mod.rs`): with `TELEPHONY=sip`, a peers file and a TestPeer, `OUTBOUND_TEST_CALL` places one call through the SIP placer and the TestPeer receives an INVITE; no connection to an ARI URL is attempted (unset/unreachable `ARI_URL` doesn't matter).
 - [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** full `cargo test` PASS; `cargo fmt --check`; `cargo clippy --all-targets` clean; with `TELEPHONY` unset, every ARI test still passes.
@@ -300,19 +300,19 @@
 
 ### Task 12: Load and audio check (milestone 3)
 
-**Files:** Create `rnd/direct-sip/sipp/uas_pcmu.xml` (SIPp UAS: 100, 183 with SDP PCMU+101, 200, RTP stream of `speech.ulaw`, waits for BYE) and `src/sip/bench.rs` (`#[cfg(test)]`, `#[ignore]`); Modify `docs/BENCHMARK.md`.
+**Files:** Create `rnd/direct-sip/sipp/uas_pcmu.xml` (SIPp UAS: 100, 183 with SDP PCMU+101, 200, RTP stream of `speech.ulaw`, waits for BYE) and `src/sip/bench.rs` (`#[cfg(test)]`, `#[ignore]`); Modify `docs/performance/BENCHMARK.md`.
 
 - `bench_sip_calls` (`BENCH_CALLS=1000 cargo test --release bench_sip_calls -- --ignored --nocapture`): dials N calls through `SipPlacer` with the agent replaced by an echo of the newest frame (the R&D's per-call work) against SIPp UAS on loopback at 20 calls/s, measures process CPU and RSS over a 30 s steady window, prints `core_per_call`, dropped frames, late ticks, `rtp_dropped_total`.
-- Audio check: 20 Dec 11 recordings converted to µ-law and streamed by SIPp into a call through the SIP path with the real STT, and the same through Asterisk; transcripts side by side in `docs/BENCHMARK.md`.
+- Audio check: 20 Dec 11 recordings converted to µ-law and streamed by SIPp into a call through the SIP path with the real STT, and the same through Asterisk; transcripts side by side in `docs/performance/BENCHMARK.md`.
 
 - [ ] **Step 1:** Run `bench_sip_calls` at 200, 500, 1,000. *Pass:* ≤ 0.002 core per call at 1,000, 0 dropped frames, late ticks only if the box is saturated.
 - [ ] **Step 2:** If RustRTC's RTP path is in use and the profile (`perf record`) shows its per-frame `Bytes` above ~10% of the SIP media cost, open the "own RTP module" follow-up (spec milestone 5); otherwise note "not needed".
 - [ ] **Step 3:** Run the audio check. *Pass:* transcripts no worse than Asterisk's on the same recordings.
-- [ ] **Step 4:** Record both in `docs/BENCHMARK.md`; commit `SIP load and audio check`.
+- [ ] **Step 4:** Record both in `docs/performance/BENCHMARK.md`; commit `SIP load and audio check`.
 
 ### Task 13: Real calls (milestone 4, needs the allow-list)
 
-No code. A checklist in `docs/RUNBOOK.md` and the results in `docs/BENCHMARK.md`:
+No code. A checklist in `docs/operations/RUNBOOK.md` and the results in `docs/performance/BENCHMARK.md`:
 - [ ] The peers allow 192.168.26.88 for SIP and RTP; heplify on .88 shows our SIP in Homer.
 - [ ] 10–20 test calls to voice_agent_230 (`OUTBOUND_TEST_CALL`), then server225: INVITEs in Homer match the fixtures; audio both ways; the peer's BYE ends calls at once; Dograh records complete.
 - [ ] One small campaign with `TELEPHONY=sip`; its statuses, pause lengths and CPU next to an ARI campaign's.

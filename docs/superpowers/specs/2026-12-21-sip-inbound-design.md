@@ -156,7 +156,7 @@ with reasons `not_a_peer`, `cpu`, `answer_wait`, `setup_failed`, `no_codec`, `no
 
 ### 5.7 Docs
 
-`docs/RUNBOOK.md` SIP section: how to point a peer at the engine (FreeSWITCH gateway / Asterisk peer example, our IP and
+`docs/operations/RUNBOOK.md` SIP section: how to point a peer at the engine (FreeSWITCH gateway / Asterisk peer example, our IP and
 port, PCMU), the on/off rule, the refusal codes, and inbound steps on the real-calls checklist. README status line.
 
 ## 6. Tests (each fails if its behaviour breaks)

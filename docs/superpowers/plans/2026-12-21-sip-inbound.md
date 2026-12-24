@@ -252,7 +252,7 @@ These behaviours come from Task 1's shared code, so a test may pass on first run
 break the behaviour on purpose (as noted) and see it fail, then restore.
 
 **Files:**
-- Modify: `src/sip/answer.rs` (tests; shutdown of ringing calls if missing), `docs/RUNBOOK.md`, `README.md`
+- Modify: `src/sip/answer.rs` (tests; shutdown of ringing calls if missing), `docs/operations/RUNBOOK.md`, `README.md`
 
 **Interfaces:**
 - Consumes: everything above; `SipPlacer::shutdown`.
@@ -283,7 +283,7 @@ Run: `cargo test sip::answer 2>&1 | grep -E "test result|FAILED"`
 Expected: failures only where Task 3 left a gap (shutdown of ringing calls: implement — `stopping` cancelled while
 preparing → 503 `shutdown`); every mutation makes its test fail.
 
-- [ ] **Step 3: Docs.** `docs/RUNBOOK.md` SIP section: "Inbound calls" — on/off rule, pointing a peer at the engine
+- [ ] **Step 3: Docs.** `docs/operations/RUNBOOK.md` SIP section: "Inbound calls" — on/off rule, pointing a peer at the engine
   (a FreeSWITCH gateway and an Asterisk `sip.conf` peer example: our `SIP_PUBLIC_IP` and `SIP_BIND` port, PCMU/PCMA,
   no registration), the refusal table (code, reason, metric), the log events; add "inbound call from .230 and .225" to
   the real-calls checklist. `README.md`: status line for SIP inbound.

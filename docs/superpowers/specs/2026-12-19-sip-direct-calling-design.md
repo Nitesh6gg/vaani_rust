@@ -268,7 +268,7 @@ No setting is added until a peer can do it (a switch with one possible value is 
 2. **Outbound + statuses + fixtures + rate cap:** the dialer places calls over SIP; every outcome maps to its status
    once and its SIP result is kept (5.8); both golden INVITEs match; the cap holds. *Done:* those tests pass, plus the runner tests with the SIP placer.
 3. **Load + audio check:** 1,000 calls at ≤ 0.002 core per call for SIP + RTP; transcripts no worse than Asterisk's.
-   *Done:* numbers in `docs/BENCHMARK.md`.
+   *Done:* numbers in `docs/performance/BENCHMARK.md`.
 4. **Real calls:** voice_agent_230, then server225, then one campaign. *Done:* a campaign's numbers next to an ARI
    campaign's. Needs the allow-list.
 5. **Only if profiling at 3 or 4 shows RustRTC's per-frame `Bytes` matters:** our own RTP module behind `media.rs`.

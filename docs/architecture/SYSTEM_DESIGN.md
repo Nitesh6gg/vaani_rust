@@ -1,7 +1,7 @@
 # System design: 1,000+ concurrent talking calls (cells)
 
 Status: **proposal, nothing here is built** except what section 4 marks as existing. Estimates are labelled; measured
-figures come from `BENCHMARK.md` and `GO_VS_RUST.md`.
+figures come from `docs/performance/BENCHMARK.md` and `docs/performance/GO_VS_RUST.md`.
 
 ## 1. Requirements
 
@@ -17,7 +17,7 @@ figures come from `BENCHMARK.md` and `GO_VS_RUST.md`.
 
 **Constraints**
 - Asterisk **20.19** (not 22) with ARI and AudioSocket; its SIP trunks run on the deprecated `chan_sip`, PJSIP has no
-  endpoints (`ASTERISK.md`). Config stays in Dograh.
+  endpoints (`docs/operations/ASTERISK.md`). Config stays in Dograh.
 - SIP trunk of 40 cps and 1,000 channels *including ringing*.
 - LLM quota of 1,000 req/min. Sarvam stream limits are unknown.
 
@@ -25,10 +25,10 @@ figures come from `BENCHMARK.md` and `GO_VS_RUST.md`.
 
 | Fact | Value | Source |
 |---|---|---|
-| Engine CPU per call, mock providers | 0.0048 core | 1,000-call load test (`BENCHMARK.md`) |
+| Engine CPU per call, mock providers | 0.0048 core | 1,000-call load test (`docs/performance/BENCHMARK.md`) |
 | Engine CPU per call, real campaign | 0.0101 core | campaign 25 |
 | Engine memory | 2.7 MB/call (includes ~1.9 MB per call-minute of recording) | load test |
-| Asterisk (4 cores) | whole process 54-86% of one core (box 67% idle) at ~150 talking calls; busiest thread 2.6% at 652 channels. **Not** a single-thread ceiling (corrected Nov 15) | campaign 25, `ASTERISK.md` |
+| Asterisk (4 cores) | whole process 54-86% of one core (box 67% idle) at ~150 talking calls; busiest thread 2.6% at 652 channels. **Not** a single-thread ceiling (corrected Nov 15) | campaign 25, `docs/operations/ASTERISK.md` |
 | Trunk | 40 cps, 1,000 channels | deployment |
 | LLM | ~4,400 req/min needed at 1,000 calls vs 1,000 quota | earlier audit |
 
@@ -102,7 +102,7 @@ Missing for this to work end to end:
 - The 150-calls-per-Asterisk figure is where the campaigns stopped, **not a measured limit**: no thread was saturated at ~150 talking (652 channels). Measure Asterisk at 300+ talking before sizing cells by it.
 - The shared services (Redis, Postgres behind pgbouncer, MinIO, the Bifrost LLM gateway) run on one box (`master`). The
   Redis stalls of 1-2 s seen on Nov 15 came from the engine being at another site; with the engine on the same network
-  (Nov 17) there were none, and Asterisk's AudioSocket timeouts went too (`ASTERISK.md` section 8). **A cell's engine
+  (Nov 17) there were none, and Asterisk's AudioSocket timeouts went too (`docs/operations/ASTERISK.md` section 8). **A cell's engine
   must sit on the same network as its Asterisk and the data services.** Their limits, and `pgbouncer`'s pool settings, count as much as the engine's pools.
 - Sarvam's stream limits and the LLM quota decide the real ceiling. Get both from the vendors.
 - Does the trunk support 503 failover and spreading INVITEs across Asterisks? Confirm with the carrier.

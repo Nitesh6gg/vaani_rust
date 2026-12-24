@@ -4,7 +4,7 @@
 //!
 //! `BENCH_CALLS=1000 cargo test --release bench_sip_calls -- --ignored --nocapture` (needs `sipp` on PATH; 3.6, Debian
 //! 12's, gets `-mp`). Fails if a SIPp exits at start or any call fails. `TOKIO_WORKER_THREADS` sets the runtime's
-//! workers (default one per core), which the CPU follows (BENCHMARK.md, Dec 22).
+//! workers (default one per core), which the CPU follows (docs/performance/BENCHMARK.md, Dec 22).
 
 use super::SipStack;
 use super::invite::{Target, invite_option, parse_sdp, sdp_offer};

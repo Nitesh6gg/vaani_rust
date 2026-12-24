@@ -401,7 +401,7 @@ pub fn parse_net_dev(text: &str) -> (u64, u64) {
 }
 
 /// What the kernel says about this process, in the units of Prometheus' standard `process_*` metrics
-/// (and of the Go server's, so `docs/BENCHMARK.md`'s method works unchanged on either engine).
+/// (and of the Go server's, so `docs/performance/BENCHMARK.md`'s method works unchanged on either engine).
 #[derive(Debug, Default, PartialEq)]
 pub struct ProcStats {
     pub cpu_seconds: f64,
