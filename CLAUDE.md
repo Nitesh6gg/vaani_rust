@@ -9,7 +9,8 @@ to-port list.
 A Cargo workspace. `crates/` holds the libraries, in one-way layers: `metrics`, `telemetry` ← `media` ← `ai` ← `agent` ← the app
 (the root package: `src/`). A lower crate never names a higher one (the compiler refuses), so the agent can't reach Dograh or telephony.
 The crate roots alias their neighbours (`use vaani_media as media;`), so paths read `crate::media::Frame` everywhere.
-- `src/ari/` — events WebSocket + REST (`mod.rs`; its REST client has a 30 s TCP keepalive, its events WebSocket a 30 s ping), per-call lifecycle (`manager.rs`)
+- `src/ari/` — events WebSocket + REST (`mod.rs`; its REST client has a 30 s TCP keepalive, its events WebSocket a 30 s ping), per-call lifecycle (`manager/`: `mod.rs` the
+  event dispatcher and shutdown, `answer.rs` ringing → answered, `call.rs` bridge + agent + backstop, `teardown.rs`, `transfer.rs`; tests by topic in `manager/tests/`)
 - `crates/media/src/` — AudioSocket codec, per-call reader/writer tasks + pacer (`call.rs`), port pool
 - `crates/ai/src/` — `stt.rs`, `tts.rs`, `llm.rs`, `chunker.rs`
 - `crates/agent/src/` — `handler/` (the per-call state machine: `mod.rs` the tick and events, `listening.rs`, `speaking.rs`,
