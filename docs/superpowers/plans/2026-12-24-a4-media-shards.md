@@ -107,7 +107,8 @@ Expected: clean; 321 passed, 3 ignored (with the env file sourced).
 
 ### Gate 0: operator on .88 (not this session)
 
-Commands, for whoever has access to .88:
+Commands, for whoever has access to .88. Run only while production has no live calls (`vaani_calls_active` 0), and
+abort if the box passes 70% CPU:
 - `git checkout sip-a4 && cargo build --release -p vaani-media --example tickbench`
 - For W in 8 and 16, mode in default, alt, shards (with `--shards $((4*W))`), and N in 1000 2000 3000 3500 4000 5000
   6000 8000: `TOKIO_WORKER_THREADS=$W ./target/release/examples/tickbench --mode $mode --calls $N --secs 30 --spin-us 60`
@@ -124,8 +125,14 @@ The cause is confirmed if `default` shows a cliff in `late_pct` that `alt` and `
 **Files:**
 - Create: `src/runtime.rs`
 - Modify:
-  - `src/main.rs`: drop `#[tokio::main]`. `fn main() -> Result<()>` builds the runtime and `block_on`s the old body
-    (now `async fn run() -> Result<()>`).
+  - `src/main.rs`: drop `#[tokio::main]`. `fn main() -> Result<()>` first calls `config::load_dotenv()` (moved out of
+    the async body), then builds the runtime with `runtime::build(runtime::alt_timer_from_env())`, then `block_on`s
+    the old body (now `async fn run() -> Result<()>`).
+    - Why: today `load_dotenv` runs after `#[tokio::main]` has started the runtime. So `TOKIO_WORKER_THREADS` in `.env`
+      is ignored (on Dec 22 it had to go in a systemd drop-in), `TOKIO_ALT_TIMER` would be too, and `load_dotenv`'s
+      `unsafe { set_var }` "before any other thread exists" claim is false.
+    - Moving it first makes both settings work from `.env`, and makes the safety claim true. Variables already in the
+      environment still win, as `load_dotenv` keeps them.
   - `README.md` (settings table), `docs/performance/LOADTEST.md`
 
 **Interfaces:**
@@ -173,6 +180,9 @@ Expected: PASS.
 - [ ] **Step 5: Docs**
   - README: a row for `TOKIO_ALT_TIMER` | `0` | per-worker timer wheels (tokio's unstable alternative timer; needs the
     `tokio_unstable` build flag in `.cargo/config.toml`).
+  - README: the `TOKIO_WORKER_THREADS` row now ends "can be set in `.env` (read before the runtime starts); the
+    environment wins over `.env`". Say the same for `TOKIO_ALT_TIMER`.
+  - RUNBOOK: if a systemd drop-in sets `TOKIO_WORKER_THREADS`, it still wins (environment first).
   - LOADTEST.md, "Running it": a `RUSTFLAGS` environment variable replaces `.cargo/config.toml`'s flags, so the profiling
     build is `RUSTFLAGS="--cfg tokio_unstable -C force-frame-pointers=yes" cargo build --release`.
 
@@ -230,7 +240,8 @@ Expected: all PASS.
 
 ### Gate 1: operator on .88; STOP here and report to the owner
 
-The Dec 24 ladder (`docs/performance/LOADTEST.md`):
+The Dec 24 ladder. Method: `BENCHMARK.md` "Load ladder on .88, Dec 24" and `OPTIMIZATION_RND.md` §6; running
+loadgen: `LOADTEST.md`; scripts: `tools/loadtest/` once committed:
 - engine on .88, loadgen on .82, `NO_CALLER_AUDIO_SECONDS=0`;
 - 3,000 and 3,500 calls on `TOKIO_WORKER_THREADS=16`, and 2,000 on 8;
 - each with `TOKIO_ALT_TIMER=0` and `=1`, two runs each.
@@ -241,6 +252,11 @@ Record late sends, dropped frames, engine cores and loadgen's agent audio and ga
 - **Stage 2 starts only when the owner says so**, whatever Gate 1 shows.
 
 ## Stage 2: media shards
+
+**Stage 2 review points.** Besides the whole-branch review at the end, a fresh independent review runs **after Task 7**
+(the AudioSocket partial-write flush, invariant 11's 5 ms rule) and **after Task 9** (the shards). These are the two
+places where a mistake shows only under load or across a network, not in unit tests. Fix what those reviews find before
+the next task.
 
 ### Task 4: the stepped agent (`Stepper`), behaviour unchanged
 
