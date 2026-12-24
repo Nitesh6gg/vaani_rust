@@ -159,10 +159,13 @@ doubles the bytes. If Sarvam STT accepts 8 kHz: half the base64, TLS and WebSock
 **E3. Bigger STT messages.** Today 3 frames (60 ms) per message (`BATCH_FRAMES` in `crates/ai/src/stt.rs`). 5 frames (100 ms)
 means ~40% fewer messages, at up to 40 ms later transcripts. Low risk: one constant.
 
-**E4. Don't stream long silence to the STT.** While the agent talks the caller is mostly silent, yet we stream it. Send
-speech with a 300 ms pre-roll and a short silence tail so Sarvam can finish the transcript. Maybe half of all STT traffic
-(and possibly Sarvam cost). **High risk:** changes invariant 7 (STT always fed), which exists because gating once clipped
-first syllables. Only with a careful A/B on real calls.
+**E4. Don't stream long silence to the STT. ✅ Already built, on in production.** The speech gate
+(`crates/agent/src/sttgate.rs`, `STT_SPEECH_ONLY=1` in production's `.env`; off by default in the code): every frame
+still goes through the VAD and into a 1 s pre-roll ring; when the VAD hears speech (or a frame is louder than
+`STT_GATE_RMS_FLOOR`) the ring goes out first, then live frames until `STT_HANGOVER_MS` (0.7 s) after the last speech;
+while closed, only 100 ms of silence every 20 s keeps Sarvam's socket open. Production sent Sarvam ~65% of call audio
+(`BENCHMARK.md`). Invariant 7 still holds: the STT is fed in every agent state, the gate only drops silence. It saves
+the sending (base64, WebSocket, TLS, Sarvam's bill), not the listening: the VAD and the ring copy still run per frame.
 
 **E5. Cheaper VAD (9% now, already −68% from AVX-512).** A very cheap loudness check skips the network for near-silent
 hops. Medium risk: the model keeps state between hops, so skipping hops shifts speech-onset detection (noted Dec 6). Needs a
@@ -205,7 +208,7 @@ About 3× less engine CPU, and about 5× less for the whole system once Asterisk
 | **1** | A1 worker count, C3 conntrack check, C4 NIC coalescing, B3 PGO build | none / build | 1–3 days | low | 25–35% |
 | **2** | E3 STT messages 60 → 100 ms, E1 ptime 40 on one peer, E2 8 kHz STT/TTS (needs the audio check), B1 per-thread counters | small | 1–2 weeks | low–medium | 20–30% more |
 | **3** | A3 + A4 + C1 + C2: thread-per-core, one clock per core, batched packets, shared port | large; changes invariants 4 and 9 | 3–6 weeks | medium | the biggest remaining share |
-| **later** | E4 silence gating, E5 VAD gate (each needs a real-call A/B); AF_XDP only above ~10,000 calls a box | | | high | case by case |
+| **later** | E5 VAD gate (each needs a real-call A/B); AF_XDP only above ~10,000 calls a box | | | high | case by case |
 
 **Measure each step on its own,** interleaved A/B on the same box. Main number: core per talking call. Also hold: zero late
 ticks, zero dropped frames, unchanged transcript quality. Earlier tests showed a 2–3% "gain" can sit inside 12% run-to-run
@@ -215,7 +218,7 @@ noise, so small changes need several runs. Record every result in `docs/performa
 
 1. **Invariants 4 and 9** (two tasks per call; one media socket per call) change in phase 3. Their reasons (no task per
    frame; never name an address before something listens on it) are still met by the new design.
-2. **Invariant 7** (STT always fed) changes only if E4 is tried.
+2. **Invariant 7** (STT always fed): unchanged. E4's speech gate is built and keeps it (it drops silence, in every state alike).
 3. **Security vs speed:** CPU mitigations off (C5). Recommended: no, unless the box is isolated and it is still needed
    after C1.
 4. **Infrastructure:** SR-IOV or a passthrough NIC for .88 from VMware.
@@ -224,7 +227,9 @@ noise, so small changes need several runs. Record every result in `docs/performa
 
 `neon` `a347e33`, one test engine on .88 (frame-pointer build), `loadgen` on 192.168.26.82 so the generator doesn't
 share .88's CPU; mock STT, TTS, LLM and MinIO; 60 s calls; dead-air rule off (`NO_CALLER_AUDIO_SECONDS=0`, the fake
-caller is silent between utterances). Full tables, method and caveats: `BENCHMARK.md`, "Load ladder on .88, Dec 24".
+caller is silent between utterances); **STT speech gate off** (`STT_SPEECH_ONLY` unset, the code's default), so every
+caller frame went to the mock STT. Production runs with the gate on, so the STT figures below are the worst case:
+roughly a third of that STT work doesn't happen in production (it sent Sarvam ~65% of call audio, `BENCHMARK.md` "Per-run detail"). Full tables, method and caveats: `BENCHMARK.md`, "Load ladder on .88, Dec 24".
 
 ### How many calls one engine holds
 
@@ -291,7 +296,8 @@ which leaves agent logic at ~6% against 11%), but the order is clear: the STT cl
    change how often workers check the I/O driver and the global task queue; they **do not touch tokio's timers**. So A2
    can rule the task queue in or out as the cause of the cliff, but a "no change" result does not prove A4 will fix it.
 4. **E3 (STT messages from 60 ms to 100 ms, 3 → 5 frames)** is the largest real-work saving left: the STT client is ~17%
-   of the CPU.
+   of the CPU **with the speech gate off**, as in this ladder; with the gate on (production) it is about a third less,
+   and E3 saves proportionally less.
 5. **Until A4, more than ~3,000 calls on one box means two engines**, each under ~2,000–2,500, which first needs
    several engines to share campaigns safely (`RUNBOOK.md`, known limits).
 

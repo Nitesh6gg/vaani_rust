@@ -616,7 +616,9 @@ CPU: fake Asterisk over AudioSocket, mock Sarvam STT/TTS, mock LLM (200 ms to fi
 `loadgen` reached it through an SSH tunnel limited to that port. Engine settings: `LOG_LEVEL=warn`, OTLP off,
 `LOAD_SHED_CPU_PERCENT=0`, and **`NO_CALLER_AUDIO_SECONDS=0`**: the new dead-air rule (`fc9c316`) otherwise ends every
 loadgen call at ~15 s, because the fake caller's line is digital silence between utterances (a first 50-call check had
-224 of 224 calls ended by the engine). The VM exposes no hardware counters (`cycles`, `instructions` "not supported"),
+224 of 224 calls ended by the engine). **The STT speech gate was off** (`STT_SPEECH_ONLY` unset, the code's default;
+production has it on): every caller frame went to the mock STT, so the STT client's share below is the worst case, about
+a third above production's, where Sarvam was sent ~65% of call audio ("Per-run detail" under Results). The VM exposes no hardware counters (`cycles`, `instructions` "not supported"),
 so profiles are `cpu-clock` samples at 299 Hz per thread with frame-pointer stacks; `perf_event_paranoid` was 1 for the
 test.
 
@@ -690,7 +692,7 @@ the engine's metrics, a `perf record -g` profile (60 s / 30 s), RSS, threads and
 |---|---:|---:|---:|---:|---:|
 | tokio wake-ups and sync | 12.6% | 13.6% | 13.9% | 15.7% | 14.9% |
 | kernel: network (send/receive, `vmxnet3`, conntrack) | 12.6% | 13.7% | 13.6% | 12.7% | 13.6% |
-| STT client (incl. base64) | 8.8% | 13.2% | 13.8% | 12.4% | 12.8% |
+| STT client (incl. base64; speech gate off) | 8.8% | 13.2% | 13.8% | 12.4% | 12.8% |
 | earshot VAD | 10.5% | 9.1% | 8.9% | 7.9% | 8.1% |
 | tokio timers | 4.5% | 6.4% | 7.2% | 7.8% | 7.3% |
 | kernel: other | 8.9% | 7.5% | 7.1% | 6.8% | 6.8% |
