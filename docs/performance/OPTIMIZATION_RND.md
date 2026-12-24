@@ -203,7 +203,7 @@ About 3× less engine CPU, and about 5× less for the whole system once Asterisk
 |---|---|---|---|---|---|
 | **0** ✅ | Repeatable measurement on .88: `loadgen` with the real pipeline, `perf stat` (context switches, `futex`, system calls/s), late ticks. **Done Dec 24 (§6)** | none | 1 day | none | the baseline |
 | **1** | A1 worker count, C3 conntrack check, C4 NIC coalescing, B3 PGO build | none / build | 1–3 days | low | 25–35% |
-| **2** | E3 STT 100 ms batches, E1 ptime 40 on one peer, E2 8 kHz STT/TTS (needs the audio check), B1 per-thread counters | small | 1–2 weeks | low–medium | 20–30% more |
+| **2** | E3 STT messages 60 → 100 ms, E1 ptime 40 on one peer, E2 8 kHz STT/TTS (needs the audio check), B1 per-thread counters | small | 1–2 weeks | low–medium | 20–30% more |
 | **3** | A3 + A4 + C1 + C2: thread-per-core, one clock per core, batched packets, shared port | large; changes invariants 4 and 9 | 3–6 weeks | medium | the biggest remaining share |
 | **later** | E4 silence gating, E5 VAD gate (each needs a real-call A/B); AF_XDP only above ~10,000 calls a box | | | high | case by case |
 
@@ -287,11 +287,19 @@ which leaves agent logic at ~6% against 11%), but the order is clear: the STT cl
    caps one engine at ~3,000 calls. Measure it with the same ladder: the pass mark is 3,500+ calls with 0 late ticks.
 2. **A1 is settled by measurement:** keep **8 workers** in production (cheapest per call, clean to 2,000; campaigns run
    ~350 talking). Use 16 only if one engine must hold 2,000–3,000; more workers do not pass ~3,000.
-3. **A2 (`event_interval`, `global_queue_interval`)** is worth one cheap A/B at 3,000–3,500 on 16 workers before A4: if
-   the wake-up contention is in the scheduler's global queue, it moves the cliff.
-4. **E3 (STT 100 ms batches)** is the largest real-work saving left: the STT client is ~17% of the CPU.
+3. **A2 (`event_interval`, `global_queue_interval`)** is one cheap A/B at 3,000–3,500 on 16 workers. These settings
+   change how often workers check the I/O driver and the global task queue; they **do not touch tokio's timers**. So A2
+   can rule the task queue in or out as the cause of the cliff, but a "no change" result does not prove A4 will fix it.
+4. **E3 (STT messages from 60 ms to 100 ms, 3 → 5 frames)** is the largest real-work saving left: the STT client is ~17%
+   of the CPU.
 5. **Until A4, more than ~3,000 calls on one box means two engines**, each under ~2,000–2,500, which first needs
    several engines to share campaigns safely (`RUNBOOK.md`, known limits).
+
+### Status: ready, not scheduled (Dec 24)
+
+Peak load is ~350 talking and one engine is clean to 2,000, so capacity and CPU work waits until a target is set. **A2,
+B3 (PGO), E3 and A4 are ready to start, not scheduled.** The ladder to measure any of them is in place (`loadgen` on
+192.168.26.82, the test database on .88).
 
 ### Not measured yet
 
