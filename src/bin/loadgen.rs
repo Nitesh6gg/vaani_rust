@@ -195,7 +195,7 @@ async fn main() {
         setup_db(&o.db, &llm_url).await.unwrap_or_else(|e| die(&format!("database setup: {e}")))
     };
     println!(
-        "Start the engine (release build) with:\n\n  ARI_URL=http://{h}:{p}/ari ARI_USER=load ARI_PASS=load ARI_APP=loadgen \\\n  SARVAM_STT_WS_URL=ws://{h}:{p1}/ws SARVAM_TTS_WS_URL=ws://{h}:{p2}/ws \\\n  DOGRAH_DB_URL='{db_url}' DOGRAH_WORKFLOW_ID=42 \\\n  MEDIA_IP=<the engine's address, as this generator reaches it> MEDIA_PORT_COUNT={ports} \\\n  CAMPAIGNS_ENABLED=0 ORPHAN_SWEEP_SECONDS=0 OTEL_EXPORTER_OTLP_ENDPOINT= \\\n  MINIO_ENDPOINT={h}:{p4} MINIO_ACCESS_KEY=load MINIO_SECRET_KEY=loadloadload MINIO_BUCKET=voice-audio \\\n  ./target/release/vaani\n\n(mock LLM: {llm_url}; mock MinIO answers uploads in {minio_ms} ms)\nWaiting for the engine's events WebSocket...",
+        "Start the engine (release build) with:\n\n  ARI_URL=http://{h}:{p}/ari ARI_USER=load ARI_PASS=load ARI_APP=loadgen \\\n  SARVAM_STT_WS_URL=ws://{h}:{p1}/ws SARVAM_TTS_WS_URL=ws://{h}:{p2}/ws \\\n  DOGRAH_DB_URL='{db_url}' DOGRAH_WORKFLOW_ID=42 \\\n  MEDIA_IP=<the engine's address, as this generator reaches it> MEDIA_PORT_COUNT={ports} \\\n  CAMPAIGNS_ENABLED=0 ORPHAN_SWEEP_SECONDS=0 NO_CALLER_AUDIO_SECONDS=0 OTEL_EXPORTER_OTLP_ENDPOINT= \\\n  MINIO_ENDPOINT={h}:{p4} MINIO_ACCESS_KEY=load MINIO_SECRET_KEY=loadloadload MINIO_BUCKET=voice-audio \\\n  ./target/release/vaani\n\n(mock LLM: {llm_url}; mock MinIO answers uploads in {minio_ms} ms)\nWaiting for the engine's events WebSocket...",
         h = o.host,
         p = o.port,
         p1 = o.port + 1,
