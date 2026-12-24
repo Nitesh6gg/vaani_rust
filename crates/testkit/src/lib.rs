@@ -1,6 +1,9 @@
 //! Mock Sarvam STT/TTS WebSocket servers and a mock OpenAI-compatible LLM:
 //! the real wire protocol, no network.
 
+// The workspace's other crates, under the module names the code uses (`crate::media::Frame`).
+use vaani_media as media;
+
 use crate::media::FRAME_SIZE;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -15,9 +18,9 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::Message as Ws;
 
-pub(crate) const TONE: i16 = 1000;
+pub const TONE: i16 = 1000;
 
-pub(crate) fn tone_b64(frames: usize) -> String {
+pub fn tone_b64(frames: usize) -> String {
     let mut pcm = Vec::with_capacity(frames * FRAME_SIZE);
     for _ in 0..frames * FRAME_SIZE / 2 {
         pcm.extend_from_slice(&TONE.to_le_bytes());
@@ -26,7 +29,7 @@ pub(crate) fn tone_b64(frames: usize) -> String {
 }
 
 #[derive(Default)]
-pub(crate) struct TtsLog {
+pub struct TtsLog {
     pub texts: Mutex<Vec<String>>,
     pub connections: AtomicUsize,
     pub closed: AtomicUsize,
@@ -34,7 +37,7 @@ pub(crate) struct TtsLog {
 
 /// Mock Sarvam TTS: every `text`+`flush` is answered with `frames` frames of
 /// tone, then a `final` event.
-pub(crate) async fn mock_tts(frames: usize) -> (String, Arc<TtsLog>) {
+pub async fn mock_tts(frames: usize) -> (String, Arc<TtsLog>) {
     let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", lis.local_addr().unwrap());
     let log = Arc::new(TtsLog::default());
@@ -70,7 +73,7 @@ pub(crate) async fn mock_tts(frames: usize) -> (String, Arc<TtsLog>) {
 
 /// Mock Sarvam STT: counts audio messages, sends whatever the test pushes. The first connection is the one counted and
 /// sent to; any later one (a second call) is accepted and read, and hears nothing.
-pub(crate) async fn mock_stt() -> (String, mpsc::UnboundedSender<String>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+pub async fn mock_stt() -> (String, mpsc::UnboundedSender<String>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", lis.local_addr().unwrap());
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
@@ -111,7 +114,7 @@ pub(crate) async fn mock_stt() -> (String, mpsc::UnboundedSender<String>, Arc<At
 }
 
 /// Mock LLM: answers each request with `reply(request_body)` as SSE.
-pub(crate) async fn mock_llm(
+pub async fn mock_llm(
     reply: impl Fn(&serde_json::Value) -> String + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
     let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -159,7 +162,7 @@ pub(crate) async fn mock_llm(
     (url, reqs)
 }
 
-pub(crate) fn sse(text: &str) -> String {
+pub fn sse(text: &str) -> String {
     // The usage chunk comes last, as OpenAI-compatible providers send it with include_usage.
     format!(
         "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
@@ -169,7 +172,7 @@ pub(crate) fn sse(text: &str) -> String {
 }
 
 /// Mock Sarvam STT accepting any number of connections; only counts audio messages.
-pub(crate) async fn mock_stt_multi() -> (String, Arc<AtomicUsize>) {
+pub async fn mock_stt_multi() -> (String, Arc<AtomicUsize>) {
     let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", lis.local_addr().unwrap());
     let audio = Arc::new(AtomicUsize::new(0));
@@ -192,18 +195,18 @@ pub(crate) async fn mock_stt_multi() -> (String, Arc<AtomicUsize>) {
 }
 
 /// Mock MinIO: records every PUT as (path, body) and answers 200.
-pub(crate) async fn mock_minio() -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+pub async fn mock_minio() -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
     mock_minio_slow(std::time::Duration::ZERO).await
 }
 
 /// `mock_minio` that takes `delay` to answer each PUT (a MinIO under load).
-pub(crate) async fn mock_minio_slow(delay: std::time::Duration) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+pub async fn mock_minio_slow(delay: std::time::Duration) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
     let (addr, puts, _) = mock_minio_peak(delay).await;
     (addr, puts)
 }
 
 /// `mock_minio_slow` that also reports the most uploads it ever had in flight at once.
-pub(crate) async fn mock_minio_peak(delay: std::time::Duration) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>, Arc<AtomicUsize>) {
+pub async fn mock_minio_peak(delay: std::time::Duration) -> (String, Arc<Mutex<Vec<(String, Vec<u8>)>>>, Arc<AtomicUsize>) {
     let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let peak_out = peak.clone();
     let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -249,12 +252,12 @@ pub(crate) async fn mock_minio_peak(delay: std::time::Duration) -> (String, Arc<
 }
 
 /// Mock MinIO serving GET for the given objects ("/bucket/key" -> bytes); 404 otherwise.
-pub(crate) async fn mock_minio_objects(objects: Vec<(String, Vec<u8>)>) -> String {
+pub async fn mock_minio_objects(objects: Vec<(String, Vec<u8>)>) -> String {
     mock_minio_objects_slow(objects, std::time::Duration::ZERO).await
 }
 
 /// `mock_minio_objects` that takes `delay` to serve each GET (a cold clip download).
-pub(crate) async fn mock_minio_objects_slow(objects: Vec<(String, Vec<u8>)>, delay: std::time::Duration) -> String {
+pub async fn mock_minio_objects_slow(objects: Vec<(String, Vec<u8>)>, delay: std::time::Duration) -> String {
     let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = lis.local_addr().unwrap().to_string();
     let objects = Arc::new(objects);
@@ -288,7 +291,7 @@ pub(crate) async fn mock_minio_objects_slow(objects: Vec<(String, Vec<u8>)>, del
 }
 
 /// The slice of Dograh's schema campaigns use (types as Dograh has them: enum states, json documents).
-pub(crate) const CAMPAIGN_SCHEMA: &str = r#"
+pub const CAMPAIGN_SCHEMA: &str = r#"
     CREATE TYPE campaign_state AS ENUM ('created', 'running', 'paused', 'completed', 'failed');
     CREATE TYPE queued_run_state AS ENUM ('queued', 'processing', 'processed', 'failed');
     CREATE TABLE organization_configurations (id serial PRIMARY KEY, organization_id bigint, key text, value jsonb);
@@ -307,7 +310,7 @@ pub(crate) const CAMPAIGN_SCHEMA: &str = r#"
 
 /// Captures the log lines of calls whose id starts with `cap-` (or `vaani-sip-`, a SIP call), so a test can assert on what the engine logged (its `event`
 /// and fields). The subscriber is global and installed once; other tests are unaffected.
-pub(crate) mod logs {
+pub mod logs {
     use std::{collections::BTreeMap, fmt::Debug, sync::Mutex, sync::Once};
     use tracing::{
         Event, Subscriber,

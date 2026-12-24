@@ -174,8 +174,8 @@ impl Finisher {
 mod tests {
     use super::*;
     use crate::{
-        agent::workflow::ExtractionVar,
         ai::llm::{FunctionCall, ToolCall},
+        workflow::ExtractionVar,
     };
     use serde_json::json;
 

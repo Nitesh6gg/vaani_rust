@@ -2680,37 +2680,130 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
- "bytes",
  "deadpool-postgres",
- "earshot 1.2.2",
- "earshot 2.0.0",
  "futures-util",
  "hmac",
  "jiff",
  "libc",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "rand 0.10.3",
  "redis",
  "regex",
  "reqwest",
  "rsipstack",
  "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
  "tokio",
  "tokio-postgres",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "vaani-agent",
+ "vaani-ai",
+ "vaani-media",
+ "vaani-metrics",
+ "vaani-telemetry",
+ "vaani-testkit",
+]
+
+[[package]]
+name = "vaani-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "earshot 1.2.2",
+ "earshot 2.0.0",
+ "futures-util",
+ "jiff",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "vaani-ai",
+ "vaani-media",
+ "vaani-metrics",
+ "vaani-testkit",
+]
+
+[[package]]
+name = "vaani-ai"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "rand 0.10.3",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
+ "unicode-properties",
+ "vaani-media",
+ "vaani-metrics",
+ "vaani-telemetry",
+ "vaani-testkit",
+]
+
+[[package]]
+name = "vaani-media"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "vaani-metrics",
+]
+
+[[package]]
+name = "vaani-metrics"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "vaani-telemetry"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "rand 0.10.3",
+ "tokio",
+ "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "unicode-properties",
+]
+
+[[package]]
+name = "vaani-testkit"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "tracing-subscriber",
+ "vaani-media",
 ]
 
 [[package]]

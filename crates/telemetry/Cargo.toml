@@ -1,0 +1,16 @@
+[package]
+name = "vaani-telemetry"
+version.workspace = true
+edition.workspace = true
+description = "OTLP logs and traces: a span per call, keyed by call_id."
+
+[dependencies]
+anyhow = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }

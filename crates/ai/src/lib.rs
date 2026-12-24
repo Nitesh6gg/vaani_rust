@@ -1,3 +1,9 @@
+// The workspace's other crates, under the module names the code uses (`crate::media::Frame`).
+use vaani_media as media;
+use vaani_metrics as metrics;
+use vaani_telemetry as telemetry;
+#[cfg(test)]
+use vaani_testkit as testkit;
 pub mod chunker;
 pub mod llm;
 pub mod stt;
@@ -5,10 +11,10 @@ pub mod tts;
 
 /// The `User-Agent` of every outbound HTTP client and WebSocket handshake, so gateways (Bifrost) show an app name
 /// for us, as they do for the Go engine's `Go-http-client/1.1`. reqwest sends none by default.
-pub(crate) const USER_AGENT: &str = "Rust-http-client/1.1";
+pub const USER_AGENT: &str = "Rust-http-client/1.1";
 
 /// Percent-encodes a query value (RFC 3986 unreserved characters pass through).
-pub(crate) fn urlenc(s: &str) -> String {
+pub fn urlenc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {

@@ -2,8 +2,6 @@
 //! Sarvam STT/TTS, an OpenAI-compatible LLM, Earshot VAD for barge-in, and agent
 //! configuration read per call from a self-hosted Dograh's Postgres.
 
-mod agent;
-mod ai;
 mod ari;
 mod assets;
 mod callagent;
@@ -11,12 +9,16 @@ mod campaign;
 mod config;
 mod dograh;
 mod load;
-mod media;
-mod metrics;
 mod sip;
-mod telemetry;
+
+// The workspace's library crates (crates/), under the module names the code uses (`crate::agent::...`).
+use vaani_agent as agent;
+use vaani_ai as ai;
+use vaani_media as media;
+use vaani_metrics as metrics;
+use vaani_telemetry as telemetry;
 #[cfg(test)]
-mod testkit;
+use vaani_testkit as testkit;
 
 use anyhow::{Context, Result};
 use std::sync::Arc;

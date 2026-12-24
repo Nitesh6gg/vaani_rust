@@ -1,0 +1,13 @@
+[package]
+name = "vaani-metrics"
+version.workspace = true
+edition.workspace = true
+description = "Prometheus-style counters and histograms, and /metrics rendering."
+
+[dependencies]
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[features]
+# Test-only helpers (reading a counter back), for other crates' tests.
+testing = []

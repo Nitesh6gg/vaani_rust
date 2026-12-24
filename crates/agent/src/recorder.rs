@@ -126,7 +126,7 @@ fn header(pcm_len: usize) -> [u8; WAV_HEADER] {
 }
 
 /// A 16kHz mono PCM16 WAV file around `pcm` (tests build their fixtures with it).
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub fn wav(pcm: &[u8]) -> Vec<u8> {
     [&header(pcm.len())[..], pcm].concat()
 }

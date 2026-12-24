@@ -100,7 +100,7 @@ impl<const N: usize> Histogram<N> {
     }
 
     /// How many values have been observed.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn count(&self) -> u64 {
         self.counts.iter().map(|c| c.load(Relaxed)).sum()
     }
@@ -164,7 +164,7 @@ impl Labeled {
     }
 
     /// How many values have been observed under `labels`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn count(&self, labels: &str) -> u64 {
         self.series.lock().unwrap().get(labels).map_or(0, |(c, _)| c.iter().sum())
     }
