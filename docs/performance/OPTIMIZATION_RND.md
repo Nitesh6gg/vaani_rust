@@ -1,6 +1,6 @@
 # Optimization R&D: much less CPU per call
 
-Research only, written Dec 22, 2026: nothing here is built yet. The aim is the lowest CPU per talking call, for the whole
+Research written Dec 22, 2026: nothing here is built yet. **Phase 0, the measured baseline, was run Dec 24: see §6.** The aim is the lowest CPU per talking call, for the whole
 application (ARI and the direct SIP path on the `sip` branch). The starting points are our own measurements, all in
 `docs/performance/BENCHMARK.md`: the production `perf` profile of Dec 11 (~300 talking, ARI path), the direct SIP echo bench on .88
 (Dec 22, on `sip`), and the allocator and SIMD/JSON tests (Nov 14, Dec 10). Every saving below is an **estimate** until it
@@ -194,11 +194,14 @@ after phase 3 (architecture)   ████████                    ~2.0 
 About 3× less engine CPU, and about 5× less for the whole system once Asterisk is gone. At 75% of .88's 32 cores: roughly
 3,500 calls today, over 10,000 at the end. Every number here is to be measured.
 
+**Measured Dec 24 (§6):** CPU is not what limits one engine today. It tops out at **~2,000 calls on 8 workers and
+~3,000 on 16**, with .88 only 20–40% busy, so "3,500 at 75% of the box" is not reachable with the current design.
+
 ## 4. Order of work
 
 | Phase | What | Code? | Effort | Risk | Expected gain |
 |---|---|---|---|---|---|
-| **0** | Repeatable measurement on .88: `loadgen` with the real pipeline, `perf stat` (context switches, `futex`, system calls/s), late ticks | none | 1 day | none | the baseline |
+| **0** ✅ | Repeatable measurement on .88: `loadgen` with the real pipeline, `perf stat` (context switches, `futex`, system calls/s), late ticks. **Done Dec 24 (§6)** | none | 1 day | none | the baseline |
 | **1** | A1 worker count, C3 conntrack check, C4 NIC coalescing, B3 PGO build | none / build | 1–3 days | low | 25–35% |
 | **2** | E3 STT 100 ms batches, E1 ptime 40 on one peer, E2 8 kHz STT/TTS (needs the audio check), B1 per-thread counters | small | 1–2 weeks | low–medium | 20–30% more |
 | **3** | A3 + A4 + C1 + C2: thread-per-core, one clock per core, batched packets, shared port | large; changes invariants 4 and 9 | 3–6 weeks | medium | the biggest remaining share |
@@ -216,3 +219,81 @@ noise, so small changes need several runs. Record every result in `docs/performa
 3. **Security vs speed:** CPU mitigations off (C5). Recommended: no, unless the box is isolated and it is still needed
    after C1.
 4. **Infrastructure:** SR-IOV or a passthrough NIC for .88 from VMware.
+
+## 6. Phase 0 baseline (measured Dec 24, 2026)
+
+`neon` `a347e33`, one test engine on .88 (frame-pointer build), `loadgen` on 192.168.26.82 so the generator doesn't
+share .88's CPU; mock STT, TTS, LLM and MinIO; 60 s calls; dead-air rule off (`NO_CALLER_AUDIO_SECONDS=0`, the fake
+caller is silent between utterances). Full tables, method and caveats: `BENCHMARK.md`, "Load ladder on .88, Dec 24".
+
+### How many calls one engine holds
+
+| Workers | Clean up to | First failing level | At the failing level |
+|---:|---:|---|---|
+| 8 | **2,000** (0 late ticks, 0 dropped, setup p95 18 ms) | 2,500 slips (0.5% late), 3,000 fails | 8 workers flat out (7.0 cores), 12% of ticks late, audio at 0.74–0.80 of real time |
+| 16 | **3,000** (0.2% late, 4 frames dropped of ~3 M) | 3,500 fails | 11.1 of 16 workers' worth busy, 15% of ticks late, audio 0.86–0.89 |
+
+```
+engine core per call (thousandths), 8 workers unless noted
+
+  300 calls  ████████████████████████████████  6.3
+  500 calls  █████████████████████████          4.9
+1,000 calls  █████████████████                  3.4
+1,500 calls  ███████████████▌                   3.1
+2,000 calls  ██████████████▌                    2.9   ← cheapest clean point
+3,000 calls  █████████████████▌                 3.5   (16 workers)
+```
+
+### The ceiling is the per-call timer design, not CPU
+
+At 3,500 calls on 16 workers the engine is late on 10–15% of its 20 ms ticks while the box is ~40% busy, no CPU is
+saturated, its threads wait for a CPU only ~0.14 core's worth (the same as at 700 calls), and steal is 0. Holding
+3,500 three-minute calls with **no call starting or ending for 100 s** is just as late, so call setup, recording and
+upload are not it. Lateness jumps from 0.8% at 3,210 calls to 10–15% at 3,500 with CPU almost flat: a cliff.
+
+What grows with the call count is per-call timing work: **13–16% of the engine's CPU is tokio timer bookkeeping**
+(re-arming each call's 20 ms sleep, `Handle::reregister`, `TimerEntry` drop: 175,000 re-arms a second at 3,500 calls),
+~15% is tokio wake-ups and sync, and context switches run at 85,000–104,000 a second on 16 workers. Firing the timers in
+the driver is only ~2% (no single timer thread is full), so the likeliest cause is contention in tokio's shared timer and
+wake-up structures. Not proven; A4 is the test of it.
+
+### Where the CPU goes today (2,000 calls, 8 workers: 2.91 thousandths of a core per call)
+
+```
+tokio wake-ups and sync        ████████████▌   13.9%  ┐
+tokio timers                   ██████▌          7.2%  │ runtime overhead 28.5%
+kernel: wake and park          █████            5.5%  │
+tokio I/O driver               █▋               1.9%  ┘
+kernel: network                ████████████▎   13.6%  ┐
+kernel: other                  ██████▍          7.1%  │ kernel 24.9%
+kernel: memory                 ███▊             4.2%  ┘
+STT client + WebSocket/JSON    ███████████████ 17.0%
+earshot VAD                    ████████         8.9%
+AudioSocket media              █████▋           6.3%
+agent logic                    █████▏           5.7%
+libc, allocation, other        █████            5.5%
+call setup, recording, TTS, LLM ██▉             3.2%
+```
+
+Section 1's Dec 11 picture holds with today's code: over half the CPU is moving and scheduling small pieces. The parts
+are not strictly comparable with Dec 11's (here the tokio timers and wake-ups inside the per-call loop count as runtime,
+which leaves agent logic at ~6% against 11%), but the order is clear: the STT client is the largest real-work item at
+~17%, then the VAD at ~9%.
+
+### What this changes in §4
+
+1. **A4 (one clock per core) moves to the front of phase 3, and it is now about capacity, not only CPU.** It removes the
+   per-call timers (13–16% of CPU, 175,000 re-arms a second at 3,500 calls) and most cross-thread wake-ups, which is what
+   caps one engine at ~3,000 calls. Measure it with the same ladder: the pass mark is 3,500+ calls with 0 late ticks.
+2. **A1 is settled by measurement:** keep **8 workers** in production (cheapest per call, clean to 2,000; campaigns run
+   ~350 talking). Use 16 only if one engine must hold 2,000–3,000; more workers do not pass ~3,000.
+3. **A2 (`event_interval`, `global_queue_interval`)** is worth one cheap A/B at 3,000–3,500 on 16 workers before A4: if
+   the wake-up contention is in the scheduler's global queue, it moves the cliff.
+4. **E3 (STT 100 ms batches)** is the largest real-work saving left: the STT client is ~17% of the CPU.
+5. **Until A4, more than ~3,000 calls on one box means two engines**, each under ~2,000–2,500, which first needs
+   several engines to share campaigns safely (`RUNBOOK.md`, known limits).
+
+### Not measured yet
+
+Real Sarvam and LLM traffic over TLS (the mocks are on the LAN), the direct SIP path at scale (`loadgen` speaks
+AudioSocket only), and hardware counters (cache misses, instructions per cycle): .88 is a VMware VM that exposes none.

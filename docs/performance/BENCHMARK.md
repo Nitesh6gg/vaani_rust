@@ -605,6 +605,118 @@ Compared with the single test calls on the production engine over ARI on Dec 17 
 - Indicative only: one SIP call against two ARI calls of different length and content, and 1-minute buckets on the ARI
   side (their idle share is subtracted). The comparison at scale is still `loadgen` over SIP (not built) or a SIP campaign.
 
+## Load ladder on .88, Dec 24: 300 → 3,500 calls, 8 and 16 workers (OPTIMIZATION_RND phase 0)
+
+**Setup.** `neon` `a347e33`, release build with frame pointers and line tables (`RUSTFLAGS="-C force-frame-pointers=yes"`,
+`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`), as a second process on the production engine box 192.168.26.88 (32 vCPU
+Xeon Gold 6240R, production idle throughout: `vaani_calls_active` 0, checked before each level). `loadgen` (same build)
+on **192.168.26.82** (8 vCPU, same CPU model, 0.43 ms away on the same segment), so the generator no longer shares .88's
+CPU: fake Asterisk over AudioSocket, mock Sarvam STT/TTS, mock LLM (200 ms to first token), mock MinIO (50 ms); calls
+60 s ± 20%, the caller "speaks" every 8 s ± 30%. The engine's Postgres was the throwaway `vaani-loadtest-pg` on .88;
+`loadgen` reached it through an SSH tunnel limited to that port. Engine settings: `LOG_LEVEL=warn`, OTLP off,
+`LOAD_SHED_CPU_PERCENT=0`, and **`NO_CALLER_AUDIO_SECONDS=0`**: the new dead-air rule (`fc9c316`) otherwise ends every
+loadgen call at ~15 s, because the fake caller's line is digital silence between utterances (a first 50-call check had
+224 of 224 calls ended by the engine). The VM exposes no hardware counters (`cycles`, `instructions` "not supported"),
+so profiles are `cpu-clock` samples at 299 Hz per thread with frame-pointer stacks; `perf_event_paranoid` was 1 for the
+test.
+
+**Measured at each level, in the held load:** engine CPU and context switches from `perf stat -p` (30 s on 8 workers, 20 s
+on 16), late 20 ms ticks (`vaani_pacer_drift_ms` > 13 ms) and dropped frames (`vaani_media_queue_dropped_total`) from
+the engine's metrics, a `perf record -g` profile (60 s / 30 s), RSS, threads and open files, and loadgen's own view
+(setup time, agent audio per frame, gaps over 60 ms).
+
+### 8 workers (production's setting), ramp 50/s
+
+| Calls | Engine cores | Core per call | Context switches/s | Late ticks | Dropped frames | Setup p50 / p95 | Agent audio | RSS | .82 (loadgen) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 300 | 1.89 | 0.0063 | 8,188 | 0 | 0 | 6 / 9 ms | 1.00 | 0.6 GB | 1.2 cores |
+| 500 | 2.45 | 0.0049 | 9,973 | 0 | 0 | 7 / 10 ms | 1.00 | 1.0 GB | 1.5 |
+| 1,000 | 3.42 | 0.0034 | 14,090 | 0 | 0 | 7 / 10 ms | 1.00 | 1.8 GB | 1.9 |
+| 1,500 | 4.58 | 0.0031 | 12,463 | 0 | 0 | 8 / 13 ms | 1.00 | 2.2 GB | 2.2 |
+| **2,000** | **5.82** | **0.0029** | 13,797 | **0** | **0** | 9 / 18 ms | **1.00** | 3.0 GB | 2.6 |
+| 2,500 | 6.78 | 0.0027 | 14,119 | 0.52% | 259 | 16 / 62 ms | 0.99 (1,151 gaps) | 4.2 GB | 2.9 |
+| 3,000 | 7.02 | (0.0023) | 13,086 | **12.2%** | **42,171** | 31 / 84 ms | **0.74–0.80** while held | 5.2 GB | 2.9 |
+
+- **2,000 calls is the highest clean level on 8 workers.** At 3,000 the 8 workers are flat out (7.02 cores), late ticks
+  reach 12% and the agent's audio leaves at three-quarters of real time; the box is ~20% busy.
+- **Core per call falls 2.2× from 300 to 2,000 calls**, and in every part of the profile alike, including the VAD, which
+  does fixed work per frame (0.66 → 0.26 thousandths of a core per call). Dense calls keep workers awake and caches warm;
+  not proven (no hardware counters). Context switches per call: 27/s at 300, 6.9/s at 2,000.
+- RSS ≈ 1.5 MB per call to 2,000; the jump at 3,000 is audio queued behind the overloaded workers.
+- Caveat for 2,500 and 3,000: loadgen stops starting calls ~150 s into a level, and the 60 s `perf record` window ran past
+  it, so those two profiles mix held load and drain. Their CPU and late-tick figures come from the `perf stat` window,
+  which sat inside the held load.
+
+### 16 workers, ramp 100/s
+
+| Calls | Engine cores | Core per call | Context switches/s | Late ticks | Dropped frames | Agent audio | RSS | Threads | .88 box | .82 (loadgen) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **3,000** | 10.46 | 0.0035 | **104,304** | 0.21% | 4 | **1.00** | 5.4 GB | 17 | 38% | 5.1 cores (71%) |
+| 3,500 | 11.13 | (0.0032) | 85,045 | **14.7%** | **64,466** | **0.86–0.89** | 6.1 GB | 17 | 41% | 5.5 cores (76%) |
+
+- **16 workers carry 3,000 calls cleanly**, which 8 could not, at ~20% more CPU per call than 8 workers at 2,000, and with
+  **8× the context switches** (104,000/s).
+- **3,500 fails with spare CPU:** 11.1 cores busy out of 16 workers, all 16 workers within 6.2–6.4% of the samples each
+  (no hot thread), box 41%.
+
+### Why 3,500 fails: diagnostic runs (16 workers, 3,500 calls, sampled every 5 s)
+
+`/proc/<pid>/task/*/schedstat` (time the engine's threads were runnable but not running), per-CPU `/proc/stat`,
+`/proc/softirqs`, and the engine's late ticks, from the ramp to the end:
+
+| Calls | Late ticks | Engine cores | Waiting for a CPU | Busiest CPU | Its softirq | Steal | Calls ending/s |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,211 | 0.02% | 4.85 | 0.16 core | 34% | 7.5% | 0 | 0 |
+| 2,213 | 0.02% | 7.54 | 0.25 | 56% | 11.9% | 0 | 0 |
+| 3,210 | 0.84% | 10.46 | 0.15 | 64% | 14.5% | 0 | 0 |
+| 3,500, 1-minute calls | 10–16% | 10.7–11.5 | 0.11–0.16 | 65–76% | 15–21% | 0 | ~58 |
+| 3,500, 3-minute calls, 40–145 s | **9–14%** | 10.7 | 0.12–0.16 | 66–73% | 12–17% | 0 | **0** |
+| 3,500, 3-minute calls, 150–211 s | 8–14% (one 19%) | 10.8–11.3 | 0.11–0.15 | 67–73% | 15–24% | 0 | ~45–50 |
+
+- **Not CPU, not the VM:** the threads wait for a CPU ~0.14 core's worth, the same at 700 calls as at 3,500; no CPU is
+  saturated; steal 0.
+- **Not call start or end:** with 3-minute calls, not one call started or ended for 100 s and 9–14% of ticks were still
+  late. Recording, upload and setup are not the cause.
+- **A cliff, not a slope:** 0.8% late at 3,210 calls, 10–15% at 3,500, with engine CPU almost flat (10.5 → 10.7 cores).
+- **Timers:** 13–16% of the samples carry tokio timer frames (`Handle::reregister`, `TimerEntry` drop,
+  `process_at_time`): re-arming each call's 20 ms sleep, 175,000 times a second at 3,500 calls. Firing them in the driver
+  is only 2.1% (~0.25 core), so no single timer thread is full. With tokio wake-up and sync at ~15% and 85–104K context
+  switches/s, the likeliest cause is contention in tokio's shared timer and wake-up structures as per-call ticks grow;
+  not proven.
+
+### Where the CPU goes (profile shares; each sample charged to the frame nearest the leaf that matches a part)
+
+| Part | 8 w · 300 | 8 w · 1,000 | 8 w · 2,000 | 16 w · 3,000 | 16 w · 3,500 |
+|---|---:|---:|---:|---:|---:|
+| tokio wake-ups and sync | 12.6% | 13.6% | 13.9% | 15.7% | 14.9% |
+| kernel: network (send/receive, `vmxnet3`, conntrack) | 12.6% | 13.7% | 13.6% | 12.7% | 13.6% |
+| STT client (incl. base64) | 8.8% | 13.2% | 13.8% | 12.4% | 12.8% |
+| earshot VAD | 10.5% | 9.1% | 8.9% | 7.9% | 8.1% |
+| tokio timers | 4.5% | 6.4% | 7.2% | 7.8% | 7.3% |
+| kernel: other | 8.9% | 7.5% | 7.1% | 6.8% | 6.8% |
+| AudioSocket media | 4.3% | 5.8% | 6.3% | 5.5% | 5.7% |
+| agent logic | 4.2% | 5.3% | 5.7% | 5.0% | 5.1% |
+| kernel: wake and park | 10.0% | 6.7% | 5.5% | 10.5% | 8.9% |
+| libc, allocation, other | 13.2% | 6.0% | 5.5% | 4.5% | 4.7% |
+| kernel: memory | 3.7% | 4.6% | 4.2% | 3.1% | 3.3% |
+| WebSocket / TLS / JSON | 3.0% | 3.2% | 3.2% | 3.0% | 3.0% |
+| ARI, call setup, DB | 1.2% | 1.5% | 1.9% | 2.3% | 2.6% |
+| tokio I/O driver | 1.4% | 1.9% | 1.9% | 1.7% | 1.9% |
+| recording / upload, TTS, LLM | 1.1% | 1.4% | 1.3% | 1.2% | 1.3% |
+| **Engine core per call** | 0.0063 | 0.0034 | 0.0029 | 0.0035 | (0.0032) |
+
+- At 2,000 calls on 8 workers, in thousandths of a core per call (2.91 in all): kernel network 0.40, tokio wake-ups 0.40,
+  STT 0.40, VAD 0.26, tokio timers 0.21, kernel other 0.21, AudioSocket 0.18, agent 0.17, kernel wake and park 0.16,
+  other 0.16, kernel memory 0.12, WebSocket/JSON 0.09, the rest 0.15.
+- **Runtime overhead** (tokio wake-ups, timers, I/O driver, kernel wake and park) is **28.5%** at 2,000 calls; the
+  **kernel** another 24.9%. Over half the engine's CPU is still moving and scheduling small pieces, as in production's
+  Dec 11 profile (6.72 thousandths at ~300 talking on 32 workers with real providers, against 6.29 here).
+- A first pass that charged a sample to any frame in its stack put the agent's whole per-call loop under "ARI" (17%),
+  because the call task is spawned from the ARI code; the table above charges the frame nearest the leaf.
+
+**What these runs do not show:** real Sarvam and LLM traffic over TLS (mocks on the LAN), direct SIP at scale (loadgen
+speaks AudioSocket only), and hardware-counter data. Raw files on .88: `~/lt2/` (perf data, metrics snapshots, `diag*.tsv`).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
