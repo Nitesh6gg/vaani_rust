@@ -2,7 +2,7 @@
 
 Research only, written Dec 22, 2026: nothing here is built yet. The aim is the lowest CPU per talking call, for the whole
 application (ARI and the direct SIP path on the `sip` branch). The starting points are our own measurements, all in
-`docs/BENCHMARK.md`: the production `perf` profile of Dec 11 (~300 talking, ARI path), the direct SIP echo bench on .88
+`docs/performance/BENCHMARK.md`: the production `perf` profile of Dec 11 (~300 talking, ARI path), the direct SIP echo bench on .88
 (Dec 22, on `sip`), and the allocator and SIMD/JSON tests (Nov 14, Dec 10). Every saving below is an **estimate** until it
 is measured.
 
@@ -206,7 +206,7 @@ About 3× less engine CPU, and about 5× less for the whole system once Asterisk
 
 **Measure each step on its own,** interleaved A/B on the same box. Main number: core per talking call. Also hold: zero late
 ticks, zero dropped frames, unchanged transcript quality. Earlier tests showed a 2–3% "gain" can sit inside 12% run-to-run
-noise, so small changes need several runs. Record every result in `docs/BENCHMARK.md`.
+noise, so small changes need several runs. Record every result in `docs/performance/BENCHMARK.md`.
 
 ## 5. Decisions needed before the later phases
 
