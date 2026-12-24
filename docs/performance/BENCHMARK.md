@@ -29,7 +29,7 @@ The same names, labels and histogram buckets the Go engine exports, so one set o
 | `vaani_post_call_running`, `vaani_post_call_waiting` | ended calls writing their Dograh record (`POST_CALL_WORKERS` at most), and waiting for a worker. Waiting that keeps growing means MinIO or Postgres is slower than calls end: recordings pile up in memory |
 | `vaani_db_pool_in_use`, `vaani_db_pool_waiting`, `vaani_db_pool_max`, `vaani_db_pool_timeouts_total` | the Dograh Postgres pool: connections in use, callers waiting, its size, callers that gave up waiting. Waiting above 0 for more than a moment means the pool is too small or something holds connections |
 | `vaani_cpu_load_ratio`, `vaani_overloaded`, `vaani_calls_rejected_total{reason,direction}`, `vaani_calls_setup_timeout_total`, `vaani_orphan_channels_hung_up_total` | CPU guard and call-setup safety nets |
-| `vaani_campaign_*` | outbound campaigns (see `OUTBOUND.md`) |
+| `vaani_campaign_*` | outbound campaigns (see `docs/architecture/OUTBOUND.md`) |
 
 Differences to keep in mind when comparing:
 - `vaani_media_watchdog_timeouts_total` counts the event of a call's media ending after `MEDIA_DEAD_TIMEOUT_SECONDS`
@@ -162,13 +162,13 @@ metrics scraped every 10 s. Release build.
   out (`campaign.release_failed`, `campaign.breaker_failed`, `campaign.limit_failed`). An unreleased slot holds one
   of the 400 until its stale timeout expires, so the effective cap was a little lower. Three bursts (17:41:10,
   17:44:15-20, 17:45:25-30 IST), each with a dip in the dial rate and in caller transcripts. The Go engine logged
-  none, but go-redis waits 5 s and retries 3 times, which hides a short stall; see `CAMPAIGN_25_REPORT.md`.
+  none, but go-redis waits 5 s and retries 3 times, which hides a short stall; see `docs/reports/CAMPAIGN_25_REPORT.md`.
 - 4 setup failures: 3 `bind media port …: Address already in use` (a port handed out again while still in use) and
   1 externalMedia 500 from Asterisk.
 - Asterisk (separate 4-core box, `htop` during the run): its process row at 74–86% of one core, the box at
   19–26%. **Corrected Nov 15:** this was first read as "the main thread, close to its limit". The row was the whole
   process summed over its threads (the first thread's own counter shows 0.8 CPU-seconds in 17 weeks), so no thread was
-  saturated. See `ASTERISK.md`.
+  saturated. See `docs/operations/ASTERISK.md`.
 - STT audio sent: 20,672 s for 34,807 s of calls (59%).
 
 **Nov 15, 2026 — campaign 25 again (`test_R_4K`), second sustained real campaign on Rust, ~150 talking**
@@ -177,7 +177,7 @@ metrics scraped every 10 s. Release build.
   15:43 IST (10:13 UTC) onward; the campaign was started by hand, and an Asterisk monitor and SigNoz were read during
   it. Org limits were not re-checked in this run (they were 400 concurrent / 35 per second on Nov 11). This was not a
   clean end-to-end figure set: the run was read while it was still ramping, and the monitor script stopped at 15:40
-  (before the campaign), so the Asterisk numbers are 10-second hand samples (`ASTERISK.md`).
+  (before the campaign), so the Asterisk numbers are 10-second hand samples (`docs/operations/ASTERISK.md`).
 - Outcomes (`vaani_campaign_outcomes_total`, 2,697 resolved): **1,245 connected (46%)**, 1,016 no-answer, 421
   rejected, 10 failed, 5 busy. `call.summary` count 1,245 = connected. Average call **18.2 s** (22,692 s / 1,245).
 - **CPU: 235.7 CPU-s for 22,692 talk-s = 0.0104 core per talking call**, the same as Nov 11 (0.0101). Peak RSS 674 MB.
@@ -200,10 +200,10 @@ metrics scraped every 10 s. Release build.
   "Rate limit exceeded" from Sarvam through Bifrost, on the key named `sarvam_test_key` (`sarvam-105b-conversations`).
 - **Redis still stalls in bursts**, with the pool of 4 and the 5 s timeout in place: 103 `campaign.redis_slow` logs, the
   slowest 1,813 ms (slot release), 1,285 ms (rate limiter), 1,240 ms (slot limiter), concentrated at 15:44-15:45 IST as
-  the dial burst began. Redis runs in Docker on the shared `master` box; the cause is not found (`TECH_DEBT.md` #15).
+  the dial burst began. Redis runs in Docker on the shared `master` box; the cause is not found (`docs/architecture/TECH_DEBT.md` #15).
 - Caller audio: **11,850 frames dropped** (1.0% of the ~1.13 M frames in 22,692 s) and **137,048 heard late** (12%: kept,
   not lost, thanks to the late-frame path). Nov 11 dropped 0.9% (that report had no late count). Which calls lost
-  frames was not looked at yet (`TECH_DEBT.md` #18).
+  frames was not looked at yet (`docs/architecture/TECH_DEBT.md` #18).
 - Database pool: at most 4.8 connections in use of 80. Post-call backlog: up to ~23 jobs waiting (1-min average).
   ARI event queue in the engine: at most 5.5.
 - 36 `tts.clip_missing` (the recording `34bk399q` still missing), 17 `channel.orphan` warnings, 1 `tts.error`.
@@ -214,7 +214,7 @@ metrics scraped every 10 s. Release build.
 - **What it does not show:** the Asterisk limit (the run stayed at about 150 talking), a steady-state CPU figure (it
   was read mid-ramp), or why Redis stalls.
 
-**Nov 17, 2026 — campaign 26 resumed, first run with the engine next to Asterisk** (full report: `CAMPAIGN_26_REPORT.md`)
+**Nov 17, 2026 — campaign 26 resumed, first run with the engine next to Asterisk** (full report: `docs/reports/CAMPAIGN_26_REPORT.md`)
 
 - **Box changed:** 192.168.26.88 (32 cores, 62 GB, Docker), on Asterisk's and the data server's network (0.5 ms), instead of
   192.168.36.19 at the other site (18.5 ms through firewalls). Same media code as Nov 15 (only `e7a29a2`, barge-in, since).
@@ -227,11 +227,11 @@ metrics scraped every 10 s. Release build.
 - **Media:** caller frames dropped **1** (Nov 15: 11,850), late 162,668 (9.4%, heard), agent frames dropped 0, pacer
   p99 ≤ 0.5 ms, 2 `media.dead`. Asterisk: **0** AudioSocket poll timeouts (Nov 15: 241). Dialer: **0** `redis_slow` (Nov 15: 103).
 - **Caller audio missing** in 121 calls (8.4%) under half, 35 (2.4%) under a tenth: trunk or Asterisk, not the engine
-  (`TECH_DEBT.md` #22).
+  (`docs/architecture/TECH_DEBT.md` #22).
 - **Latency** (histograms): STT endpoint p50 86 / p95 171 ms; LLM first token 288 / 905 ms; TTS first audio 397 / 1,085 ms
   (Nov 15 TTS p95 1,951). Per-call reply p95 (p95 across calls) 2.1 s.
 - LLM: 2,460 HTTP 429 attempts, 321 failed turns, 320 fallback lines (209 calls). 87 `tts.clip_missing`.
-- Interruptions: 1,023 pauses, 677 confirmed (66%); 157 resumed on noise with p90 **10 s** of silence (`TECH_DEBT.md` #23).
+- Interruptions: 1,023 pauses, 677 confirmed (66%); 157 resumed on noise with p90 **10 s** of silence (`docs/architecture/TECH_DEBT.md` #23).
 - Asterisk peak 1.03 of 4 cores busy; data server 0.85 of 8.
 
 **Dec 1, 2026 — campaign 26 resumed, a 30-second burst over two trunks**
@@ -443,6 +443,167 @@ metrics scraped every 10 s. Release build.
 - **What it does not show:** where the extra STT seconds come from, why the per-call `sendto` cost rose, or Asterisk's limit
   measured rather than projected.
 
+
+## Direct SIP calls (`TELEPHONY=sip`), Dec 19, development sandbox, not production
+
+What the SIP path costs per call: SIP dialog + RTP in, G.711 decode and 8→16 kHz, the 20 ms writer with 16→8 kHz and
+encode, RTP out. `bench_sip_calls` (`src/sip/bench.rs`) places N calls through the placer's own pieces (endpoint,
+INVITE, answer parse, `media::spawn`) against SIPp peers on loopback (`rnd/direct-sip/sipp/uas_pcmu.xml`: 183 + 200
+with SDP, then real speech streamed until the BYE), 20 calls/s, with the agent replaced by an echo of the newest caller
+frame each tick. Process CPU and RSS over a 30 s window after a 10 s settle. The box: 4 cores, 15 GB, and the SIPp peers
+(one per 90 calls) on the same cores.
+
+`BENCH_CALLS=1000 cargo test --release bench_sip_calls -- --ignored --nocapture`
+
+| Calls | Cores | Core per call | RSS | Caller frames dropped | Ticks late > 5 ms | RTP dropped (pt / malformed) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 0.18 | 0.00092 | 39 MB | 0 | 0 of 300k | 0 / 0 |
+| 500 | 0.53 | 0.00105 | 78 MB | 0 | 0 of 751k | 0 / 0 |
+| 1,000 | 0.90 | **0.00090** | 139 MB | 0 | 151 of 1.5M (0.01%) | 0 / 0 |
+
+- Pass mark was ≤ 0.002 core per call at 1,000 with no dropped frames: met. The late ticks at 1,000 are the shared box
+  (twelve SIPp processes streaming 1,000 calls beside the engine), as in the R&D's run (125 at 1,000 on the same box).
+- For scale: the whole engine costs 0.0077 core per talking call over ARI (Dec 11) and Asterisk 0.0040 on its own box;
+  the SIP path in-process is ~0.001, about a quarter of Asterisk's, with no second machine. Half the R&D spike's RSS
+  (139 vs 248 MB at 1,000): fixed 640-byte frames and one UDP socket per call, no RustRTC.
+- Own RTP module vs RustRTC (plan Task 12 step 2): not needed. RustRTC was never used: the media plane was written as
+  our own small RTP module from the start (plan Task 6 ruling), so there is no per-frame `Bytes` to profile.
+- Not yet measured: the audio check (20 Dec 11 recordings through the SIP path vs through Asterisk, real STT,
+  transcripts side by side). It needs the recordings, Sarvam keys and the Asterisk box; it is on the real-calls checklist.
+
+### Rerun on the production engine box, Dec 22
+
+The same `bench_sip_calls` on 192.168.26.88 (32 cores, 62 GB, Debian 12), as user `claude` beside the production
+engine (idle then: load average 0.2). SIPp is Debian's `sip-tester` 3.6.1, which has no `-min_rtp_port`/`-max_rtp_port`
+(SIPp 3.7+). Unwrapped, every SIPp exits at start and every call fails while the bench still prints `ok`. A wrapper
+script mapped `-min_rtp_port X` to `-mp X` and dropped `-max_rtp_port`. Built from `sip-test-call` (`eef21dc`).
+
+| Calls | Worker threads | Up | Failed | Cores | Core per call | RSS | Caller frames dropped | RTP dropped (pt / malformed) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 32 (default) | 100 | 0 | 0.51 | 0.0051 | 26 MB | 0 | 0 / 0 |
+| 500 | 32 (default) | 500 | 0 | 2.43 | 0.0049 | 84 MB | 0 | 0 / 0 |
+| 1,000 | 32 (default) | 1,000 | 0 | 6.90 | 0.0069 | 142 MB | 0 | 0 / 0 |
+| 1,000 | 8 | 1,000 | 0 | 3.04 | 0.0030 | 135 MB | 0 | 0 / 0 |
+| 1,000 | **4** | 1,000 | 0 | **2.06** | **0.0021** | 134 MB | 0 | 0 / 0 |
+
+- Every call came up and stayed up; no caller frame or RTP packet was dropped.
+- **The CPU follows the runtime's worker count, not the work.** The same 1,000 calls cost 2.06 cores on 4 workers and
+  6.90 on 32 (`TOKIO_WORKER_THREADS`; the test runtime defaults to one per core). The extra is threads waking and
+  stealing work, not media. With 4 workers it is 0.0021, near the sandbox's 0.0009 on its 4 cores and at the pass mark.
+- The production binary (`#[tokio::main]`) also starts one worker per core, 32 on .88, so it likely pays the same
+  overhead. Measure with `loadgen` and `TOKIO_WORKER_THREADS` before changing it: the real agent needs far more CPU
+  per call than this echo.
+- **Late ticks can't be read from this bench:** it printed −64, −132, −140 and −298. It reads the `le="5"` bucket and
+  the count from two separate `/metrics` renders, and about 50,000 ticks a second pass between them at 1,000 calls, so
+  the difference is noise of a few hundred. Reading both from one render fixes it. The true count is within that noise
+  of zero, out of 1.5 M ticks.
+- SIPp's own CPU (up to 12 processes on the same box) is not in these numbers.
+- Since fixed in the bench (`sip` branch): SIPp below 3.7 gets `-mp` (no wrapper needed), a SIPp that exits at start or
+  any failed call fails the bench, and the late-tick count reads the bucket and the count from one render (100 calls in
+  the sandbox: `late_ticks_over_5ms=0 of 150200`).
+- **Worker threads, what to do:** `TOKIO_WORKER_THREADS` already works for the engine (tokio reads it; no code). Don't
+  hard-cap it in `main`: the right number depends on the box and on the real agent's load (STT/TTS WebSockets, LLM
+  streams, VAD), which this echo bench doesn't have. Run `loadgen` (`docs/performance/LOADTEST.md`) on .88 at the target call count
+  with 32, 16 and 8 workers; if a smaller count holds the same calls with no late ticks and lower CPU, set it in the
+  service's environment. Not measured yet.
+- **First real test call** (org 7 / workflow 27, caller ID 7317185739 → server225, 17:55:12 IST, Call-ID
+  `vaani-sip-34310930b5ea6`): server225 sent `100 Trying`, then `603 Declined` 0.2 s later. Our INVITE matched
+  `src/sip/fixtures/`, so the decline is server225's own dialplan: check on .225 which context the call from
+  192.168.26.88 lands in and what it does with that caller ID and number (`asterisk -rvvv`, `sip set debug ip
+  192.168.26.88`, the `[from-...]` context for the peer).
+
+### Bench rerun and first connected call, Dec 23
+
+**Bench, latest `sip` (`8d6a088`), Debian's SIPp 3.6.1 with no wrapper** (the bench now passes `-mp` itself). Late
+ticks now come from one render, so these are the first readable ones:
+
+| Calls | Worker threads | Up | Failed | Cores | Core per call | RSS | Ticks late > 5 ms | Caller frames / RTP dropped |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 32 | 100 | 0 | 0.51 | 0.0051 | 25 MB | 0 of 150,200 | 0 / 0 |
+| 500 | 32 | 500 | 0 | 2.59 | 0.0052 | 81 MB | 0 of 751,000 | 0 / 0 |
+| 1,000 | 32 | 1,000 | 0 | 6.99 | 0.0070 | 141 MB | **0 of 1,501,888** | 0 / 0 |
+| 1,000 | 8 | 1,000 | 0 | 3.08 | 0.0031 | 134 MB | **0 of 1,501,823** | 0 / 0 |
+
+- Not one 20 ms tick was more than 5 ms late at 1,000 calls, on 32 or 8 workers. CPU repeats Dec 22 within 3%.
+
+**First connected call over direct SIP** (16:46:47 IST, run 37915, Call-ID `vaani-sip-ce134331c5be8`): engine on .88,
+`TELEPHONY=sip`, `CAMPAIGNS_ENABLED=0`, `OUTBOUND_TEST_CALL` to a tester's mobile as org 7 / workflow 27; the release
+binary was built Dec 22 from `sip-test-call` (`eef21dc`). The peers file listed only voice_agent_230, so a wrong route
+could not dial anything.
+
+- **Caller ID first.** The engine keeps one caller ID per workflow (`workflow_cli` in `dograh/outbound.rs`); with
+  several numbers mapped to one workflow the last one stored wins. Org 7 had all four of its numbers on workflow 27, so
+  it always picked 7317185739 (server225, which declines .88 with 603). After 7317185738/39 were moved to workflow 56,
+  workflow 27 dials as 7313744525, in voice_agent_230's range.
+- **SIP:** `100 Trying` in 3 ms, `183` with SDP after 1.1 s (98 early-media frames discarded), answered after 8 s.
+  The agent's BYE got `200 OK`. So .230 already accepts INVITEs from .88; no allow-list change was needed there.
+- **Media:** PCMU, 2,956 RTP packets in, 0 gaps, 0 dropped (payload type, malformed or wrong source). The tester
+  heard clear audio both ways and the recording (1.9 MB, in MinIO) is clear.
+- **The agent:** 59 s, 5 caller turns and 5 replies, all four answers transcribed correctly and extracted
+  (`name`, `voter_primary_issue`, `preferred_party`), ended by the workflow's End Call node. Barge-in: 1 confirmed
+  (reply cut), 3 false interruptions resumed. Caller wait (end of speech to the agent's first audio) 0.67–1.59 s,
+  1.15 s on average; LLM first token 1.49 s and 0.98 s in the two turns that logged it. No WARN or ERROR in the log.
+- **Dograh:** run completed, `user_qualified`, 33 events, recording uploaded. `run.usage_cycle_missing` for org 7: the
+  org has no current usage cycle in Dograh, so its usage wasn't updated (org setup, not the call).
+- **Not measured:** the call's CPU and memory. The test engine's metrics (`:9093`) aren't scraped and SigNoz has no
+  process metrics for `vaani-sip-test`; one call is also below what a process-wide counter can resolve. Per-call cost
+  needs a load test through a peer (the bench above covers the SIP media path; `loadgen` covers the agent).
+
+### More real calls, Dec 23: hangups, unanswered calls, the barge-in floor
+
+Same setup (one call each, the tester's mobile, peers file with voice_agent_230 only); runs 37918–37921 add
+`VAD_MIN_DBFS=-45`. Every call ended with the right SIP exchange and no stuck dialog or port.
+
+| Run | IST | Case | What .230 sent | Engine | Dograh |
+|---|---|---|---|---|---|
+| 37916 | 18:04 | Rejected while ringing | 183, then 480 after 23 s | ACK | no-answer (cause 19) |
+| 37917 | 18:13 | Answered; caller hung up mid-reply | 200 after 5.7 s, then BYE after 45 s | 200 to the BYE, reply cut | `user_hangup`, recording 1.5 MB |
+| 37918 | 18:20 | Answered; barge-in floor test | 200, 58 s; agent's BYE got 200 | 2/2 interruptions, 0 false stops | `user_qualified` |
+| 37919 | 21:59 | Busy (on another call) | 183 after 7.8 s, then nothing | CANCEL at 30 s; 200 + 487, ACK | no-answer (`ring_timeout`) |
+| 37920 | 22:00 | Busy, again | 183 after 1.1 s, then nothing | CANCEL at 30 s; 200 + 487, ACK | no-answer (`ring_timeout`) |
+| 37921 | 22:04 | Switched off (airplane mode) | 183 (`P-Early-Media: sendonly`), then 480 after 15 s | ACK | no-answer (cause 19) |
+
+- **The network can't tell the unconnected cases apart.** Both 480s (rejected, switched off) carry
+  `Reason: Q.850;cause=31;text="Normal, unspecified"`, and a busy phone (call waiting on) only rings. No 486, 603 or
+  404 came back. So every unconnected call is no-answer, which campaigns retry. Telling them apart (Q.850 20
+  unreachable, 21 rejected, 17 busy, 1 invalid number) needs .230's carrier cause passed through unchanged, or reading
+  the network's announcement in the early media (discarded today). Left for later; the provider is another team.
+- **Hangups:** the caller's BYE (37917) ended the call at once: summary logged within 1 ms, Dograh run with its
+  recording 0.9 s later. The agent's BYE (37915, 37918) got 200.
+- **Sparse RTP:** 37917 and 37918 got 86 and 631 packets in 45 and 58 s: the far end sent audio only while the caller
+  spoke (37915 got a steady 50/s). The engine fills missing ticks with silence for the STT and VAD, so turns,
+  barge-in and the recording were unaffected. The tester heard every word; Sarvam turned one "बीजेपी" into "हाँ।"
+  (37918; it is in the recording, so an STT miss, not lost audio).
+- **Barge-in floor:** run 37915 (no floor) had 3 false stops, two from sound at −52 dBFS. Run 37918 at −45 had none
+  while the tester made background noise, and caught both real interruptions (−22.4, −25.8). Production has
+  `VAD_MIN_DBFS=-45` since 18:29 IST Dec 23 (`tools/vadlab/RESULTS.md`, "Real calls · Dec 23").
+- Not SIP: the workflow 27 LLM called the previous node's `move_to_main_agenda` after the transition (37917, 37918;
+  ignored with a WARN), and a bare "हाँ" said as acknowledgement is taken as the answer.
+
+### One call's CPU: direct SIP vs the Asterisk path, Dec 23
+
+The SIP test engine's own CPU (`utime + stime` from `/proc/<pid>/stat`, sampled every second; 32 tokio workers, the
+default, as production had on Dec 17), first idle for 59 s, then through one full call: run 37922, 23:28–23:30 IST, answered
+at 23:28:35, agent's BYE at 23:30:02 (87.8 s), 10 caller turns, 5 barge-ins (1 false), `user_qualified`, recording 2.8 MB.
+Compared with the single test calls on the production engine over ARI on Dec 17 (SigNoz `process_cpu_seconds_total`,
+1-minute rate, also 32 workers, `vaani_calls_active` 1 and nothing else running).
+
+| | Direct SIP, run 37922 | ARI, run 37828 | ARI, run 37829 |
+|---|---:|---:|---:|
+| Call length | 87.8 s | 56 s | 84 s |
+| Engine CPU during the call | 1.82 CPU-s | 1.12 CPU-s (2 min) | 1.67 CPU-s (3 min) |
+| Engine idle, subtracted | 0.0003 core | 0.0006 core | 0.0006 core |
+| **Engine core per call** | **0.0204** | **0.0187** | **0.0186** |
+| Asterisk (26.249) | not in the path | not measurable for one call | not measurable for one call |
+
+- Ringing (23 s) cost 0.01 CPU-s; the engine's RSS went 14.3 → 25.0 MB during the call and 21.2 MB after the BYE.
+- **The SIP engine spends about 0.002 core more per call**: the RTP, G.711 and 8↔16 kHz work Asterisk did, in line with
+  the bench (0.0009–0.0031). Asterisk spends 0.0040 per talking call on its own box at scale (Dec 11), so direct SIP
+  costs less in total, on one box instead of two.
+- **One call is not the per-call cost at scale:** the 20 ms ticks, worker wake-ups and connection overheads are shared
+  across calls, so 300 talking cost 0.0077 per call on Dec 11, not 0.019. Size capacity from campaign figures.
+- Indicative only: one SIP call against two ARI calls of different length and content, and 1-minute buckets on the ARI
+  side (their idle share is subtracted). The comparison at scale is still `loadgen` over SIP (not built) or a SIP campaign.
 
 ## Allocator comparison (Nov 14, development sandbox, not production)
 

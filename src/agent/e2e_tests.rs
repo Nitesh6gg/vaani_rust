@@ -94,6 +94,7 @@ async fn rig_tuned(
         ack_filter: true,
         ack_end_margin: Duration::from_millis(300),
         idle_timeout: Duration::ZERO,
+        no_caller_audio: Duration::ZERO,
         max_duration: Duration::ZERO,
         llm_max_failed_turns: 3,
         llm_fallback_text: String::new(),
@@ -196,6 +197,7 @@ async fn llm_opening_is_spoken_in_full_then_agent_listens() {
     let (mut s, fin) = r.done.await.unwrap();
     fin.finish(&mut s).await;
     assert_eq!(s.user_turns, 1);
+    assert_eq!(s.errors.get("audio_missing"), None, "every reply was heard: {:?}", s.errors);
 }
 
 #[tokio::test]
@@ -401,6 +403,7 @@ async fn bench_concurrent_agents() {
             ack_filter: true,
             ack_end_margin: Duration::from_millis(300),
             idle_timeout: Duration::ZERO,
+            no_caller_audio: Duration::ZERO,
             max_duration: Duration::ZERO,
             llm_max_failed_turns: 3,
             llm_fallback_text: String::new(),
@@ -914,6 +917,145 @@ async fn after_its_hangup_the_agent_takes_no_turns_and_max_duration_hangs_up_aga
     assert_eq!(r.llm_reqs.lock().unwrap().len(), turns, "no turn after the agent's own hangup");
 
     assert!(drain_until(&mut r, Duration::from_secs(4), |r| r.hangups.load(SeqCst) == 2).await, "max duration hangs up again");
+    r.cancel.cancel();
+    let _ = r.done.await.unwrap();
+}
+
+/// Feeds the agent one frame of `level` (±, alternating samples) every 20 ms until cancelled, as a line does.
+fn feed(r: &Rig, level: i16) -> CancellationToken {
+    let (tx, stop) = (r.inbound.clone(), CancellationToken::new());
+    let mut f = SILENCE;
+    for (i, c) in f.chunks_exact_mut(2).enumerate() {
+        c.copy_from_slice(&(if i % 2 == 0 { level } else { -level }).to_le_bytes());
+    }
+    let s = stop.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        while !s.is_cancelled() {
+            tick.tick().await;
+            let _ = tx.try_send(f);
+        }
+    });
+    stop
+}
+
+/// A dead line from the start: nothing but digital silence after the greeting (as Asterisk sends when the caller's
+/// audio never reaches it; over SIP, no packets at all, which the agent hears as the same zeros). The call ends after
+/// `no_caller_audio` with no "are you there?" turns, even though the idle timer is shorter.
+#[tokio::test]
+async fn a_caller_who_sends_no_audio_is_hung_up_without_idle_turns() {
+    let wf =
+        Workflow { start: 0, nodes: vec![Node { name: "start".into(), prompt: "p".into(), allow_interrupt: true, ..Default::default() }] };
+    let mut r = rig_tuned(
+        wf,
+        5,
+        |_| sse("Hello."),
+        |c| {
+            c.idle_timeout = Duration::from_millis(150);
+            c.no_caller_audio = Duration::from_millis(400);
+        },
+    )
+    .await;
+    let stop = feed(&r, 0);
+    assert!(drain_until(&mut r, Duration::from_secs(3), |r| r.hangups.load(SeqCst) == 1).await, "a dead line is hung up");
+    assert_eq!(r.llm_reqs.lock().unwrap().len(), 1, "the greeting only: no LLM turn spent on a dead line");
+    stop.cancel();
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.end_reason, Some("no_caller_audio"));
+}
+
+/// A live line carries background noise even when nobody speaks (-65 to -70 dBFS on real calls): that is a quiet
+/// caller, not dead air. The idle prompts handle them as before.
+#[tokio::test]
+async fn a_quiet_caller_on_a_live_line_gets_the_idle_prompts_not_dead_air() {
+    let wf =
+        Workflow { start: 0, nodes: vec![Node { name: "start".into(), prompt: "p".into(), allow_interrupt: true, ..Default::default() }] };
+    let mut r = rig_tuned(
+        wf,
+        5,
+        |_| sse("Hello."),
+        |c| {
+            c.idle_timeout = Duration::from_millis(300);
+            c.no_caller_audio = Duration::from_millis(200);
+        },
+    )
+    .await;
+    let stop = feed(&r, 20); // about -64 dBFS
+    assert!(drain_until(&mut r, Duration::from_secs(4), |r| r.hangups.load(SeqCst) == 1).await, "silent twice: the agent hangs up");
+    assert_eq!(r.llm_reqs.lock().unwrap().len(), 3, "the greeting, \"are you there?\" and the goodbye");
+    stop.cancel();
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.end_reason, Some(super::calllog::CALLER_SILENT));
+}
+
+/// E1: a reply that played to its end but sent the caller no sound (the TTS returned nothing, or silence) is our own
+/// fault, never the line's: it is counted as an error of the call (`audio_missing`), and logged.
+#[tokio::test]
+async fn a_reply_that_sent_no_sound_is_counted_as_audio_missing() {
+    let mut r = rig(0, true, "Hello caller.").await; // the TTS answers every text with no audio
+    assert!(drain_until(&mut r, Duration::from_secs(3), |r| r.llm_reqs.lock().unwrap().len() == 1).await);
+    // The caller speaks and gets a turn: the first reply had ended (a transcript during it would be ignored).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"hello?"}}"#.into()).unwrap();
+    assert!(drain_until(&mut r, Duration::from_secs(3), |r| r.llm_reqs.lock().unwrap().len() == 2).await, "the caller's turn");
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert!(s.errors.get("audio_missing").is_some_and(|n| *n >= 1), "{:?}", s.errors);
+}
+
+/// Sends a final transcript and waits until the agent has had time to take it.
+async fn say(r: &mut Rig, text: &str) {
+    r.stt_tx.send(format!(r#"{{"type":"data","data":{{"transcript":"{text}"}}}}"#)).unwrap();
+    drain_until(r, Duration::from_millis(150), |_| false).await;
+}
+
+/// E3: "hello? hello? hello?" after the agent has really spoken (2.4 s of audible greeting here) is a caller who
+/// can't hear it: the call ends, as `caller_cannot_hear`, whatever the agent was doing.
+#[tokio::test]
+async fn three_hellos_after_the_agent_spoke_end_the_call_as_caller_cannot_hear() {
+    let mut r = rig(120, true, "Namaste, main Vaani bol rahi hoon.").await;
+    assert_eq!(collect_tone(&mut r, 120, Duration::from_secs(5)).await, 120, "the greeting plays");
+    say(&mut r, "हेलो?").await;
+    say(&mut r, "Hello? Hello?").await;
+    assert!(drain_until(&mut r, Duration::from_secs(2), |r| r.hangups.load(SeqCst) == 1).await, "three hellos: the agent hangs up");
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.end_reason, Some("caller_cannot_hear"));
+}
+
+#[tokio::test]
+async fn saying_the_agent_cant_be_heard_ends_the_call() {
+    let mut r = rig(120, true, "Namaste.").await;
+    assert_eq!(collect_tone(&mut r, 120, Duration::from_secs(5)).await, 120);
+    say(&mut r, "आवाज़ नहीं आ रही").await;
+    assert!(drain_until(&mut r, Duration::from_secs(2), |r| r.hangups.load(SeqCst) == 1).await);
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.end_reason, Some("caller_cannot_hear"));
+}
+
+/// Before the agent has been audible for 2 s, "hello?" is how a caller answers the phone, and an answer between hellos
+/// starts the count over.
+#[tokio::test]
+async fn hellos_before_the_agent_was_heard_or_between_answers_dont_end_the_call() {
+    let mut r = rig(10, true, "Namaste.").await; // 0.2 s of audible speech per reply
+    assert_eq!(collect_tone(&mut r, 10, Duration::from_secs(5)).await, 10);
+    for t in ["हेलो?", "हेलो?", "हेलो?"] {
+        say(&mut r, t).await;
+    }
+    assert_eq!(r.hangups.load(SeqCst), 0, "the agent was never audible for long: these hellos are no sign");
+    r.cancel.cancel();
+    let _ = r.done.await.unwrap();
+
+    let mut r = rig(120, true, "Namaste.").await;
+    assert_eq!(collect_tone(&mut r, 120, Duration::from_secs(5)).await, 120);
+    for t in ["हेलो?", "हेलो?", "हाँ बोलिए", "हेलो?"] {
+        say(&mut r, t).await;
+    }
+    drain_until(&mut r, Duration::from_millis(300), |_| false).await;
+    assert_eq!(r.hangups.load(SeqCst), 0, "an answer resets the count");
     r.cancel.cancel();
     let _ = r.done.await.unwrap();
 }

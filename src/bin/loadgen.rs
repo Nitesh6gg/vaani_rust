@@ -7,7 +7,7 @@
 //! silence, and reads the agent's audio back. The mock STT "hears" the caller say something every
 //! `--turn-secs`, which drives an LLM request and a TTS reply, as on a real call.
 //!
-//! See `docs/LOADTEST.md`. Run `loadgen --help` for the options.
+//! See `docs/performance/LOADTEST.md`. Run `loadgen --help` for the options.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};

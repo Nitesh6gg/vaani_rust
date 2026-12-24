@@ -24,6 +24,7 @@ use super::{
     backchannel::backchannel,
     calllog::{self, CallLog, Summary},
     extract::{self, Finisher},
+    hearing,
     recorder::MixRecorder,
     recordings::{ClipRouter, RECORDING_MARKER, strip_recording_refs},
     sttgate::{GateConfig, SttGate},
@@ -68,6 +69,12 @@ const FALSE_INTERRUPTION: Duration = Duration::from_millis(1200);
 const FALSE_INTERRUPTION_MAX_PAUSE: Duration = Duration::from_secs(10);
 const MAX_TOOL_ROUNDS: usize = 5;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+/// E3 counts what the caller says only once the agent has been audible this long (frames: 2 s), and ends the call at
+/// this many "hello"s in a row.
+const CANNOT_HEAR_AFTER: u32 = 100;
+const HELLOS_CANNOT_HEAR: usize = 3;
+/// RMS (sample units) of an audible frame: -80 dBFS. Digital silence is 0; a live line's background is ~10 (-70 dBFS).
+const AUDIBLE_RMS: f64 = 3.3;
 /// An STT speech start older than this belongs to an earlier utterance.
 const MAX_UTTERANCE_AGE: Duration = Duration::from_secs(60);
 
@@ -112,6 +119,8 @@ pub struct AgentConfig {
     pub ack_end_margin: Duration,
     /// 0 disables caller-silence handling.
     pub idle_timeout: Duration,
+    /// 0 = off: see `Config::no_caller_audio`.
+    pub no_caller_audio: Duration,
     /// 0 = no cap.
     pub max_duration: Duration,
     pub llm_max_failed_turns: u32,
@@ -173,6 +182,8 @@ enum Event {
     LlmDone(LlmDone),
     Resume(u64),
     Idle(u64),
+    /// `no_caller_audio` has passed since the agent's first reply ended.
+    NoCallerAudio,
     MaxDuration,
     /// end_call ran in a turn that an interruption then cancelled: the call must still end.
     EndCallTool,
@@ -338,6 +349,17 @@ struct Agent {
     prev_speech_end_at: Option<Instant>,
     agent_quiet_since: Instant,
 
+    // what the caller was sent: characters given to the TTS this turn, and audible frames that left this turn and in all
+    turn_tts_chars: u64,
+    turn_audible: u32,
+    audible_total: u32,
+    /// "hello"s in a row from the caller since the agent was audible for `CANNOT_HEAR_AFTER` (`hearing`).
+    hellos: usize,
+
+    // dead air: whether one audible frame has come from the caller, and whether its clock was started
+    caller_heard: bool,
+    dead_air_armed: bool,
+
     // idle / ending
     idle_task: Option<tokio::task::AbortHandle>,
     idle_seq: u64,
@@ -424,6 +446,12 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
         speech_end_at: None,
         prev_speech_end_at: None,
         agent_quiet_since: now,
+        turn_tts_chars: 0,
+        turn_audible: 0,
+        audible_total: 0,
+        hellos: 0,
+        caller_heard: false,
+        dead_air_armed: false,
         idle_task: None,
         idle_seq: 0,
         idle_count: 0,
@@ -474,10 +502,12 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
                 }
                 let out = a.process_frame(&pcm);
                 a.recorder.frame(&pcm, out.as_ref());
-                if let Some(out) = out
-                    && media.outbound.try_send(out).is_err()
-                {
-                    metrics::MEDIA_QUEUE_DROPPED.fetch_add(1, Relaxed); // queue full: dropped, never blocks the tick
+                if let Some(out) = out {
+                    if media.outbound.try_send(out).is_ok() {
+                        a.sent(&out);
+                    } else {
+                        metrics::MEDIA_QUEUE_DROPPED.fetch_add(1, Relaxed); // queue full: dropped, never blocks the tick
+                    }
                 }
             }
             Some(ev) = stt_events.recv() => a.on_stt(ev),
@@ -637,6 +667,7 @@ impl Agent {
     /// One 20ms tick: feed the caller's frame onward, return the agent's frame
     /// (None = nothing to play; the writer sends silence).
     fn process_frame(&mut self, pcm: &Frame) -> Option<Frame> {
+        self.listen_for_caller(pcm);
         // The caller's audio always reaches the STT, whatever the agent is
         // doing: feeding only while listening clipped the first syllable of
         // answers given over the agent. What to do with each transcript is
@@ -665,11 +696,29 @@ impl Agent {
     /// A caller frame that arrived behind others in one tick: it reaches the STT and the VAD like any
     /// frame, but takes no tick of its own (nothing is played for it, and it decides no barge-in).
     fn hear_late(&mut self, pcm: &Frame) {
+        self.listen_for_caller(pcm);
         if self.hold.is_some() {
             return; // during a transfer nothing reaches the STT
         }
         self.feed_stt(pcm);
         self.cfg.vad.detect(pcm);
+    }
+
+    /// Until the caller's line has carried one audible frame. A live line always carries some background noise (-65 to
+    /// -70 dBFS on real calls, Dec 2025); a dead one carries digital silence (Asterisk's zeros) or nothing (the frames
+    /// we fill in are zeros too).
+    fn listen_for_caller(&mut self, pcm: &Frame) {
+        if !self.caller_heard && crate::media::rms(pcm) >= AUDIBLE_RMS {
+            self.caller_heard = true;
+        }
+    }
+
+    /// A frame of ours left for the caller.
+    fn sent(&mut self, pcm: &Frame) {
+        if crate::media::rms(pcm) >= AUDIBLE_RMS {
+            self.turn_audible += 1;
+            self.audible_total += 1;
+        }
     }
 
     fn process_hold_frame(&mut self) -> Option<Frame> {
@@ -849,10 +898,14 @@ impl Agent {
                 let key = self.llm_usage_key.clone();
                 self.log.llm_used(&key, u);
             }
-            Event::TtsChars(n) => self.log.tts_chars += n,
+            Event::TtsChars(n) => {
+                self.log.tts_chars += n;
+                self.turn_tts_chars += n;
+            }
             Event::LlmDone(e) => self.on_llm_done(e),
             Event::Resume(seq) => self.on_resume_check(seq),
             Event::Idle(seq) => self.on_idle(seq),
+            Event::NoCallerAudio => self.on_no_caller_audio(),
             Event::MaxDuration => {
                 tracing::info!(call_id = %self.id, event = "call.max_duration", hung_up_before = self.hung_up, "max call duration reached; ending the call");
                 self.log.ending(calllog::MAX_DURATION);
@@ -914,6 +967,9 @@ impl Agent {
             // The agent said goodbye and hung up; the line is only still open because the hangup hasn't taken
             // yet. No new turns: on Dec 2 one such call went on for 14 more replies after its goodbye.
             return ignore(self, "hung_up");
+        }
+        if self.caller_cannot_hear(&text) {
+            return;
         }
 
         if self.silence_until.is_some_and(|t| Instant::now() < t) {
@@ -1072,6 +1128,11 @@ impl Agent {
         if seq != self.idle_seq || self.ending || self.state != State::Listening {
             return;
         }
+        if self.dead_air_armed && !self.caller_heard {
+            // Not one sound from the caller yet: the dead-air rule ends this call without an LLM turn. Asked again
+            // later, in case the line comes alive and the caller then stays silent.
+            return self.start_idle_timer();
+        }
         self.idle_task = None;
         self.idle_count += 1;
         let mut prompt = IDLE_FIRST;
@@ -1084,6 +1145,58 @@ impl Agent {
         tracing::info!(call_id = %self.id, event = "caller.silent", times = self.idle_count, ending_call = self.ending, "caller silent");
         self.history.push(Message::new("user", prompt));
         self.start_turn();
+    }
+
+    /// Starts the dead-air clock once, when the agent's first reply has ended and nothing has been heard yet.
+    fn arm_dead_air(&mut self) {
+        if self.dead_air_armed || self.caller_heard || self.cfg.no_caller_audio.is_zero() {
+            return;
+        }
+        self.dead_air_armed = true;
+        self.post_after(self.cfg.no_caller_audio, Event::NoCallerAudio);
+    }
+
+    /// Not one audible frame from the caller since the answer, `no_caller_audio` after the agent's first reply: the
+    /// caller's audio never reaches us (one-way audio) or nobody is there. No "are you there?" turns: nobody would hear
+    /// the answer to them. Dograh sees `no_caller_audio`; the dialer retries the contact as unanswered.
+    fn on_no_caller_audio(&mut self) {
+        if self.caller_heard || self.ending {
+            return;
+        }
+        tracing::info!(call_id = %self.id, event = "caller.no_audio", after_ms = self.cfg.no_caller_audio.as_millis() as u64,
+            "no audio from the caller since the answer: dead air, ending the call");
+        self.log.ending(calllog::NO_CALLER_AUDIO);
+        self.end_call(calllog::NO_CALLER_AUDIO);
+    }
+
+    /// E3: whether `text`, said once the agent has been audible for `CANNOT_HEAR_AFTER`, shows a caller who can't hear
+    /// it: "hello" three times in a row (`HELLOS_CANNOT_HEAR`; any other answer starts the count over) or a complaint
+    /// ("आवाज़ नहीं आ रही"). Then the call ends at once, whatever the agent was doing: nothing more it says is heard.
+    /// Dograh sees `caller_cannot_hear`; the dialer retries the contact as unanswered.
+    fn caller_cannot_hear(&mut self, text: &str) -> bool {
+        if self.ending || self.audible_total < CANNOT_HEAR_AFTER {
+            return false;
+        }
+        let why = if hearing::cannot_hear(text) {
+            "complaint"
+        } else if let Some(n) = hearing::hellos(text) {
+            self.hellos += n;
+            if self.hellos < HELLOS_CANNOT_HEAR {
+                return false;
+            }
+            "hellos"
+        } else {
+            if !junk_transcript(text) {
+                self.hellos = 0;
+            }
+            return false;
+        };
+        tracing::info!(call_id = %self.id, event = "caller.cannot_hear", why, text = %text, agent_audible_ms = self.audible_total * 20,
+            "the caller can't hear the agent; ending the call");
+        self.log.ending(calllog::CALLER_CANNOT_HEAR);
+        self.end_call(calllog::CALLER_CANNOT_HEAR);
+        self.hangup();
+        true
     }
 
     // ------------------------------------------------------------- ending ---
@@ -1114,6 +1227,7 @@ impl Agent {
 
     fn turn_ctx(&mut self, greeting: Option<Greeting>) -> TurnCtx {
         self.generation += 1;
+        (self.turn_tts_chars, self.turn_audible) = (0, 0);
         self.turn_started = Instant::now();
         self.start_turn_chunks();
         let cancel = self.cancel.child_token();
@@ -1299,6 +1413,14 @@ impl Agent {
         tracing::debug!(call_id = %self.id, event = "agent.turn.completed", generation = self.generation,
             total_latency_ms = self.turn_started.elapsed().as_millis() as u64, "turn complete");
         self.agent_quiet_since = Instant::now();
+        if self.turn_tts_chars > 0 && self.turn_audible == 0 {
+            // E1: text went to the TTS, the reply ran to its end, and not one audible frame left: whatever the line does,
+            // the caller heard nothing of this reply, and the fault is on our side (a TTS that returned nothing or
+            // silence, audio lost on its way out).
+            tracing::error!(call_id = %self.id, event = "agent.audio_missing", generation = self.generation,
+                tts_chars = self.turn_tts_chars, "the reply ended without one audible frame sent to the caller");
+            self.agent_error("audio_missing");
+        }
         self.record_reply(false);
         self.tts_buf.clear();
 
@@ -1313,6 +1435,7 @@ impl Agent {
         // The agent has finished speaking: now the caller-silence clock runs.
         self.idle_armed = true;
         self.start_idle_timer();
+        self.arm_dead_air();
         // The TTS connection stays open for the next turn (billed once per call).
     }
 
@@ -1368,7 +1491,7 @@ impl Agent {
             self.log.agent_said(&spoken, Some(self.turn_started));
         }
         tracing::info!(call_id = %self.id, event = "turn.agent", turn = self.turn, node = %self.node().name,
-            generation = self.generation, cut, text = %spoken, recordings = ?recordings,
+            generation = self.generation, cut, text = %spoken, recordings = ?recordings, audible_ms = self.turn_audible * 20,
             llm_ttft_ms = self.turn_ttft.map(|d| d.as_millis() as u64),
             tts_ttfa_ms = self.turn_ttfa.map(|d| d.as_millis() as u64), "agent turn");
     }

@@ -51,8 +51,19 @@ pub fn campaign_pause(reason: &str) {
 pub static CPU_LOAD_PERMILLE: AtomicU64 = AtomicU64::new(0);
 pub static OVERLOADED: AtomicBool = AtomicBool::new(false);
 /// `vaani_calls_rejected_total{reason,direction}`: calls refused or held back.
-pub static CALLS_REJECTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-const REJECTED_LABELS: [(&str, &str); 4] = [("cpu", "inbound"), ("cpu", "outbound"), ("setup", "outbound"), ("answer_wait", "inbound")];
+/// The `not_a_peer` .. `shutdown` reasons are the SIP peers' calls (`TELEPHONY=sip`).
+pub static CALLS_REJECTED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const REJECTED_LABELS: [(&str, &str); 9] = [
+    ("cpu", "inbound"),
+    ("cpu", "outbound"),
+    ("setup", "outbound"),
+    ("answer_wait", "inbound"),
+    ("not_a_peer", "inbound"),
+    ("setup_failed", "inbound"),
+    ("no_codec", "inbound"),
+    ("no_port", "inbound"),
+    ("shutdown", "inbound"),
+];
 /// Answered calls staged and not yet bridged.
 pub static CALLS_SETTING_UP: AtomicU64 = AtomicU64::new(0);
 pub static CALLS_SETUP_TIMEOUT: AtomicU64 = AtomicU64::new(0);
@@ -319,6 +330,34 @@ pub static MEDIA_INBOUND_LATE: AtomicU64 = AtomicU64::new(0);
 /// counts at 5 s and hangs up at the timeout; here the one event is the hangup).
 pub static MEDIA_WATCHDOG_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 pub static ARI_RECONNECTS: AtomicU64 = AtomicU64::new(0);
+
+// Direct SIP (`TELEPHONY=sip`).
+/// Set in SIP mode: there is no ARI connection to report, so /healthz is 200 while the process is up.
+pub static SIP_MODE: AtomicBool = AtomicBool::new(false);
+/// `vaani_rtp_packets_in_total`: RTP packets of the calls' codec read and decoded (SIP; AudioSocket has its own).
+pub static RTP_PACKETS_IN: AtomicU64 = AtomicU64::new(0);
+/// `vaani_rtp_dropped_total{why}`: RTP packets dropped, by why (an indexed array).
+pub static RTP_DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub const RTP_DROPPED_PT: usize = 0;
+pub const RTP_DROPPED_MALFORMED: usize = 1;
+/// From an address other than the one the call latched to.
+pub const RTP_DROPPED_SOURCE: usize = 2;
+const RTP_DROPPED_WHY: [&str; 3] = ["pt", "malformed", "source"];
+/// How long an INVITE waited for its peer's `SIP_PEER_INVITE_RATE` cap.
+pub static SIP_RATE_WAIT_SECONDS: Histogram<9> = Histogram::new(&RATE_WAIT_SECONDS);
+const RATE_WAIT_SECONDS: [f64; 8] = [0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
+/// INVITEs per peer, and final responses per peer and code ("timeout": none came).
+static SIP_INVITES: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static SIP_RESPONSES: std::sync::Mutex<std::collections::BTreeMap<(String, String), u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub fn sip_invite(peer: &str) {
+    *SIP_INVITES.lock().unwrap().entry(peer.to_string()).or_default() += 1;
+}
+
+pub fn sip_response(peer: &str, code: &str) {
+    *SIP_RESPONSES.lock().unwrap().entry((peer.to_string(), code.to_string())).or_default() += 1;
+}
 /// Ended calls writing their Dograh record right now, and waiting for a worker to do so (`POST_CALL_WORKERS`).
 pub static POST_CALL_RUNNING: AtomicU64 = AtomicU64::new(0);
 pub static POST_CALL_WAITING: AtomicU64 = AtomicU64::new(0);
@@ -362,7 +401,7 @@ pub fn parse_net_dev(text: &str) -> (u64, u64) {
 }
 
 /// What the kernel says about this process, in the units of Prometheus' standard `process_*` metrics
-/// (and of the Go server's, so `docs/BENCHMARK.md`'s method works unchanged on either engine).
+/// (and of the Go server's, so `docs/performance/BENCHMARK.md`'s method works unchanged on either engine).
 #[derive(Debug, Default, PartialEq)]
 pub struct ProcStats {
     pub cpu_seconds: f64,
@@ -390,7 +429,7 @@ pub fn parse_proc(stat: &str, status: &str) -> ProcStats {
     }
 }
 
-fn proc_stats() -> ProcStats {
+pub fn proc_stats() -> ProcStats {
     let read = |p| std::fs::read_to_string(p).unwrap_or_default();
     parse_proc(&read("/proc/self/stat"), &read("/proc/self/status"))
 }
@@ -554,6 +593,21 @@ vaani_redis_errors_total {}
     for (k, n) in ["apology", "hangup"].iter().zip(&LLM_FALLBACK) {
         out.push_str(&format!("vaani_llm_fallback_total{{kind=\"{k}\"}} {}\n", c(n)));
     }
+    out.push_str(&format!("# TYPE vaani_rtp_packets_in_total counter\nvaani_rtp_packets_in_total {}\n", c(&RTP_PACKETS_IN)));
+    out.push_str("# TYPE vaani_rtp_dropped_total counter\n");
+    for (why, n) in RTP_DROPPED_WHY.iter().zip(&RTP_DROPPED) {
+        out.push_str(&format!("vaani_rtp_dropped_total{{why=\"{why}\"}} {}\n", c(n)));
+    }
+    out.push_str("# TYPE vaani_sip_rate_wait_seconds histogram\n");
+    SIP_RATE_WAIT_SECONDS.render(&mut out, "vaani_sip_rate_wait_seconds", "");
+    out.push_str("# TYPE vaani_sip_invites_total counter\n");
+    for (peer, n) in SIP_INVITES.lock().unwrap().iter() {
+        out.push_str(&format!("vaani_sip_invites_total{{peer=\"{peer}\"}} {n}\n"));
+    }
+    out.push_str("# TYPE vaani_sip_responses_total counter\n");
+    for ((peer, code), n) in SIP_RESPONSES.lock().unwrap().iter() {
+        out.push_str(&format!("vaani_sip_responses_total{{peer=\"{peer}\",code=\"{code}\"}} {n}\n"));
+    }
     {
         let tools = TOOLS.lock().unwrap();
         out.push_str("# TYPE vaani_tool_calls_total counter\n");
@@ -586,7 +640,7 @@ pub async fn serve(addr: String) {
             let (code, body) = match req.split_whitespace().nth(1) {
                 Some("/metrics") => ("200 OK", render()),
                 // 503 while ARI is down: the process is up but can't take calls.
-                Some("/healthz") if ARI_CONNECTED.load(Relaxed) => ("200 OK", "ok\n".into()),
+                Some("/healthz") if ARI_CONNECTED.load(Relaxed) || SIP_MODE.load(Relaxed) => ("200 OK", "ok\n".into()),
                 Some("/healthz") => ("503 Service Unavailable", "ari disconnected\n".into()),
                 _ => ("404 Not Found", String::new()),
             };
@@ -714,6 +768,7 @@ mod tests {
             "vaani_audiosocket_silence_sent_total",
             "vaani_audiosocket_send_errors_total",
             "vaani_audiosocket_malformed_total",
+            "vaani_rtp_packets_in_total",
             "vaani_media_queue_dropped_total",
             "vaani_media_watchdog_timeouts_total",
             "vaani_recording_truncated_total",

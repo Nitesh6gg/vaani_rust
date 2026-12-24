@@ -105,7 +105,7 @@ audio that arrived):
 - Asterisk writes a caller frame to the AudioSocket when the trunk's RTP gives it one (the trunk has `Jitterbuffer
   enabled: No`, `RTP Timeout: 0`), so missing frames most likely mean **RTP that never came from the trunk** (a gateway
   that suppresses silence, one-way audio on the far side), or Asterisk not passing it on. Which one needs per-channel RTP
-  counts on Asterisk during a run (`sip show channelstats`, in `ASTERISK.md` section 6).
+  counts on Asterisk during a run (`sip show channelstats`, in `docs/operations/ASTERISK.md` section 6).
 
 ### Late caller frames
 
@@ -166,9 +166,9 @@ TTS p95 is about half of Nov 15 (1,951 ms).
 
 ## Next
 
-1. Next run: record `sip show channelstats` on Asterisk every 5 s (`ASTERISK.md` section 6) and match the calls with
+1. Next run: record `sip show channelstats` on Asterisk every 5 s (`docs/operations/ASTERISK.md` section 6) and match the calls with
    little caller audio by time and channel.
-2. Let a noise pause end sooner than 10 s (`TECH_DEBT.md` #23).
+2. Let a noise pause end sooner than 10 s (`docs/architecture/TECH_DEBT.md` #23).
 3. Upload `34bk399q` in Dograh or take it out of the prompt.
-4. Add the metrics in `TECH_DEBT.md` #24 so the next report can read this from dashboards rather than from saved logs.
+4. Add the metrics in `docs/architecture/TECH_DEBT.md` #24 so the next report can read this from dashboards rather than from saved logs.
 5. Add 26.88 to SigNoz host metrics.

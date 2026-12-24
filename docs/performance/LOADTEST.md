@@ -3,7 +3,7 @@
 `loadgen` (`src/bin/loadgen.rs`) is a fake Asterisk and mock Sarvam STT/TTS and LLM in one process. It finds
 the **engine's** ceiling: how many concurrent calls one Vaani process carries before audio is late or calls
 fail. It says nothing about Asterisk, the SIP trunk or the real providers; those are tested with real campaigns
-(`docs/BENCHMARK.md`).
+(`docs/performance/BENCHMARK.md`).
 
 ## What it simulates
 
@@ -144,7 +144,7 @@ workers = end rate per second x seconds one record takes (30 s calls, 500 calls 
 
 ## Burst runs (Nov 13, 2026)
 
-See `TECH_DEBT.md` ("Burst runs"): 300 at 150 calls/s and 800 at 20 calls/s kept audio at 1.00; 1,000 started at once on the shared 4-core sandbox did not (0.66), with the cause not isolated. Re-run with the generator on another machine.
+See `docs/architecture/TECH_DEBT.md` ("Burst runs"): 300 at 150 calls/s and 800 at 20 calls/s kept audio at 1.00; 1,000 started at once on the shared 4-core sandbox did not (0.66), with the cause not isolated. Re-run with the generator on another machine.
 
 ## Worker threads (Dec 22, 2026, production box 192.168.26.88)
 

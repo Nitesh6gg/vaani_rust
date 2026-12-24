@@ -3,12 +3,12 @@
 Nov 11, 2026, 17:39-17:46 IST (12:09-12:16 UTC). Engine alone on 192.168.36.19 (16 vCPU, 32 GB), Go engine
 stopped. Org settings: `CONCURRENT_CALL_LIMIT` 400, `DIAL_RATE_LIMIT_PER_SECOND` 35. 4,000 contacts, paused by hand.
 Source: SigNoz (`service.name = 'vaani-engine-rust'`), the engine's logs and 10-s metrics. Short version and the
-comparison with Go: `BENCHMARK.md`, `GO_VS_RUST.md`.
+comparison with Go: `docs/performance/BENCHMARK.md`, `docs/performance/GO_VS_RUST.md`.
 
 > **Correction (Nov 15).** This report says Asterisk's "main thread" was at 74-86% of a core. Reading the box showed that
 > `htop` row was the **whole Asterisk process** summed over its threads; the first thread's own CPU counter is 0.8
 > CPU-seconds in 17 weeks. No single thread was saturated, so "Asterisk's main thread is the limit" is not supported.
-> Details and the live measurements at 650 channels: `ASTERISK.md`. The figures about the engine, Redis and the caller
+> Details and the live measurements at 650 channels: `docs/operations/ASTERISK.md`. The figures about the engine, Redis and the caller
 > audio below are unchanged.
 
 ## Summary

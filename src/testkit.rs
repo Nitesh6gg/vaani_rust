@@ -68,7 +68,8 @@ pub(crate) async fn mock_tts(frames: usize) -> (String, Arc<TtsLog>) {
     (url, log)
 }
 
-/// Mock Sarvam STT: counts audio messages, sends whatever the test pushes.
+/// Mock Sarvam STT: counts audio messages, sends whatever the test pushes. The first connection is the one counted and
+/// sent to; any later one (a second call) is accepted and read, and hears nothing.
 pub(crate) async fn mock_stt() -> (String, mpsc::UnboundedSender<String>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", lis.local_addr().unwrap());
@@ -77,6 +78,15 @@ pub(crate) async fn mock_stt() -> (String, mpsc::UnboundedSender<String>, Arc<At
     let (a, f) = (audio.clone(), flushes.clone());
     tokio::spawn(async move {
         let (s, _) = lis.accept().await.unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = lis.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(s).await {
+                        while let Some(Ok(_)) = ws.next().await {}
+                    }
+                });
+            }
+        });
         let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
         loop {
             tokio::select! {
@@ -295,7 +305,7 @@ pub(crate) const CAMPAIGN_SCHEMA: &str = r#"
         created_at timestamptz, recording_url text, transcript_url text, storage_backend text, campaign_id int, queued_run_id int);
 "#;
 
-/// Captures the log lines of calls whose id starts with `cap-`, so a test can assert on what the engine logged (its `event`
+/// Captures the log lines of calls whose id starts with `cap-` (or `vaani-sip-`, a SIP call), so a test can assert on what the engine logged (its `event`
 /// and fields). The subscriber is global and installed once; other tests are unaffected.
 pub(crate) mod logs {
     use std::{collections::BTreeMap, fmt::Debug, sync::Mutex, sync::Once};
@@ -324,7 +334,8 @@ pub(crate) mod logs {
         fn on_event(&self, e: &Event<'_>, _: Context<'_, S>) {
             let mut v = Fields::default();
             e.record(&mut v);
-            if v.0.get("call_id").is_some_and(|c| c.starts_with("cap-")) {
+            let sip = v.0.get("event").is_some_and(|e| e.starts_with("sip."));
+            if sip || v.0.get("call_id").is_some_and(|c| c.starts_with("cap-") || c.starts_with("vaani-sip-")) {
                 EVENTS.lock().unwrap().push(v.0);
             }
         }
@@ -340,6 +351,12 @@ pub(crate) mod logs {
     /// The captured lines of `call_id`.
     pub fn of(call_id: &str) -> Vec<Logged> {
         EVENTS.lock().unwrap().iter().filter(|l| l.get("call_id").map(String::as_str) == Some(call_id)).cloned().collect()
+    }
+
+    /// The captured lines whose `event` is `event` and whose `field` is `value`.
+    pub fn with(event: &str, field: &str, value: &str) -> Vec<Logged> {
+        let is = |l: &Logged, k: &str, v: &str| l.get(k).map(String::as_str) == Some(v);
+        EVENTS.lock().unwrap().iter().filter(|l| is(l, "event", event) && is(l, field, value)).cloned().collect()
     }
 
     /// The captured line of `call_id` whose `event` is `event`, once it has been logged (waits up to 5 s).

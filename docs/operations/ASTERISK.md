@@ -2,7 +2,7 @@
 
 Found Nov 15, 2026 by reading the box over SSH (read-only commands) while the Rust engine ran campaign 25 again;
 Nov 17 (campaign 26, engine moved next to Asterisk) is section 8.
-Earlier reports (`BENCHMARK.md`, `CAMPAIGN_25_REPORT.md`, `GO_VS_RUST.md`, `SYSTEM_DESIGN.md`) said Asterisk's
+Earlier reports (`docs/performance/BENCHMARK.md`, `docs/reports/CAMPAIGN_25_REPORT.md`, `docs/performance/GO_VS_RUST.md`, `docs/architecture/SYSTEM_DESIGN.md`) said Asterisk's
 "main thread" was at 74-96% of a core. **That was wrong**; the correction is in section 3.
 
 ## 1. The host
@@ -69,7 +69,7 @@ actually measured on the telephony side are the SIP trunk's (cause-34 rejects on
 
 ## 5. Findings that are not Asterisk's
 
-Seen while watching the Asterisk side; details in `BENCHMARK.md` and `TECH_DEBT.md`.
+Seen while watching the Asterisk side; details in `docs/performance/BENCHMARK.md` and `docs/architecture/TECH_DEBT.md`.
 
 - **The LLM is rate-limited.** Sarvam answers HTTP 429 "Rate limit exceeded" through Bifrost on the key named
   `sarvam_test_key`: 71 turns of 1,020 fell back to a canned line (7%).
@@ -147,7 +147,7 @@ background save in progress at the burst points at persistence; a busy `minio`/`
 ## 7. Open
 
 - Which Asterisk thread is busiest at 300+ talking calls (the run reached about 150): needs the monitor log through a bigger run.
-- The trunk's written limits (calls per second, channels). `SYSTEM_DESIGN.md` assumes 40 cps and 1,000 channels.
+- The trunk's written limits (calls per second, channels). `docs/architecture/SYSTEM_DESIGN.md` assumes 40 cps and 1,000 channels.
 - PJSIP migration (needed before Asterisk 21/22), the dead `vaani_fs` peer, and tightening the peer settings in `sip.conf`
   (shared secrets, `insecure=invite,port`, unknown access allowed).
 - Calls with missing caller audio (Nov 17, section 8): trunk or Asterisk? Needs `sip show channelstats` during a run.
@@ -156,7 +156,7 @@ background save in progress at the burst points at persistence; a busy `minio`/`
 ## 8. Nov 17: the engine on the same network (campaign 26)
 
 The engine moved from 192.168.36.19 (the other site, 18.5 ms through the company firewalls) to 192.168.26.88 (0.5 ms).
-Full report: `CAMPAIGN_26_REPORT.md`.
+Full report: `docs/reports/CAMPAIGN_26_REPORT.md`.
 
 | | Nov 15 (engine at the other site) | Nov 17 (engine on 26.88) |
 |---|---|---|
@@ -181,7 +181,7 @@ Read on the box on Nov 17:
 The trunk (`sip show peer server225`): 192.168.26.225:50660, ulaw/alaw, `DirectMedia: No`, symmetric RTP, qualify 1 ms.
 `sip show settings`: **jitter buffer off**, RTP timeout off, RTP keepalive off. So Asterisk passes the trunk's RTP timing
 straight to the AudioSocket, and a call whose trunk sends no RTP gives the engine no caller frames (8.4% of calls got under
-half their caller audio, `CAMPAIGN_26_REPORT.md`).
+half their caller audio, `docs/reports/CAMPAIGN_26_REPORT.md`).
 
 Old errors still in `messages.log` (none from Nov 17): about 160,000 `func_cut.c` "Syntax: CUT(...)" errors (a dialplan
 `CUT()` call missing an argument), 1,630 "Excessive refcount 100000 reached" assertions on one ao2 object, 4,224 "Too many

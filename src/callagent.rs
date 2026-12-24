@@ -4,6 +4,7 @@
 
 use crate::{
     agent::{
+        calllog, extract,
         handler::{AgentConfig, AgentIo, TransferFn},
         sttgate::GateConfig,
         vad::VoteDetector,
@@ -14,13 +15,20 @@ use crate::{
         tts::TtsConfig,
     },
     config::Config,
-    dograh::{LoadedWorkflow, Store, run::RunMeta},
-    media::call::MediaIo,
+    dograh::{
+        LoadedWorkflow, Store,
+        run::{RunEnd, RunMeta},
+    },
+    media::call::{MediaIo, MediaStats},
+    metrics,
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc::UnboundedReceiver;
+use std::{
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::Duration,
+};
+use tokio::sync::{Semaphore, mpsc::UnboundedReceiver};
 use tokio_util::sync::CancellationToken;
 
 /// Bounds the Dograh read: a stuck database must not hold a ringing call forever.
@@ -136,6 +144,7 @@ impl Prepared {
             ack_filter: cfg.ack_filter,
             ack_end_margin: cfg.ack_end_margin,
             idle_timeout: wf.idle_timeout,
+            no_caller_audio: cfg.no_caller_audio,
             max_duration: wf.max_duration,
             llm_max_failed_turns: cfg.llm_max_failed_turns,
             llm_fallback_text: cfg.llm_fallback_text.clone(),
@@ -145,5 +154,110 @@ impl Prepared {
             beep_audio: crate::assets::beep(),
         };
         (agent, AgentIo { media, stt, stt_events })
+    }
+}
+
+/// What a finished call hands to `PostCall::record`.
+pub struct CallEnd {
+    pub meta: RunMeta,
+    pub run: tokio::task::JoinHandle<anyhow::Result<i64>>,
+    pub summary: calllog::Summary,
+    pub finisher: extract::Finisher,
+    pub duration: Duration,
+}
+
+/// The call's one summary line: what to chart and alert on (duration, turns,
+/// reply latency, interruptions, errors, outcome).
+pub fn log_summary(id: &str, duration: Duration, s: &calllog::Summary, stats: &MediaStats) {
+    let (p50, p95) = percentiles(&s.reply_latencies_ms);
+    let (w50, w95) = percentiles(&s.caller_waits_ms);
+    let audio = stats.caller_audio();
+    tracing::info!(call_id = %id, component = "agent", event = "call.summary", duration_s = duration.as_secs_f64().round() as u64,
+        disposition = s.end_reason.unwrap_or(calllog::USER_HANGUP), user_turns = s.user_turns, agent_replies = s.agent_replies,
+        bargeins = s.barge_ins, pauses = s.pauses, false_interruptions = s.false_interruptions,
+        held_speech = s.held_speech, held_delivered = s.held_delivered, nodes = ?s.nodes_visited,
+        recording_bytes = s.recording.pcm_len(), stt_audio_s = (s.stt_seconds * 10.0).round() / 10.0,
+        reply_latency_p50_ms = p50, reply_latency_p95_ms = p95,
+        caller_wait_p50_ms = w50, caller_wait_p95_ms = w95, errors = ?s.errors,
+        packets_in = stats.packets_in.load(Relaxed), packets_out = stats.packets_out.load(Relaxed),
+        silence_out = stats.silence_out.load(Relaxed), inbound_dropped = stats.inbound_dropped.load(Relaxed),
+        caller_audio = audio.shape(), first_caller_frame_ms = audio.first_ms, max_caller_gap_ms = audio.max_gap_ms,
+        caller_audio_end_gap_ms = audio.end_gap_ms, "call summary");
+}
+
+/// 50th and 95th percentile (nearest rank) of `v`, `None` when empty.
+fn percentiles(v: &[u64]) -> (Option<u64>, Option<u64>) {
+    if v.is_empty() {
+        return (None, None);
+    }
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    let rank = |p: f64| s[((p * s.len() as f64).ceil() as usize).saturating_sub(1).min(s.len() - 1)];
+    (Some(rank(0.50)), Some(rank(0.95)))
+}
+
+/// Writes ended calls' Dograh records, `POST_CALL_WORKERS` at a time; shared by the ARI and SIP call managers.
+pub struct PostCall {
+    cfg: Arc<Config>,
+    store: Store,
+    pub(crate) sem: Arc<Semaphore>,
+}
+
+impl PostCall {
+    pub fn new(cfg: Arc<Config>, store: Store) -> Self {
+        let sem = Arc::new(Semaphore::new(cfg.post_call_workers));
+        Self { cfg, store, sem }
+    }
+
+    /// Completes the call's run in Dograh: conversation, usage, disposition, and
+    /// the recording and transcript uploaded to MinIO. Failures are logged; the
+    /// call itself is never affected. Runs AFTER teardown, so a slow upload never holds the call's port.
+    /// Writes the ended call's Dograh record, at most `POST_CALL_WORKERS` calls at a time: a burst of hang-ups
+    /// would otherwise open an extraction, a pair of uploads and several statements for every one of them at
+    /// once. A call waiting for a worker keeps its recording in memory (`vaani_post_call_waiting`).
+    pub async fn record(&self, id: &str, end: CallEnd) {
+        let waiting = metrics::Counted::new(&metrics::POST_CALL_WAITING);
+        let queued = std::time::Instant::now();
+        let Ok(_permit) = self.sem.acquire().await else { return };
+        drop(waiting);
+        let _running = metrics::Counted::new(&metrics::POST_CALL_RUNNING);
+        if queued.elapsed() >= Duration::from_secs(5) {
+            tracing::info!(call_id = %id, event = "post_call.queued", waited_ms = queued.elapsed().as_millis() as u64, "this call's record waited for a post-call worker");
+        }
+        self.record_now(id, end).await;
+    }
+
+    async fn record_now(&self, id: &str, mut end: CallEnd) {
+        // Dograh's end-of-call extraction, now that the call is torn down.
+        end.finisher.finish(&mut end.summary).await;
+        let run_id = match end.run.await {
+            Ok(Ok(run_id)) => run_id,
+            Ok(Err(e)) => {
+                tracing::error!(call_id = %id, component = "dograh", event = "run.create_failed", error = %format!("{e:#}"), "dograh run: not created; this call won't appear in Dograh");
+                return;
+            }
+            Err(_) => return,
+        };
+        crate::telemetry::set_run(id, run_id);
+        tracing::info!(call_id = %id, component = "dograh", event = "run.created", run_id, workflow_id = end.meta.workflow_id, "dograh run created");
+
+        if end.summary.recording_truncated {
+            tracing::warn!(call_id = %id, component = "media", event = "recording.truncated", "call recording hit its size cap; the end of the call is missing from it");
+        }
+        let recording = std::mem::take(&mut end.summary.recording).into_wav();
+        let recording_bytes = recording.len();
+        let storage = self.cfg.storage();
+        let run_end = RunEnd { summary: &end.summary, duration: end.duration, recording };
+        match self.store.finish_run(&end.meta, run_id, run_end, storage.as_ref()).await {
+            Ok(()) => tracing::info!(call_id = %id, component = "dograh", event = "run.completed", run_id,
+                disposition = end.summary.end_reason.unwrap_or(calllog::USER_HANGUP), events = end.summary.events.len(),
+                recording_bytes, minio = storage.is_some(), "dograh run completed"),
+            Err(e) => {
+                tracing::error!(call_id = %id, component = "dograh", event = "run.complete_failed", run_id, error = %format!("{e:#}"), "dograh run: completing it failed");
+                return;
+            }
+        }
+        // Dograh's cost job, likewise never triggered for Vaani's calls.
+        self.store.record_cost(id, &end.meta, run_id, &end.summary, end.duration).await;
     }
 }

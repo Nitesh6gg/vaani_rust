@@ -475,7 +475,7 @@ impl Runner {
             self.track(run_id, false);
             metrics::campaign_outcome(STATUS_FAILED);
             self.record_outcome(c, true).await;
-            self.mark_not_connected(c, run_id, STATUS_FAILED).await;
+            self.mark_not_connected(c, run_id, &Outcome::unanswered(STATUS_FAILED, 0)).await;
             return self.give_back(&q, &slot).await;
         }
 
@@ -544,8 +544,8 @@ impl Runner {
         }
     }
 
-    async fn mark_not_connected(&self, c: &Campaign, run_id: i64, status: &str) {
-        if let Err(e) = self.store.mark_not_connected(run_id, c.organization_id, status).await {
+    async fn mark_not_connected(&self, c: &Campaign, run_id: i64, out: &Outcome) {
+        if let Err(e) = self.store.mark_not_connected(run_id, c.organization_id, out).await {
             tracing::error!(component = "campaign", event = "campaign.run_update_failed", run_id, error = %format!("{e:#}"), "campaign: completing an unconnected call's run failed");
         }
     }
@@ -608,6 +608,11 @@ impl Runner {
             metrics::campaign_outcome("connected");
             self.log(c, "campaign.finished", "campaign call finished");
             self.record_outcome(c, false).await;
+            // Connected but dead air (`calllog::dead_air`, kept as the status): no conversation took place, so the
+            // contact is retried as Dograh retries an unanswered call. The agent's own record completes the run.
+            if !out.status.is_empty() {
+                self.retry(c, q, "no_answer").await;
+            }
             return;
         }
         metrics::campaign_outcome(out.status);
@@ -619,27 +624,38 @@ impl Runner {
             run_id,
             status = out.status,
             cause = out.cause,
+            sip_code = out.sip_code,
+            detail = out.detail,
             "campaign call did not connect"
         );
 
         // As Dograh: only a failed or rejected call counts against the breaker.
         self.record_outcome(c, out.status == STATUS_FAILED || out.status == STATUS_REJECTED).await;
 
-        if let Some(reason) = retry_reason(out.status).filter(|r| c.retry.eligible(r)) {
-            let res = if q.retry_count >= c.retry.max_retries {
-                self.store.add_failed_row(c.id).await // retries used up
-            } else {
-                let r = self.store.schedule_retry(q, reason, c.retry.delay, Timestamp::now()).await;
-                if r.is_ok() {
-                    metrics::CAMPAIGN_RETRIES.fetch_add(1, Relaxed);
-                }
-                r
-            };
-            if let Err(e) = res {
-                tracing::error!(component = "campaign", event = "campaign.retry_failed", campaign_id = c.id, queued_run_id = q.id, error = %format!("{e:#}"), "campaign: retry bookkeeping failed");
-            }
+        if let Some(reason) = retry_reason(out.status) {
+            self.retry(c, q, reason).await;
         }
-        self.mark_not_connected(c, run_id, out.status).await;
+        self.mark_not_connected(c, run_id, &out).await;
+    }
+
+    /// Queues the contact again for `reason` (a retry setting: busy, no_answer), when the campaign retries it and has
+    /// retries left; with none left, the contact counts as failed.
+    async fn retry(&self, c: &Campaign, q: &QueuedRun, reason: &'static str) {
+        if !c.retry.eligible(reason) {
+            return;
+        }
+        let res = if q.retry_count >= c.retry.max_retries {
+            self.store.add_failed_row(c.id).await // retries used up
+        } else {
+            let r = self.store.schedule_retry(q, reason, c.retry.delay, Timestamp::now()).await;
+            if r.is_ok() {
+                metrics::CAMPAIGN_RETRIES.fetch_add(1, Relaxed);
+            }
+            r
+        };
+        if let Err(e) = res {
+            tracing::error!(component = "campaign", event = "campaign.retry_failed", campaign_id = c.id, queued_run_id = q.id, error = %format!("{e:#}"), "campaign: retry bookkeeping failed");
+        }
     }
 
     /// Completes campaign `c` when nothing is left to do: no contact queued (a retry due later counts),
@@ -704,7 +720,7 @@ impl Runner {
             let res = if run.state == "running" {
                 self.store.mark_interrupted(run.id, run.org_id).await
             } else {
-                self.store.mark_not_connected(run.id, run.org_id, STATUS_FAILED).await
+                self.store.mark_not_connected(run.id, run.org_id, &Outcome::unanswered(STATUS_FAILED, 0)).await
             };
             match res {
                 Ok(()) => {
@@ -854,7 +870,7 @@ mod tests {
     }
 
     fn out(connected: bool, status: &'static str, cause: i64) -> Outcome {
-        Outcome { connected, status, cause }
+        Outcome { connected, status, cause, sip_code: 0, detail: "" }
     }
 
     #[tokio::test]
@@ -1331,5 +1347,20 @@ mod tests {
         assert_eq!(leaked, 0, "the tried list is not written into the Dograh run's context");
         r.cancel.cancel();
         r.task.await.unwrap();
+    }
+
+    /// A connected call that was dead air (no sound from the callee, or a callee who couldn't hear the agent) had no
+    /// conversation: the contact is retried as Dograh retries an unanswered call.
+    #[tokio::test]
+    async fn a_dead_air_call_is_retried_as_no_answer() {
+        let retry = r#"{"max_retries": 1, "retry_delay_seconds": 1}"#;
+        let Some(r) = rig("t_runner_dead_air", &["+911"], retry, "{}", "", Some(5)).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
+        };
+        wait_for("the call", || r.placer.count() == 1).await;
+        r.placer.end(0, out(true, "no_caller_audio", 0));
+        wait_for("the retry to be dialed", || r.placer.count() == 2).await;
+        let placed = r.placer.placed.lock().unwrap();
+        assert_eq!((&placed[1].5["is_retry"], &placed[1].5["retry_reason"]), (&json!(true), &json!("no_answer")));
     }
 }

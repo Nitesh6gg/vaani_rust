@@ -283,6 +283,28 @@ pub fn trace_id_of(call_id: &str) -> Option<TraceId> {
     state()?.calls.lock().unwrap().get(call_id).map(|c| c.trace_id)
 }
 
+/// A SIP dial, from the INVITE to its final response, as a child span of its call's `call` span. `None` when traces are off.
+pub struct DialSpan(tracing::Span);
+
+pub fn dial_span(call_id: &str, peer: &str) -> Option<DialSpan> {
+    let st = state()?;
+    st.tracer.as_ref()?;
+    let parent = st.calls.lock().unwrap().get(call_id).and_then(|c| c.span.clone());
+    let sp = match parent {
+        Some(p) => tracing::info_span!(parent: &p, "sip.dial"),
+        None => tracing::info_span!(parent: None, "sip.dial"),
+    };
+    sp.set_attribute("sip.peer", peer.to_string());
+    Some(DialSpan(sp))
+}
+
+impl DialSpan {
+    /// Ends the span with the final response's code ("timeout": none came).
+    pub fn end(self, code: &str) {
+        self.0.set_attribute("sip.code", code.to_string());
+    }
+}
+
 /// A request to the LLM, as a child span of its call's `call` span. `None` when traces are off.
 pub struct LlmSpan(tracing::Span);
 

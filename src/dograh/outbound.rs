@@ -8,6 +8,7 @@ use super::{
     Store,
     campaign::{Campaign, QueuedRun},
 };
+use crate::ari::outbound::Outcome;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
@@ -199,12 +200,21 @@ impl Store {
     /// it doesn't stay 'initialized' and shows in the call list: tags "not_connected" and
     /// "telephony_<status>" added to any it has, call_disposition BUSY / NO_ANSWER / ..., and the
     /// organization's mapping of it.
-    pub async fn mark_not_connected(&self, run: i64, org: i32, status: &str) -> Result<()> {
+    /// Also keeps the call's exact result as `telephony`: its SIP code, Q.850 cause and detail (null when absent).
+    pub async fn mark_not_connected(&self, run: i64, org: i32, out: &Outcome) -> Result<()> {
+        let telephony = json!({
+            "telephony": {
+                "sip_code": (out.sip_code != 0).then_some(out.sip_code),
+                "q850_cause": (out.cause != 0).then_some(out.cause),
+                "detail": (!out.detail.is_empty()).then_some(out.detail),
+            }
+        });
         self.complete_run(
             run,
             org,
-            &["not_connected".to_string(), format!("telephony_{}", status.to_lowercase())],
-            &not_connected_disposition(status),
+            &["not_connected".to_string(), format!("telephony_{}", out.status.to_lowercase())],
+            &not_connected_disposition(out.status),
+            &telephony,
         )
         .await
     }
@@ -212,10 +222,10 @@ impl Store {
     /// Completes the run of a call Vaani lost (it was restarted, or the agent never started), so it
     /// doesn't stay 'running' for ever.
     pub async fn mark_interrupted(&self, run: i64, org: i32) -> Result<()> {
-        self.complete_run(run, org, &["interrupted".to_string()], "INTERRUPTED").await
+        self.complete_run(run, org, &["interrupted".to_string()], "INTERRUPTED", &json!({})).await
     }
 
-    async fn complete_run(&self, run: i64, org: i32, tags: &[String], disposition: &str) -> Result<()> {
+    async fn complete_run(&self, run: i64, org: i32, tags: &[String], disposition: &str, extra: &Value) -> Result<()> {
         let mapped = self
             .disposition_mapping(Some(i64::from(org)))
             .await
@@ -228,9 +238,9 @@ impl Store {
                 "UPDATE workflow_runs SET is_completed = true, state = 'completed',
                     gathered_context = (COALESCE(gathered_context::jsonb, '{}'::jsonb) || jsonb_build_object(
                         'call_tags', COALESCE(gathered_context::jsonb->'call_tags', '[]'::jsonb) || $2::text::jsonb,
-                        'call_disposition', $3::text, 'mapped_call_disposition', $4::text))::json
+                        'call_disposition', $3::text, 'mapped_call_disposition', $4::text) || $5::text::jsonb)::json
                  WHERE id = $1::bigint",
-                &[&run, &json!(tags).to_string(), &disposition, &mapped],
+                &[&run, &json!(tags).to_string(), &disposition, &mapped, &extra.to_string()],
             ),
         )
         .await
@@ -276,5 +286,53 @@ mod tests {
         assert_eq!(not_connected_disposition("no-answer"), "NO_ANSWER");
         assert_eq!(not_connected_disposition("rejected"), "REJECTED");
         assert_eq!(not_connected_disposition("some-thing"), "SOME_THING");
+    }
+
+    /// A store with one initialized run (id 1, org 3) to complete; `None` without `DOGRAH_TEST_DB_URL`.
+    async fn one_run(schema: &str) -> Option<Store> {
+        let (store, _) = Store::for_test(
+            schema,
+            "CREATE TABLE workflow_runs (id bigserial PRIMARY KEY, state text, is_completed bool, gathered_context json);
+             CREATE TABLE organization_configurations (id serial PRIMARY KEY, organization_id bigint, key text, value jsonb);
+             INSERT INTO workflow_runs (state, is_completed, gathered_context) VALUES ('initialized', false, '{}');",
+        )
+        .await?;
+        Some(store)
+    }
+
+    async fn gathered(store: &Store) -> Value {
+        let db = store.db().await.unwrap();
+        let r = db.query_one("SELECT gathered_context::text FROM workflow_runs WHERE id = 1", &[]).await.unwrap();
+        serde_json::from_str(&r.get::<_, String>(0)).unwrap()
+    }
+
+    fn unanswered(status: &'static str, cause: i64, sip_code: u16, detail: &'static str) -> Outcome {
+        Outcome { connected: false, status, cause, sip_code, detail }
+    }
+
+    #[tokio::test]
+    async fn a_not_connected_run_keeps_the_sip_result() {
+        let Some(store) = one_run("t_not_connected_sip").await else { return eprintln!("skipped: DOGRAH_TEST_DB_URL not set") };
+        store.mark_not_connected(1, 3, &unanswered(STATUS_NO_ANSWER, 19, 480, "")).await.unwrap();
+        let g = gathered(&store).await;
+        assert_eq!(g["telephony"], json!({"sip_code": 480, "q850_cause": 19, "detail": null}));
+        assert_eq!(g["call_tags"], json!(["not_connected", "telephony_no-answer"]));
+        assert_eq!(g["call_disposition"], "NO_ANSWER");
+    }
+
+    #[tokio::test]
+    async fn a_ring_timeout_and_no_response_are_told_apart() {
+        let Some(store) = one_run("t_not_connected_detail").await else { return eprintln!("skipped: DOGRAH_TEST_DB_URL not set") };
+        store.mark_not_connected(1, 3, &unanswered(STATUS_NO_ANSWER, 19, 487, "ring_timeout")).await.unwrap();
+        assert_eq!(gathered(&store).await["telephony"], json!({"sip_code": 487, "q850_cause": 19, "detail": "ring_timeout"}));
+        store.mark_not_connected(1, 3, &unanswered(STATUS_FAILED, 0, 0, "no_response")).await.unwrap();
+        assert_eq!(gathered(&store).await["telephony"], json!({"sip_code": null, "q850_cause": null, "detail": "no_response"}));
+    }
+
+    #[tokio::test]
+    async fn an_ari_call_writes_its_cause_only() {
+        let Some(store) = one_run("t_not_connected_ari").await else { return eprintln!("skipped: DOGRAH_TEST_DB_URL not set") };
+        store.mark_not_connected(1, 3, &unanswered(STATUS_BUSY, 17, 0, "")).await.unwrap();
+        assert_eq!(gathered(&store).await["telephony"], json!({"sip_code": null, "q850_cause": 17, "detail": null}));
     }
 }

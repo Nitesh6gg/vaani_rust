@@ -17,7 +17,14 @@ pub const CALLER_SILENT: &str = "user_idle_max_duration_exceeded"; // caller sil
 pub const MAX_DURATION: &str = "call_duration_exceeded"; // max_call_duration reached
 pub const TRANSFER: &str = "transfer_call"; // handed over to a transfer destination
 pub const LLM_DOWN: &str = "llm_unavailable"; // the LLM failed several turns in a row
+pub const NO_CALLER_AUDIO: &str = "no_caller_audio"; // not one sound from the caller since the answer
+pub const CALLER_CANNOT_HEAR: &str = "caller_cannot_hear"; // "hello? hello? hello?", or "आवाज़ नहीं आ रही"
 pub const USER_HANGUP: &str = "user_hangup"; // none of the above: the caller hung up
+
+/// An ending with no conversation in it although the call connected: the dialer retries the contact as unanswered.
+pub fn dead_air(reason: &str) -> bool {
+    reason == NO_CALLER_AUDIO || reason == CALLER_CANNOT_HEAR
+}
 
 /// Dograh's realtime feedback event types, as its run page reads them.
 const USER_TRANSCRIPTION: &str = "rtf-user-transcription";

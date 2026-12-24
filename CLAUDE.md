@@ -13,15 +13,17 @@ to-port list.
   `calllog.rs` (Dograh's call-history events + summary), `recorder.rs` (mono mix + WAV), `recordings.rs` (`●`/`▸` reply router)
 - `src/dograh/` — Postgres reads: `store.rs`, `workflow.rs`, `services.rs`, `tools.rs`, `template.rs`;
   writes: `run.rs` (`workflow_runs`); MinIO: `storage.rs` (SigV4), `recordings.rs` (clips via ffmpeg)
-- `src/campaign/` — outbound campaigns (`docs/OUTBOUND.md`): `runner.rs` the dialer, `limiter.rs` Redis counters, `testcall.rs`;
+- `src/campaign/` — outbound campaigns (`docs/architecture/OUTBOUND.md`): `runner.rs` the dialer, `limiter.rs` Redis counters, `testcall.rs`;
   `src/ari/outbound.rs` is `Manager::dial` (ARI only); `src/dograh/campaign.rs`/`outbound.rs` its tables
+- `src/sip/` — direct SIP outbound (`TELEPHONY=sip`, no Asterisk; `docs/operations/RUNBOOK.md`): `mod.rs` the rsipstack endpoint, `dial.rs`
+  the `SipPlacer` (INVITE → agent → BYE), `invite.rs` INVITE/SDP, `media.rs` RTP ↔ 640-byte frames, `g711.rs`, `status.rs`, `peers.rs`
 - `src/load.rs` — CPU guard (`LOAD_SHED_CPU_PERCENT`): refuse *new* calls while the machine is over the limit; `src/ari/sweep.rs` —
   hangs up channels of our Stasis app that nothing tracks (`ORPHAN_SWEEP_SECONDS`)
 - `src/telemetry.rs` — OTLP logs and traces (`OTEL_EXPORTER_OTLP_ENDPOINT`): a `call` span per call (the call's trace id is the `trace_id`
   on its log lines), `llm.request` child spans; no-op when unset. Spans are `tracing` spans exported by `tracing-opentelemetry` (its layer sees
   spans only, and the log filters are per layer, so `LOG_LEVEL` never hides them); the log lines go through our own layer, keyed by `call_id`
   (a call's lines are written from many tasks that are in no span). Time is `jiff` (`Timestamp`; zones from its bundled tz database)
-- `src/bin/loadgen.rs` — load generator: fake Asterisk (ARI + AudioSocket callers) and mock STT/TTS/LLM (`docs/LOADTEST.md`)
+- `src/bin/loadgen.rs` — load generator: fake Asterisk (ARI + AudioSocket callers) and mock STT/TTS/LLM (`docs/performance/LOADTEST.md`)
 - `src/callagent.rs` — builds a call's agent from Dograh; `src/testkit.rs` — mock Sarvam/LLM servers
 
 ## Invariants (from the Go repo; where they live here)

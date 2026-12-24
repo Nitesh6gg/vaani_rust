@@ -1,7 +1,7 @@
 # Runbook: running the Rust engine
 
 Everything here is read from the code and the existing docs; "not built" marks what an operator might expect and does not
-exist yet. Settings are in the `README.md` environment table, measured numbers in `BENCHMARK.md`.
+exist yet. Settings are in the `README.md` environment table, measured numbers in `docs/performance/BENCHMARK.md`.
 
 ## Start, health, stop
 
@@ -9,7 +9,8 @@ exist yet. Settings are in the `README.md` environment table, measured numbers i
   (`DOGRAH_DB_URL`), MinIO settings, Sarvam keys through Dograh, and Redis only if campaigns are enabled. One process connects one ARI
   WebSocket under `ARI_APP`; **no two engines may share an app name** (Asterisk sends a Stasis app's events only to the most
   recently connected client).
-- **Health:** `GET :9091/healthz` is 200 only while the ARI WebSocket is connected (503 `ari disconnected` otherwise).
+- **Health:** `GET :9091/healthz` is 200 only while the ARI WebSocket is connected (503 `ari disconnected` otherwise;
+  with `TELEPHONY=sip`, 200 while the process is up).
   `GET :9091/metrics` is Prometheus text. The address is `METRICS_ADDR`.
 - **Stop (SIGTERM or Ctrl-C):** **every call in progress is hung up at once** (there is no drain mode: not built), then the
   process waits up to `SHUTDOWN_WAIT_SECONDS` (60) for ended calls to finish writing their Dograh records and exits as soon as
@@ -82,18 +83,130 @@ story of one call.
 - **Callers say the agent does not hear them:** in `call.summary`, compare `packets_in` with `packets_out` (both count the
   same connection; the agent sends every 20 ms). `packets_in` far below `packets_out` means caller audio did not reach the
   engine. With `inbound_dropped` at 0 the loss is before the engine: check that call's channel in `sip show channelstats`
-  on Asterisk (`ASTERISK.md` section 6). Nov 17: 8.4% of calls under half (`CAMPAIGN_26_REPORT.md`).
+  on Asterisk (`ASTERISK.md` section 6). Nov 17: 8.4% of calls under half (`docs/reports/CAMPAIGN_26_REPORT.md`).
   `call.summary` also says *how* the caller audio arrived: `caller_audio` is `none` (no frame ever: a silent caller, or audio
   that never came), `late_start` (the first frame after 2 s; see `first_caller_frame_ms`), `gaps` (a wait of 1 s or more inside
   the call; `max_caller_gap_ms`), `stopped` (nothing for the last 5 s; `caller_audio_end_gap_ms`) or `ok`. Count the calls by
   `caller_audio` to separate silent callers from broken audio before looking at Asterisk; for `none` calls, group by
   destination number prefix and trunk gateway.
+- **Dead air and one-way audio** (Dograh dispositions `no_caller_audio` and `caller_cannot_hear`; campaigns retry both under
+  their no-answer setting):
+  - **The caller's audio never reaches us:** after the agent's first reply, `NO_CALLER_AUDIO_SECONDS` (10) without one audible
+    frame from the caller (above -80 dBFS: a live line's background noise counts, digital silence and missing RTP don't) ends
+    the call (`caller.no_audio`) with no "are you there?" turns. A caller heard even once gets the normal idle prompts.
+  - **The caller can't hear us:** once the agent has been audible for 2 s, "hello" three times in a row, or a complaint
+    ("आवाज़ नहीं आ रही", "sunai nahi de raha", "can't hear you"), ends the call at once (`caller.cannot_hear`, with `why` and
+    the text). The words are in `src/agent/hearing.rs`.
+  - **Our own audio went missing:** `agent.audio_missing` (an error, counted in `errors`) is a reply that ran to its end with
+    text sent to the TTS but not one audible frame sent out: our bug, not the line's. `turn.agent` lines carry `audible_ms`.
+  - **SIP: a quiet peer.** No RTP for `MEDIA_DEAD_TIMEOUT_SECONDS` sends an in-dialog OPTIONS; the call ends only when the peer
+    stops answering for it (`sip.peer_gone`, `answer` none/408/481). `sip.keepalive` (debug) is a quiet peer that answered.
 - **Long silences after a pause:** a `false interruption; resuming the reply` line with `paused_ms` near 10000 is a pause on
-  line noise that ran to the 10 s cap (`TECH_DEBT.md` #23).
+  line noise that ran to the 10 s cap (`docs/architecture/TECH_DEBT.md` #23).
 - **Asterisk looks busy:** read per-thread CPU, not the `htop` process row (which sums all threads); the monitor script
   and what to read in it are in `ASTERISK.md` section 6.
 
-## Known limits (see `TECH_DEBT.md`, `SYSTEM_DESIGN.md`)
+## Running Vaani over SIP
+
+`TELEPHONY=sip` sends the engine's outbound (campaign and `OUTBOUND_TEST_CALL`) calls straight to the SIP peers, and
+answers the peers' INVITEs (below): no ARI WebSocket, no Asterisk in the call. Transfers stay on an ARI engine.
+
+- **Settings:** `SIP_BIND` (UDP, `0.0.0.0:5060`), `SIP_PUBLIC_IP` (our address in Via, Contact and SDP: 192.168.26.88),
+  `RTP_PORT_MIN`/`RTP_PORT_MAX` (one even port per call), `SIP_PEERS`, `SIP_PEER_INVITE_RATE` (README table).
+- **RTP ports stay below 32768** (default 20000–32766, ~6,380 calls): Linux hands ports from 32768 up
+  (`net.ipv4.ip_local_port_range`) to outgoing connections and DNS lookups, and an audio port taken there fails its call.
+  Vaani refuses to start on an overlap and names both ranges. Need more ports: move Linux's range up (e.g.
+  `sysctl net.ipv4.ip_local_port_range="40000 60999"`, and in `/etc/sysctl.d/`), then raise `RTP_PORT_MAX` below it.
+- **The peers file** (`SIP_PEERS`), one entry per peer, named as the dialer names it (`sip_trunks.asterisk_peer`, the
+  org's `outbound_trunk`); `host` must be an IP:
+  ```json
+  {
+    "server225":       { "host": "192.168.26.225", "port": 50660 },
+    "voice_agent_230": { "host": "192.168.26.230", "port": 5080, "from_user": "voice_agent",
+                         "from_host": "192.168.26.230:5080", "contact_user": "voice_agent" }
+  }
+  ```
+- **Changing the peers file without a restart:** edit it, then `kill -HUP <vaani pid>` (systemd: `systemctl kill -s HUP
+  vaani`). New dials and the peers' INVITEs use the new list at once; calls already up keep going, even to a removed peer.
+  Logs `sip.peers_reloaded` (`peers`, `ips`); a bad file logs `sip.peers_reload_failed` and the old list stays. Only the
+  file reloads: `SIP_PEER_INVITE_RATE` and the other settings still need a restart.
+  A peer the dialer names but the file lacks fails the dial (`sip.peer_unknown`) and the contact is requeued.
+- **The allow-list:** the peers trust by source IP and never see a REGISTER from us (the engine never sends one); each peer
+  must allow .88 for SIP (its SIP port) and RTP (`RTP_PORT_MIN..MAX`, UDP).
+- **Homer:** run a HEP agent on .88 (`heplify -i any -hs <homer>:9060 -m SIP`), so the engine's SIP shows in Homer 11
+  beside Asterisk's.
+- **Health:** in SIP mode `/healthz` is 200 while the process is up (there is no ARI connection to watch); read
+  `vaani_sip_responses_total{peer,code}` (a peer answering only `timeout` is unreachable or not allowing us),
+  `vaani_sip_invites_total{peer}`, `vaani_sip_rate_wait_seconds`, `vaani_rtp_dropped_total{why}` (`pt`, `malformed`, and `source`:
+  RTP from an address other than the one the call latched to, never played and never keeping the call alive). Each call
+  ends with an `rtp.summary` line (packets_in, gaps, dropped_pt, malformed, dropped_source); `media.socket_failed` means its
+  RTP socket returned nothing but errors (about 4 s, backing off) and the call's media was ended.
+- **Logs:** `sip.invite` → `sip.early_media` → `sip.answered` → `sip.bye` (`who`: peer, agent, vaani), or `sip.cancel` /
+  `sip.failed` (`sip_code`, `cause`, `status`). Dograh's run keeps `telephony.sip_code`/`q850_cause` for calls that did not connect.
+- **Stop:** no new dials; ringing calls are CANCELled (each reported `failed`, retried as over ARI), answered calls are hung
+  up (BYE) and their records written, within `SHUTDOWN_WAIT_SECONDS`.
+- **Switch back:** `TELEPHONY=ari` (or unset) and restart; nothing else changes.
+
+### Inbound calls: a peer sends the INVITE
+
+On when `DOGRAH_WORKFLOW_ID` is set (startup logs `sip.inbound_on` with the peers); unset, every INVITE gets 403 as before
+(`sip.inbound_off`). Every inbound call runs that workflow; the dialled number reaches it as `called_number`, the caller's
+as `caller_number`, and the call is saved in Dograh as an inbound run.
+
+- **Who may call:** only the `host` addresses in `SIP_PEERS`, by the packet's source address (a forged Via doesn't count);
+  anything else gets 403 (`vaani_calls_rejected_total{reason="not_a_peer"}`). No registration either way.
+- **Pointing a peer at the engine:** send the call to `SIP_PUBLIC_IP` on the `SIP_BIND` port over UDP, offering PCMU or
+  PCMA (SDP in the INVITE). FreeSWITCH (.230), an external profile gateway without registration:
+  ```xml
+  <gateway name="vaani"><param name="proxy" value="192.168.26.88:5060"/><param name="register" value="false"/></gateway>
+  <!-- dialplan: <action application="bridge" data="sofia/gateway/vaani/${destination_number}"/> -->
+  ```
+  Asterisk 16 (.225), `sip.conf` (then `Dial(SIP/vaani/${EXTEN})`):
+  ```ini
+  [vaani]
+  type=peer
+  host=192.168.26.88
+  port=5060
+  insecure=invite,port
+  disallow=all
+  allow=ulaw
+  ```
+  The peer must also allow RTP from .88 (`RTP_PORT_MIN..MAX`).
+- **What the caller gets:** 100, then 180 (their side plays the ringback) while the workflow loads and the STT opens,
+  then 200 once the agent is ready; the greeting follows their ACK at once (no ACK: `sip.no_ack`, no call).
+- **Refusals** (`sip.refused` with `code` and `reason`; `vaani_calls_rejected_total{reason,direction="inbound"}`):
+
+  | Code | `reason` | When |
+  |---|---|---|
+  | 403 | `not_a_peer` | the INVITE's source is not in `SIP_PEERS` (or inbound is off) |
+  | 488 | `no_codec` | no SDP, or neither PCMU nor PCMA offered |
+  | 503 | `cpu` | over `LOAD_SHED_CPU_PERCENT` |
+  | 503 | `no_port` | every RTP port in use |
+  | 503 | `answer_wait` | not ready within `ANSWER_WAIT_SECONDS` |
+  | 503 | `setup_failed` | the workflow didn't load or the STT didn't open |
+  | 503 | `shutdown` | the engine is stopping (new and ringing calls) |
+
+  A 503 lets the peer try another server. A caller who hangs up while ringing (CANCEL) gets 487 and nothing is recorded.
+- **Logs:** `sip.invite_in` (caller, called, `sip_call_id` to find it in Homer) → `sip.ringing` → `sip.answered` →
+  `sip.bye` (`who`: peer, agent, vaani), or `sip.refused` / `sip.cancel` (`who=caller`) / `sip.no_ack`. The call's id is `vaani-sip-in-…`.
+
+### Before the first SIP campaign: the real-calls checklist
+
+Tick these on .88, in order; write what you measured in `docs/performance/BENCHMARK.md` ("Direct SIP calls").
+- [ ] Both peers allow 192.168.26.88 for SIP and RTP; heplify on .88 shows our SIP in Homer. Dec 23: voice_agent_230
+  does (a call connected, run 37915); server225 answers 603 Declined (Dec 22).
+- [ ] 10–20 test calls to voice_agent_230 (`OUTBOUND_TEST_CALL`), then to server225: the INVITEs in Homer match
+  `src/sip/fixtures/*.invite`; audio both ways; the peer's BYE ends the call at once; each Dograh run completes
+  (recording, transcript, `telephony` for the ones that did not connect).
+- [ ] The audio check: 20 Dec 11 recordings converted to µ-law and played into calls over the SIP path, and the same
+  over Asterisk, with the real STT; transcripts side by side. Pass: the SIP path's no worse.
+- [ ] Inbound: 5–10 calls from voice_agent_230, then from server225, to the engine (`DOGRAH_WORKFLOW_ID` set): ringback,
+  then the greeting; audio both ways; either side's hangup ends the call; each shows in Dograh as inbound with its
+  recording. One call cancelled while ringing leaves no run.
+- [ ] One small campaign with `TELEPHONY=sip`: its statuses (busy / no-answer / rejected / failed), pause lengths and
+  CPU next to an ARI campaign's.
+
+## Known limits (see `docs/architecture/TECH_DEBT.md`, `docs/architecture/SYSTEM_DESIGN.md`)
 
 - No drain mode; a stop drops live calls.
 - Not safe to run several engines against the same campaigns yet: the startup recovery and the capacity counter assume one
