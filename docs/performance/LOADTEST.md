@@ -46,6 +46,9 @@ On the engine side, besides what it prints:
 - Run the generator on **another machine** for real numbers: on the same box it competes for CPU, and the CPU
   guard (`LOAD_SHED_CPU_PERCENT`) counts the whole machine. On one box, set `LOAD_SHED_CPU_PERCENT=0`.
 - `LOG_LEVEL=warn` unless you are debugging: INFO logs a few lines per turn.
+- `NO_CALLER_AUDIO_SECONDS=0`: the fake caller's line is digital silence between utterances, which the dead-air rule
+  takes for a dead line and hangs up (~15 s in; a 20-call check had 70 of 81 calls show as `engine-hangups`, recorded
+  as `no_caller_audio`). With it off, `engine-hangups` should be 0 or a few.
 
 ## Reading the result
 
