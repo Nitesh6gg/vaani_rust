@@ -96,7 +96,7 @@ story of one call.
     the call (`caller.no_audio`) with no "are you there?" turns. A caller heard even once gets the normal idle prompts.
   - **The caller can't hear us:** once the agent has been audible for 2 s, "hello" three times in a row, or a complaint
     ("आवाज़ नहीं आ रही", "sunai nahi de raha", "can't hear you"), ends the call at once (`caller.cannot_hear`, with `why` and
-    the text). The words are in `src/agent/hearing.rs`.
+    the text). The words are in `crates/agent/src/hearing.rs`.
   - **Our own audio went missing:** `agent.audio_missing` (an error, counted in `errors`) is a reply that ran to its end with
     text sent to the TTS but not one audible frame sent out: our bug, not the line's. `turn.agent` lines carry `audible_ms`.
   - **SIP: a quiet peer.** No RTP for `MEDIA_DEAD_TIMEOUT_SECONDS` sends an in-dialog OPTIONS; the call ends only when the peer

@@ -104,7 +104,7 @@ Same names as the Go server.
 | `SIP_PEERS` `SIP_PEER_INVITE_RATE` | **required with sip** `20` | JSON peers file (`{"server225": {"host": "...", "port": 50660}, ...}`, keyed by the trunk's `asterisk_peer`); INVITEs per second to one peer (a peer's `invite_rate` overrides). SIGHUP re-reads the file |
 | `ORPHAN_SWEEP_SECONDS` | `30` | every N s, hang up channels of this ARI app that Vaani lost track of (older than 90 s). Needs this Vaani to be the only one on its ARI app name. 0 = off |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` (or `_LOGS_ENDPOINT` / `_TRACES_ENDPOINT`) `OTEL_SERVICE_NAME` `DEPLOYMENT_ENVIRONMENT` | unset (off) `vaani-engine-rust` `development` | OTLP/HTTP, e.g. `http://<signoz-host>:4318`: every log line is also pushed there (a line with a `call_id` gets that call's `trace_id` and `run_id`), and each call is a trace: a `call` span with an `llm.request` child per LLM attempt (model, attempt, status, `llm.request_id`, `llm.completion_id`). Unset: nothing is built. See "Observability" |
-| `LOG_LEVEL` / `LOG_FORMAT` | `info` / text (`json`) | |
+| `LOG_LEVEL` / `LOG_FORMAT` | `info` / text (`json`) | A level, or per-module filters; the agent, AI and media code are their own crates, so name the crate: `info,vaani_agent=debug` |
 
 Asterisk side: route calls into `Stasis(vaani)`; the externalMedia channel uses
 `encapsulation=audiosocket`, `transport=tcp`, `connection_type=client`, `format=slin16`

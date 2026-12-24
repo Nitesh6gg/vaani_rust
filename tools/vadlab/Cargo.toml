@@ -2,7 +2,7 @@
 name = "vadlab"
 version = "0.1.0"
 edition = "2024"
-description = "Live mic VAD lab: earshot 1.2, 2.0, TinySilero, RNNoise, loudness floor through the engine's own barge-in code (src/agent/vad.rs, sttgate.rs)"
+description = "Live mic VAD lab: earshot 1.2, 2.0, TinySilero, RNNoise, loudness floor through the engine's own barge-in code (crates/agent/src/vad.rs, sttgate.rs)"
 publish = false
 
 # Its own workspace: never part of the engine's build.

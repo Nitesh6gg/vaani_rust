@@ -404,7 +404,7 @@ metrics scraped every 10 s. Release build.
   had `STT_SPEECH_ONLY=1` and **`VAD_THRESHOLD=0.65`** (`.env` unchanged since Nov 28, nothing set in systemd), so the
   threshold did not change; the VAD model did (earshot 1.2 → 2.0), and the gate opens on its speech verdict. Per talk-minute,
   pauses rose 24%, false interruptions 40%, confirmed 14%: consistent with 2.0 firing more at the same threshold, on different
-  contacts of the same campaign. To be calibrated offline (`src/agent/vadcal.rs`) before changing the threshold.
+  contacts of the same campaign. To be calibrated offline (`crates/agent/src/vadcal.rs`) before changing the threshold.
 - **Latency** (histograms, approx., p50 / p95): LLM first token **957 / 1,903 ms** (Dec 6: 794 / 1,583); TTS first audio 546 /
   1,238 (777 / 1,553); caller wait 1,317 / 2,749 (1,396 / 2,896); STT endpoint 121 / 244 (99 / 192). Pacer drift p99 0.5 ms.
 - **Interruptions:** 916 pauses, 505 confirmed (55%), **360 false**. A false one's pause: median 2.3 s (no transcript), 0.97 s

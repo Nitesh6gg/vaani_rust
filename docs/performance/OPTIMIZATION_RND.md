@@ -156,7 +156,7 @@ doubles the bytes. If Sarvam STT accepts 8 kHz: half the base64, TLS and WebSock
 8 kHz output, no downsampling, half the decode work. Check transcript quality with the 20-recording audio check. The VAD
 (earshot) may still need 16 kHz.
 
-**E3. Bigger STT messages.** Today 3 frames (60 ms) per message (`BATCH_FRAMES` in `src/ai/stt.rs`). 5 frames (100 ms)
+**E3. Bigger STT messages.** Today 3 frames (60 ms) per message (`BATCH_FRAMES` in `crates/ai/src/stt.rs`). 5 frames (100 ms)
 means ~40% fewer messages, at up to 40 ms later transcripts. Low risk: one constant.
 
 **E4. Don't stream long silence to the STT.** While the agent talks the caller is mostly silent, yet we stream it. Send

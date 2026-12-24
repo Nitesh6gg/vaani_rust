@@ -1,7 +1,7 @@
 //! Calibrates the barge-in VAD threshold for earshot 2.0 against earshot 1.2 (production until Dec 9) by replaying call
 //! recordings through the production vote detector (`vad.rs`) and STT gate (`sttgate.rs`). Not a unit test:
 //!
-//!   VADCAL_DIR=/path/to/wavs cargo test --release --bin vaani vadcal -- --ignored --nocapture
+//!   VADCAL_DIR=/path/to/wavs cargo test --release -p vaani-agent vadcal -- --ignored --nocapture
 //!
 //! Optional: VADCAL_REF (1.2's threshold, 0.65), STT_PREROLL_MS (1000), STT_HANGOVER_MS (700), STT_GATE_RMS_FLOOR (400),
 //! BARGE_IN_MIN_SPEECH_MS (200) -- set them as in production's `.env`.
@@ -21,7 +21,7 @@ use std::{
 };
 
 const THRESHOLDS: [f32; 10] = [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95];
-/// A pause ends after this long without speech (handler.rs `FALSE_INTERRUPTION`); only then can another one start.
+/// A pause ends after this long without speech (handler/mod.rs `FALSE_INTERRUPTION`); only then can another one start.
 const REARM: Duration = Duration::from_millis(1200);
 const SAMPLES_PER_FRAME: usize = FRAME_SIZE / 2;
 

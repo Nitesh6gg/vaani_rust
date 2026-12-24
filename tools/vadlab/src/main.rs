@@ -3,19 +3,19 @@
 //!
 //!   cd tools/vadlab && cargo run --release      then open http://localhost:8790 (Chrome or Edge)
 //!
-//! The detector code is the engine's own (src/agent/vad.rs and sttgate.rs, compiled in here unchanged).
+//! The detector code is the engine's own (crates/agent/src/vad.rs and sttgate.rs, compiled in here unchanged).
 
-#[path = "../../../src/agent/vad.rs"]
+#[path = "../../../crates/agent/src/vad.rs"]
 #[allow(dead_code)] // the engine's file; the lab picks its own models
 mod vad;
-#[path = "../../../src/agent/sttgate.rs"]
+#[path = "../../../crates/agent/src/sttgate.rs"]
 #[allow(dead_code)] // the engine's file; the lab doesn't use all of it
 mod sttgate;
 mod dsp;
 mod lane;
 mod silero;
 
-/// What vad.rs and sttgate.rs use from the engine's media module (src/media/mod.rs), with the same values.
+/// What vad.rs and sttgate.rs use from the engine's media module (crates/media/src/lib.rs), with the same values.
 mod media {
     use std::time::Duration;
     pub const FRAME_SIZE: usize = 640;
