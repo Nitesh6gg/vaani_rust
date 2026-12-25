@@ -880,6 +880,29 @@ one call, read by the clock at every send in both modes. Diagnostics added with 
     4–23 in each of the other parts.
 - Writer tasks wake late for the same reason (the same busy runtime), which is their 0.11–0.12%.
 
+## 5,000 calls: 24 and 32 workers (Dec 25, 16:41–16:54 IST, .88 + .82)
+
+`sip-a4` at `04ad2ad`, `TOKIO_ALT_TIMER=1`, ramp 100/s, 60 s calls, the Gate 2 method, plus the fake-caller box's CPU over
+the same window. `MEDIA_SHARDS=auto` is 96 shards on 24 workers and 128 on 32.
+
+| Workers | `MEDIA_SHARDS` | Calls up | Engine cores | Dropped frames | Sends late > 33 ms | Loadgen box CPU | Loadgen gaps · audio |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 24 | auto | 4,990 · 4,994 | 14.62 · 14.50 | 0 · 0 | 0.24% · 0.26% | **91% · 92%** | 8,408 · 8,912 · 1.22–1.32 |
+| 32 | auto | 4,994 · 4,994 | 14.67 · 14.68 | 0 · 0 | 0.21% · 0.23% | **91% · 92%** | 9,976 · 10,107 · 1.23–1.35 |
+| 24 | 0 | 4,993 | 17.04 | 2,536 | 0.35% | **91%** | 10,532 · 1.19–1.28 |
+
+- **This run is limited by the load generator, not the engine.** loadgen on .82 (8 vCPU) was at 91–92% CPU in every run:
+  its own 20 ms clocks fell behind ("agent audio" 1.2–1.35, where 1.00 is on time), so its gap counts measure .82 as
+  much as the engine. They are the same with shards on or off, on 24 or 32 workers, which points at .82.
+- **What the engine side shows:** 5,000 calls take **14.6 cores with shards** (0.0029 core per call, 46% of .88's 32
+  cores) against 17.0 without (−14%); **0 dropped frames with shards**, 2,536 without; late sends 0.21–0.26% against
+  0.35%. 24 and 32 workers measure the same: workers are not the limit at 5,000.
+- Shard wakes over 15 ms late rose to ~700 a minute (from ~100 at 3,500), and loadgen saw 5–6 setup failures and engine
+  hangups per run. With the load box saturated, part of this may be audio arriving in clumps from .82; it can't be
+  separated in this setup.
+- **To confirm 5,000 for callers** the fake callers need more CPU: .82 at 16 vCPU, or a bigger load box. loadgen can't
+  split its fake Asterisk across machines.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
