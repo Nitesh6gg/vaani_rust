@@ -9,8 +9,13 @@
 use super::SipStack;
 use super::invite::{Target, invite_option, parse_sdp, sdp_offer};
 use super::peers::Peers;
+use crate::agent::{
+    calllog::Summary,
+    extract::Finisher,
+    shards::{Shards, Steppable},
+};
 use crate::config::{Config, Telephony};
-use crate::media::call::new_ticker;
+use crate::media::call::{MediaIo, new_ticker};
 use crate::metrics;
 use rsipstack::sip::StatusCodeKind;
 use std::sync::Arc;
@@ -24,6 +29,40 @@ const PER_SIPP: usize = 90;
 const CPS: u64 = 20;
 const SIPP_PORT: u16 = 5200;
 const OUR_RTP: u16 = 20000;
+
+/// The R&D's per-call work: the newest caller frame back to the caller.
+fn echo_newest(io: &mut MediaIo) {
+    let mut newest = None;
+    while let Ok(f) = io.inbound.try_recv() {
+        newest = Some(f);
+    }
+    io.emit(newest);
+}
+
+/// One bench call for a shard: its echo each tick.
+struct EchoCall {
+    id: String,
+    io: MediaIo,
+    cancel: CancellationToken,
+}
+
+impl Steppable for EchoCall {
+    fn tick(&mut self) {
+        echo_newest(&mut self.io);
+    }
+    fn done(&self) -> bool {
+        self.cancel.is_cancelled() || self.io.closed.is_cancelled()
+    }
+    fn call_id(&self) -> &str {
+        &self.id
+    }
+    fn finish(self: Box<Self>) -> (Summary, Finisher) {
+        self.on_panic()
+    }
+    fn on_panic(&self) -> (Summary, Finisher) {
+        (Summary::default(), Finisher::none(self.id.clone(), crate::ai::llm::LlmClient::new("http://127.0.0.1:1", "k", "m")))
+    }
+}
 
 /// The value of one series in a /metrics page (0 if it isn't there).
 fn series(page: &str, name: &str) -> f64 {
@@ -103,11 +142,15 @@ async fn bench_sip_calls() {
     let dropped0 = metrics::MEDIA_INBOUND_DROPPED.load(Relaxed);
     let (rtp_pt0, rtp_bad0) =
         (metrics::RTP_DROPPED[metrics::RTP_DROPPED_PT].load(Relaxed), metrics::RTP_DROPPED[metrics::RTP_DROPPED_MALFORMED].load(Relaxed));
+    // BENCH_SHARDS=N: each call's echo is stepped by one of N shards, its RTP sent from the shard's tick (A4).
+    let bench_shards: usize = std::env::var("BENCH_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let shards = (bench_shards > 0).then(|| Shards::new(bench_shards));
     let mut pace = tokio::time::interval(Duration::from_millis(1000 / CPS));
     let mut calls = Vec::new();
     for i in 0..n {
         pace.tick().await;
         let (stack, peers, cancel, active, failed) = (stack.clone(), peers.clone(), cancel.clone(), active.clone(), failed.clone());
+        let shards = shards.clone();
         calls.push(tokio::spawn(async move {
             let name = format!("s{}", i % instances);
             let (peer, _) = peers.get(&name).unwrap();
@@ -124,19 +167,18 @@ async fn bench_sip_calls() {
                 _ => return failed.fetch_add(1, Relaxed),
             };
             let (remote, codec) = parse_sdp(&answer).unwrap();
-            let mut io = super::media::spawn(id, socket, remote, codec, cancel.child_token(), false);
+            let call_cancel = cancel.child_token();
+            let mut io = super::media::spawn(id.clone(), socket, remote, codec, call_cancel.clone(), shards.is_some());
             active.fetch_add(1, Relaxed);
-            let mut tick = new_ticker();
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = io.closed.cancelled() => break,
-                    _ = tick.tick() => {
-                        let mut newest = None;
-                        while let Ok(f) = io.inbound.try_recv() {
-                            newest = Some(f);
-                        }
-                        io.emit(newest);
+            if let Some(shards) = shards {
+                shards.run_call(Box::new(EchoCall { id, io, cancel: call_cancel.clone() }), call_cancel).await;
+            } else {
+                let mut tick = new_ticker();
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = io.closed.cancelled() => break,
+                        _ = tick.tick() => echo_newest(&mut io),
                     }
                 }
             }
@@ -159,7 +201,7 @@ async fn bench_sip_calls() {
     let (late1, ticks1) = ticks();
     let avg = samples.iter().sum::<usize>() as f64 / samples.len() as f64;
     println!(
-        "bench_sip_calls calls={n} active_avg={avg:.0} failed={} cores={cores:.3} core_per_call={:.5} rss_mb={} inbound_dropped={} \
+        "bench_sip_calls calls={n} shards={bench_shards} active_avg={avg:.0} failed={} cores={cores:.3} core_per_call={:.5} rss_mb={} inbound_dropped={} \
          late_ticks_over_5ms={} of {} rtp_dropped_pt={} rtp_dropped_malformed={}",
         failed.load(Relaxed),
         cores / avg.max(1.0),

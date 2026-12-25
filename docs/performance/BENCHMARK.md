@@ -776,6 +776,27 @@ interleaved 0/1, 00:54–01:22 IST, production idle. The reader's slow dead-medi
   closing, so the next port was taken).
 - Teardown is not measured: loadgen is killed after the window, so the end of each log is full of hung-up calls.
 
+## A4 stage 2: media shards, first checks (Dec 25, .88 + .82)
+
+`sip-a4` with stage 2 (Tasks 4–11), release build with Rust 1.97.0. These are the plan's checks before Gate 2, not Gate 2
+itself (the ladder at 2,000–4,000 calls with `MEDIA_SHARDS=0` against `auto` is still to run). Production idle throughout.
+
+**Smoke, the real engine** (`MEDIA_SHARDS=auto` = 32 shards on `TOKIO_WORKER_THREADS=8`, default timer, loadgen
+`--concurrent 20 --call-secs 20 --duration 40`): `RESULT: every call was set up and kept its audio.` 47 calls, agent
+audio 1.00, 0 gaps over 60 ms, 0 setup failures, 0 frames dropped, 0 warnings or errors, every send within 13 ms
+(46,162 of 46,162 under `le="13"`), 0 panics. Shard ticks averaged 0.034 ms (88,295 ticks, 3.0 s in all).
+
+**`bench_sip_calls`, 200 calls on loopback against SIPp** (the R&D's echo per call, `BENCH_CALLS=200`, default workers):
+
+| `BENCH_SHARDS` | Calls failed | Engine cores | Core per call | RSS | Late ticks over 5 ms |
+|---:|---:|---:|---:|---:|---:|
+| 0 (writer task per call) | 0 | 0.982 | 0.00491 | 40 MB | 0 of 300,400 |
+| 8 | 0 | **0.736** | **0.00368** | **30 MB** | 50 of 300,425 (0.017%) |
+
+- Through shards the SIP echo costs **25% less CPU** and 10 MB less memory at 200 calls.
+- With shards a "tick" is a call's spacing between two sends, so a shard that wakes over 5 ms late makes all of its calls
+  late together: 50 such sends of 300,425. Gate 2's ladder decides whether that grows with load.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.

@@ -319,6 +319,11 @@ B3 (PGO), E3 and A4 are ready to start, not scheduled.** The ladder to measure a
 - So the capacity question is answered by stage 1; **stage 2 (media shards) is now optional CPU saving**, to start only
   on the owner's word. Not yet measured: where the 16-worker ceiling sits with `TOKIO_ALT_TIMER=1` (above 3,500), and a
   real campaign on it.
+- **Stage 2 is built, behind `MEDIA_SHARDS` (default 0), on the owner's word of Dec 25.** N shards step every call from
+  one 20 ms clock each, write its frame straight to the socket (no writer task), and catch a panicking call
+  (`agent_error`). First checks: the 20-call smoke keeps every call's audio; the SIP echo bench uses 25% less CPU at 200
+  calls (`BENCHMARK.md`, "A4 stage 2"). **Gate 2 (the ladder, `bench_sip_calls` at 1,000/3,000, real SIP calls, one
+  campaign) is next, by the operator and owner**, before any default changes.
 
 ### Not measured yet
 
