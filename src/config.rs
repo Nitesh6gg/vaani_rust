@@ -124,6 +124,9 @@ pub struct Config {
     pub sip_peers_path: String,
     /// INVITEs per second to one peer (SIP_PEER_INVITE_RATE, default 20); a peer's `invite_rate` overrides it.
     pub sip_peer_invite_rate: u32,
+    /// MEDIA_SHARDS: 0 (default) = two media tasks per call; N = each call's audio stepped by one of N shards from one 20 ms
+    /// clock (A4); "auto" = 4 × the tokio workers.
+    pub media_shards: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +282,7 @@ impl Config {
             rtp_port_max: get_num("RTP_PORT_MAX", RTP_PORT_MAX)?,
             sip_peers_path: get("SIP_PEERS", ""),
             sip_peer_invite_rate: get_num("SIP_PEER_INVITE_RATE", 20)?,
+            media_shards: parse_media_shards(&get("MEDIA_SHARDS", "0"), worker_threads(), cpus())?,
         };
         c.validate()?;
         c.check_ports(ephemeral_ports())?;
@@ -398,6 +402,23 @@ fn parse_port_range(s: &str) -> Option<(u16, u16)> {
     Some((it.next()?.ok()?, it.next()?.ok()?))
 }
 
+/// MEDIA_SHARDS: "0", a number of shards, or "auto" (4 × the tokio workers: `workers`, else the CPUs).
+fn parse_media_shards(v: &str, workers: Option<usize>, cpus: usize) -> Result<usize> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(4 * workers.unwrap_or(cpus).max(1)),
+        n => n.parse().map_err(|_| anyhow::anyhow!("config: MEDIA_SHARDS must be 0, a number or auto, got {v:?}")),
+    }
+}
+
+/// TOKIO_WORKER_THREADS as tokio reads it (unset or not a number: tokio's default).
+fn worker_threads() -> Option<usize> {
+    env::var("TOKIO_WORKER_THREADS").ok().and_then(|v| v.trim().parse().ok())
+}
+
+fn cpus() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
 #[cfg(test)]
 impl Config {
     /// A config for tests: loopback media on a small port range, no caps.
@@ -470,6 +491,7 @@ impl Config {
             rtp_port_max: RTP_PORT_MAX,
             sip_peers_path: String::new(),
             sip_peer_invite_rate: 20,
+            media_shards: 0,
         }
     }
 }
@@ -480,6 +502,18 @@ mod tests {
 
     fn valid() -> Config {
         Config::for_test("postgres://x")
+    }
+
+    #[test]
+    fn media_shards_parses_0_auto_and_numbers() {
+        assert_eq!(parse_media_shards("0", Some(4), 8).unwrap(), 0);
+        assert_eq!(parse_media_shards("8", Some(4), 8).unwrap(), 8);
+        assert_eq!(parse_media_shards("auto", Some(4), 8).unwrap(), 16, "4 × TOKIO_WORKER_THREADS");
+        assert_eq!(parse_media_shards("auto", None, 8).unwrap(), 32, "4 × the CPUs when TOKIO_WORKER_THREADS is unset");
+        assert_eq!(parse_media_shards(" AUTO ", Some(2), 8).unwrap(), 8);
+        for bad in ["x", "-1", "1.5"] {
+            assert!(parse_media_shards(bad, Some(4), 8).is_err(), "{bad}");
+        }
     }
 
     #[test]

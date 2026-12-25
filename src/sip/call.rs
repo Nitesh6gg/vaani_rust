@@ -3,7 +3,7 @@
 
 use super::SipStack;
 use super::media::{self, Codec};
-use crate::agent::handler;
+use crate::agent::shards::Runner;
 use crate::callagent::{CallEnd, CallInfo, PostCall, Prepared, log_summary};
 use crate::campaign::runner::Probe;
 use crate::config::Config;
@@ -45,6 +45,8 @@ pub(crate) struct Shared {
     pub(super) overloaded: OnceLock<Probe<bool>>,
     /// How many peers' calls get their agent ready at once (`PREPARE_CONCURRENCY`).
     pub(super) prepare_sem: Semaphore,
+    /// Runs the calls' agents: a task per call, or media shards (`MEDIA_SHARDS`).
+    pub(super) runner: Runner,
 }
 
 /// An answered call's SIP side: its port, its dialog, and the task answering the dialog's requests. (Its RTP socket goes
@@ -65,6 +67,7 @@ impl Shared {
     pub(super) fn new(stack: Arc<SipStack>, cfg: Arc<Config>, store: Store, post: Arc<PostCall>) -> Arc<Self> {
         let ports = PortAllocator::new(0, (cfg.rtp_port_max.saturating_sub(cfg.rtp_port_min) / 2).max(1));
         let cfg_prepare = cfg.prepare_concurrency.max(1);
+        let cfg_shards = cfg.media_shards;
         Arc::new(Self {
             stack,
             cfg,
@@ -75,6 +78,7 @@ impl Shared {
             stopping: CancellationToken::new(),
             overloaded: OnceLock::new(),
             prepare_sem: Semaphore::new(cfg_prepare),
+            runner: Runner::new(cfg_shards),
         })
     }
 
@@ -194,7 +198,7 @@ impl Shared {
             }
         };
 
-        let media = media::spawn(id.clone(), socket, remote, codec, cancel.child_token(), false);
+        let media = media::spawn(id.clone(), socket, remote, codec, cancel.child_token(), self.runner.direct_media());
         tracing::info!(call_id = %id, component = "media", event = "media.started", remote = %remote, codec = ?codec, "RTP media running");
         let stats = media.stats.clone();
         if self.cfg.media_dead_timeout > Duration::ZERO {
@@ -221,7 +225,7 @@ impl Shared {
         });
         let (agent_cfg, io) = prepared.into_agent(&self.cfg, &id, media, hangup, None);
         let started = std::time::Instant::now();
-        let (summary, finisher) = handler::run(agent_cfg, io, cancel.clone()).await;
+        let (summary, finisher) = self.runner.run(agent_cfg, io, cancel.clone()).await;
         let duration = started.elapsed();
         self.end(&live).await;
         crate::telemetry::end_call(&id);

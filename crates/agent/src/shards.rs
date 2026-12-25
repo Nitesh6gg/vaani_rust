@@ -28,6 +28,35 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// How a call manager runs its calls' agents (`MEDIA_SHARDS`). Each manager owns one: no global, so tests pick their mode
+/// through their own config.
+pub enum Runner {
+    /// `MEDIA_SHARDS=0`: each call's agent is a task with its own tick (`handler::run_guarded`), its media a reader and a
+    /// writer task.
+    Direct,
+    /// Each call is stepped by a shard, its media written from the shard's tick (no writer task).
+    Shards(Arc<Shards>),
+}
+
+impl Runner {
+    /// 0 = `Direct`; otherwise that many shards (needs a tokio runtime: it starts them).
+    pub fn new(n: usize) -> Runner {
+        if n == 0 { Runner::Direct } else { Runner::Shards(Shards::new(n)) }
+    }
+
+    /// Whether calls' media should be spawned with direct output (a shard writes it).
+    pub fn direct_media(&self) -> bool {
+        matches!(self, Runner::Shards(_))
+    }
+
+    pub async fn run(&self, cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (Summary, Finisher) {
+        match self {
+            Runner::Direct => crate::handler::run_guarded(cfg, io, cancel).await,
+            Runner::Shards(s) => s.run(cfg, io, cancel).await,
+        }
+    }
+}
+
 /// What a shard steps: `Stepper` is the real one; tests and the SIP bench supply others.
 pub trait Steppable: Send + 'static {
     fn tick(&mut self);
