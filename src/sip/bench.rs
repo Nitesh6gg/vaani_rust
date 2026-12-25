@@ -124,7 +124,7 @@ async fn bench_sip_calls() {
                 _ => return failed.fetch_add(1, Relaxed),
             };
             let (remote, codec) = parse_sdp(&answer).unwrap();
-            let mut io = super::media::spawn(id, socket, remote, codec, cancel.child_token());
+            let mut io = super::media::spawn(id, socket, remote, codec, cancel.child_token(), false);
             active.fetch_add(1, Relaxed);
             let mut tick = new_ticker();
             loop {

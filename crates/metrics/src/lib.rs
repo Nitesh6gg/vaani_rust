@@ -336,6 +336,9 @@ pub static ARI_RECONNECTS: AtomicU64 = AtomicU64::new(0);
 pub static SIP_MODE: AtomicBool = AtomicBool::new(false);
 /// `vaani_rtp_packets_in_total`: RTP packets of the calls' codec read and decoded (SIP; AudioSocket has its own).
 pub static RTP_PACKETS_IN: AtomicU64 = AtomicU64::new(0);
+/// `vaani_rtp_send_errors_total`: RTP sends from a media shard (direct output) that the socket refused with an error other
+/// than a full buffer; the frame is lost, the call carries on.
+pub static RTP_SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// `vaani_rtp_dropped_total{why}`: RTP packets dropped, by why (an indexed array).
 pub static RTP_DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub const RTP_DROPPED_PT: usize = 0;
@@ -594,6 +597,7 @@ vaani_redis_errors_total {}
         out.push_str(&format!("vaani_llm_fallback_total{{kind=\"{k}\"}} {}\n", c(n)));
     }
     out.push_str(&format!("# TYPE vaani_rtp_packets_in_total counter\nvaani_rtp_packets_in_total {}\n", c(&RTP_PACKETS_IN)));
+    out.push_str(&format!("# TYPE vaani_rtp_send_errors_total counter\nvaani_rtp_send_errors_total {}\n", c(&RTP_SEND_ERRORS)));
     out.push_str("# TYPE vaani_rtp_dropped_total counter\n");
     for (why, n) in RTP_DROPPED_WHY.iter().zip(&RTP_DROPPED) {
         out.push_str(&format!("vaani_rtp_dropped_total{{why=\"{why}\"}} {}\n", c(n)));

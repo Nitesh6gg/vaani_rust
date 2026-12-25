@@ -194,7 +194,7 @@ impl Shared {
             }
         };
 
-        let media = media::spawn(id.clone(), socket, remote, codec, cancel.child_token());
+        let media = media::spawn(id.clone(), socket, remote, codec, cancel.child_token(), false);
         tracing::info!(call_id = %id, component = "media", event = "media.started", remote = %remote, codec = ?codec, "RTP media running");
         let stats = media.stats.clone();
         if self.cfg.media_dead_timeout > Duration::ZERO {
