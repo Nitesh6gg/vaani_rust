@@ -2,7 +2,7 @@
 //! servers and a mock OpenAI-compatible LLM: no network, real protocol.
 
 use super::{
-    handler::{AgentConfig, AgentIo, run},
+    handler::{AgentConfig, AgentIo, PANIC_CALL, run, run_guarded},
     vad::VoteDetector,
     workflow::{Node, Workflow},
 };
@@ -106,7 +106,7 @@ async fn rig_tuned(
         beep_audio: tone_pcm(BEEP_TONE, 3),
     };
     tune(&mut cfg);
-    let done = tokio::spawn(run(cfg, AgentIo { media, stt, stt_events }, cancel.clone()));
+    let done = tokio::spawn(run_guarded(cfg, AgentIo { media, stt, stt_events }, cancel.clone()));
     Rig { inbound: in_tx, outbound: out_rx, stt_tx, stt_audio, stt_flushes, tts, llm_reqs, cancel, hangups, done }
 }
 
@@ -1058,4 +1058,26 @@ async fn hellos_before_the_agent_was_heard_or_between_answers_dont_end_the_call(
     assert_eq!(r.hangups.load(SeqCst), 0, "an answer resets the count");
     r.cancel.cancel();
     let _ = r.done.await.unwrap();
+}
+
+/// `vaani_agent_errors_total{stage="panic"}` as rendered.
+fn panics_counted() -> f64 {
+    crate::metrics::render()
+        .lines()
+        .find_map(|l| l.strip_prefix("vaani_agent_errors_total{stage=\"panic\"} ")?.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+#[tokio::test]
+async fn a_panicking_agent_returns_the_agent_error_ending_and_cancels_the_call() {
+    // Keyed by call id: the other tests' rigs ("t") never panic.
+    *PANIC_CALL.lock().unwrap() = Some("panic-test".into());
+    let before = panics_counted();
+    let wf = Workflow { start: 0, nodes: vec![Node { name: "start".into(), prompt: "p".into(), ..Default::default() }] };
+    let r = rig_tuned(wf, 10, |_| sse("hello"), |c| c.call_id = "panic-test".into()).await;
+    let (summary, finisher) = tokio::time::timeout(Duration::from_secs(5), r.done).await.expect("run_guarded returned").unwrap();
+    assert_eq!(summary.end_reason, Some(super::calllog::AGENT_ERROR));
+    assert!(finisher.pending.is_empty() && finisher.last.is_none(), "nothing left to extract from a call that panicked");
+    assert!(r.cancel.is_cancelled(), "the call is ended, not left running");
+    assert!(panics_counted() > before, "vaani_agent_errors_total{{stage=\"panic\"}}");
 }

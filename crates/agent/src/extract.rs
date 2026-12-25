@@ -144,6 +144,11 @@ pub struct Finisher {
 }
 
 impl Finisher {
+    /// Nothing to extract (the call's agent failed and took its conversation with it).
+    pub fn none(call_id: String, llm: LlmClient) -> Finisher {
+        Finisher { call_id, llm, pending: vec![], last: None }
+    }
+
     /// Waits (bounded) for the running extractions, then runs the last node's, and
     /// merges every result -- later ones winning -- into `summary`.
     pub async fn finish(self, summary: &mut super::calllog::Summary) {

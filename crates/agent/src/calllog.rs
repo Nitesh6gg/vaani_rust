@@ -19,6 +19,7 @@ pub const TRANSFER: &str = "transfer_call"; // handed over to a transfer destina
 pub const LLM_DOWN: &str = "llm_unavailable"; // the LLM failed several turns in a row
 pub const NO_CALLER_AUDIO: &str = "no_caller_audio"; // not one sound from the caller since the answer
 pub const CALLER_CANNOT_HEAR: &str = "caller_cannot_hear"; // "hello? hello? hello?", or "आवाज़ नहीं आ रही"
+pub const AGENT_ERROR: &str = "agent_error"; // the agent failed (it panicked): the call was ended
 pub const USER_HANGUP: &str = "user_hangup"; // none of the above: the caller hung up
 
 /// An ending with no conversation in it although the call connected: the dialer retries the contact as unanswered.
@@ -128,6 +129,11 @@ pub struct Summary {
     /// 16kHz mono PCM16 of the whole call (caller and agent mixed); empty when nothing was recorded.
     pub recording: crate::recorder::Recording,
     pub recording_truncated: bool,
+}
+
+/// What's left of a call whose agent failed: the `agent_error` ending and nothing else (what it held went with it).
+pub fn error_summary() -> Summary {
+    Summary { end_reason: Some(AGENT_ERROR), ..Default::default() }
 }
 
 impl Summary {

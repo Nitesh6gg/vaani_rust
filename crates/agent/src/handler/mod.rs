@@ -404,6 +404,30 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
     s.finish()
 }
 
+/// `run`, but a panic inside it ends only this call: it is logged (`agent.panic`) and counted
+/// (`vaani_agent_errors_total{stage="panic"}`), the call is cancelled (so it is hung up and its port freed), and the call
+/// gets the `agent_error` ending with nothing to extract.
+pub async fn run_guarded(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (Summary, Finisher) {
+    use futures_util::FutureExt;
+    let (call_id, llm) = (cfg.call_id.clone(), cfg.llm.clone());
+    match std::panic::AssertUnwindSafe(run(cfg, io, cancel.clone())).catch_unwind().await {
+        Ok(done) => done,
+        Err(_) => agent_panicked(call_id, llm, &cancel),
+    }
+}
+
+/// The panic path shared by `run_guarded` and the media shards.
+pub fn agent_panicked(call_id: String, llm: LlmClient, cancel: &CancellationToken) -> (Summary, Finisher) {
+    tracing::error!(call_id = %call_id, event = "agent.panic", "the call's agent panicked; ending the call");
+    metrics::agent_error("panic");
+    cancel.cancel();
+    (calllog::error_summary(), Finisher::none(call_id, llm))
+}
+
+/// Tests only: the call whose agent panics on its next tick (keyed by call so tests running alongside are unaffected).
+#[cfg(any(test, feature = "testing"))]
+pub static PANIC_CALL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// One call's agent, stepped from outside: `run`'s own loop, or a media shard's tick (`tick`).
 pub struct Stepper {
     a: Agent,
@@ -473,6 +497,10 @@ impl Stepper {
 
     /// The tick's caller frame in, the agent's frame out.
     pub fn play(&mut self, pcm: Frame) {
+        #[cfg(any(test, feature = "testing"))]
+        if PANIC_CALL.lock().unwrap().as_deref() == Some(self.a.id.as_str()) {
+            panic!("PANIC_CALL: test panic in {}", self.a.id);
+        }
         let a = &mut self.a;
         let out = a.process_frame(&pcm);
         a.recorder.frame(&pcm, out.as_ref());

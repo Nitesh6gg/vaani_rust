@@ -266,9 +266,9 @@ pub fn add_stt_seconds(s: f64) {
 }
 
 /// `vaani_agent_errors_total{stage}`.
-const ERROR_STAGES: [&str; 8] =
-    ["stt", "llm", "tts_open", "tts_speak", "tts_cancel", "tts_outbound_full", "tts_closed", "tts_drain_timeout"];
-static AGENT_ERRORS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const ERROR_STAGES: [&str; 9] =
+    ["stt", "llm", "tts_open", "tts_speak", "tts_cancel", "tts_outbound_full", "tts_closed", "tts_drain_timeout", "panic"];
+static AGENT_ERRORS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 pub fn agent_error(stage: &str) {
     if let Some(i) = ERROR_STAGES.iter().position(|s| *s == stage) {
