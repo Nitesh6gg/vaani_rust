@@ -307,6 +307,19 @@ Peak load is ~350 talking and one engine is clean to 2,000, so capacity and CPU 
 B3 (PGO), E3 and A4 are ready to start, not scheduled.** The ladder to measure any of them is in place (`loadgen` on
 192.168.26.82, the test database on .88).
 
+### A4 stages 0 and 1, measured Dec 25 (`sip-a4`; tables in `BENCHMARK.md`)
+
+- **Stage 0 confirmed the cause.** In `tickbench` (fake calls, timers only), today's timer cannot use more than ~13.9 of
+  16 workers' cores and goes late at 5,000 calls, while tokio's per-worker timer runs clean to 15.7 cores. Today's timer
+  also costs 10–30% more CPU and 12–50× the context switches.
+- **Stage 1 meets G1.** The real engine with `TOKIO_ALT_TIMER=1` runs **3,500 calls on 16 workers clean** (0.004–0.006%
+  late, 0 dropped frames, audio on time), where the default timer is 5–12% late and loses calls. At 3,000 calls it uses
+  ~7% fewer cores and ~85% fewer context switches. On 8 workers at 2,000 calls nothing changes but the context switches
+  (CPU is the limit there).
+- So the capacity question is answered by stage 1; **stage 2 (media shards) is now optional CPU saving**, to start only
+  on the owner's word. Not yet measured: where the 16-worker ceiling sits with `TOKIO_ALT_TIMER=1` (above 3,500), and a
+  real campaign on it.
+
 ### Not measured yet
 
 Real Sarvam and LLM traffic over TLS (the mocks are on the LAN), the direct SIP path at scale (`loadgen` speaks

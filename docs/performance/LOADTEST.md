@@ -49,6 +49,9 @@ On the engine side, besides what it prints:
 - `NO_CALLER_AUDIO_SECONDS=0` (in the printed environment): the fake caller's line is digital silence between utterances, which the dead-air rule
   takes for a dead line and hangs up (~15 s in; a 20-call check had 70 of 81 calls show as `engine-hangups`, recorded
   as `no_caller_audio`). With it off, `engine-hangups` should be 0 or a few.
+- Profiling build: a `RUSTFLAGS` environment variable **replaces** `.cargo/config.toml`'s flags, dropping
+  `--cfg tokio_unstable` (so `TOKIO_ALT_TIMER` would do nothing). Keep it in:
+  `RUSTFLAGS="--cfg tokio_unstable -C force-frame-pointers=yes" cargo build --release`.
 
 ## Reading the result
 
@@ -174,7 +177,8 @@ the whole run (driver: `~/lt/run.sh` on .88). Production showed `vaani_calls_act
   see "Production-box run"), so 4 would run out much sooner.
 - **Recommendation: `TOKIO_WORKER_THREADS=8` on .88**, which at the real cost carries about 400 concurrent calls with
   room to spare; 16 for larger campaigns. It must go in the systemd unit (`systemctl edit vaani`,
-  `Environment=TOKIO_WORKER_THREADS=8`), not in `.env`: the runtime is built before `main` reads `.env`. Confirm with
+  `Environment=TOKIO_WORKER_THREADS=8`), not in `.env`: the runtime was built before `main` read `.env` (since A4
+  stage 1, `.env` is read first and works too; the environment still wins). Confirm with
   the next campaign's core per call in SigNoz.
 - **The first 1,000-call runs were redone.** They used `MEDIA_PORT_BASE=40000`, inside Linux's ephemeral range
   (`ip_local_port_range` 32768–60999). On one box the generator's and engine's outgoing connections took some of those

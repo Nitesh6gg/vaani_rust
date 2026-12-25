@@ -719,6 +719,63 @@ the engine's metrics, a `perf record -g` profile (60 s / 30 s), RSS, threads and
 **What these runs do not show:** real Sarvam and LLM traffic over TLS (mocks on the LAN), direct SIP at scale (loadgen
 speaks AudioSocket only), and hardware-counter data. Raw files on .88: `~/lt2/` (perf data, metrics snapshots, `diag*.tsv`).
 
+## A4 stage 0, tickbench (Dec 25, .88)
+
+`crates/media/examples/tickbench.rs` (`sip-a4`, built with `--cfg tokio_unstable`): fake calls that only tick every 20 ms
+and busy-spin 60 µs per call per tick, no I/O. `default` = two tasks per call on `call::new_ticker()` (today's timer);
+`alt` = the same on tokio's per-worker timer (`enable_alt_timer`); `shards` = 4 × workers tasks, one ticker each, stepping
+their calls. 30 s per run after a 2 s warm-up, 00:20–00:47 IST, production idle. Late = a tick more than 13 ms after its
+slot; CPU and context switches from `/proc`, summed over all threads.
+
+| 16 workers, calls | default: late / cores / ctx sw/s | alt | shards |
+|---:|---|---|---|
+| 1,000 | 0% / 4.02 / 17,961 | 0% / 3.35 / 1,514 | 0% / 3.07 / 827 |
+| 2,000 | 0% / 7.01 / 33,527 | 0% / 6.41 / 2,068 | 0% / 6.05 / 819 |
+| 3,000 | 0% / 10.41 / 50,030 | 0% / 9.50 / 976 | 0% / 9.04 / 819 |
+| 3,500 | 0% / 12.13 / 60,982 | 0% / 11.01 / 1,470 | 0.001% / 10.54 / 820 |
+| 4,000 | 0.006% / 13.86 / 73,382 | 0% / 12.58 / 942 | 0% / 12.04 / 819 |
+| **5,000** | **13.6% / 13.90** / 78,694 | **0% / 15.70** / 481 | 6.3% / 15.02 / 800 |
+| 6,000 | 42.1% / 13.88 / 76,134 | 16.1% / 15.99 / 206 | 14.3% / 16.00 / 21 |
+| 8,000 | 74.5% / 13.78 / 79,347 | 18.8% / 16.00 / 111 | 33.0% / 15.99 / 259 |
+
+- **The cause is confirmed** (the plan's test: a cliff in `default` that `alt` and `shards` don't show at similar CPU).
+  With today's timer the runtime cannot use more than ~13.9 of its 16 workers' cores, and goes late once the load needs
+  more; the per-worker timer runs clean to 15.7 cores and is late only when the CPU is full.
+- Today's timer also costs CPU: 10–30% more cores for the same work than `alt` or `shards` (the most at low load), and
+  12× (1,000 calls) to 50× (3,000) the context switches of `alt`.
+- 8 workers: every mode is CPU-bound from 3,000 calls (the spin alone needs ~9 cores); clean to 2,000 in all three.
+  Over the limit, `default` is much later than the others (70% of ticks against ~18–25% for `alt`), and its cores stop
+  at 7.77 of 8.
+
+## A4 Gate 1: the real engine with `TOKIO_ALT_TIMER` (Dec 25, .88 + .82)
+
+The Dec 24 setup ("Load ladder on .88, Dec 24"): `sip-a4` at `d5d2b29` plus stage 1 (Tasks 1–3), loadgen on
+192.168.26.82, `NO_CALLER_AUDIO_SECONDS=0`, `LOG_LEVEL=warn`, ramp 100/s on 16 workers and 50/s on 8, 60 s calls. Each
+measurement is 60 s inside the held load (after the ramp + 20 s): late ticks and dropped frames from the engine's metrics,
+cores from `process_cpu_seconds_total`, context switches summed over `/proc/<pid>/task/*`, loadgen's agent audio every 5 s.
+A start check confirmed each setting reached the runtime (`runtime.started alt_timer=false` / `true`, `workers=16`). Runs
+interleaved 0/1, 00:54–01:22 IST, production idle. The reader's slow dead-media check (one timer firing per call every
+`MEDIA_DEAD_TIMEOUT_SECONDS`/4, for a writer blocked on a frozen peer) was added after these runs, from the branch review.
+
+| Workers · calls | `TOKIO_ALT_TIMER` | Late ticks | Dropped frames | Agent audio | Engine cores | Context switches/s |
+|---|---:|---:|---:|---|---:|---:|
+| 16 · 3,000 | 0 | 0.46% · 0.41% | 319 · 150 | 0.99–1.00 | 10.49 · 10.51 | 126,878 · 126,181 |
+| 16 · 3,000 | **1** | **0.003% · 0.004%** | **0 · 0** | **1.00** | **9.76 · 9.70** | **18,672 · 18,604** |
+| 16 · 3,500 | 0 | **5.6% · 12.2%** | 32,884 · 70,231 | 0.88–0.96 | 11.15 · 11.07 | 101,027 · 97,514 |
+| 16 · 3,500 | **1** | **0.004% · 0.006%** | **0 · 0** | **1.00** | 11.32 · 11.36 | **16,455 · 17,568** |
+| 8 · 2,000 | 0 | 0.013% · 0.006% | 0 · 0 | 1.00 | 5.74 · 5.84 | 12,968 · 14,988 |
+| 8 · 2,000 | 1 | 0.018% · 0.024% | 0 · 0 | 1.00 | 5.77 · 5.75 | 7,996 · 8,030 |
+
+- **G1 is met: 3,500 calls run clean on 16 workers with `TOKIO_ALT_TIMER=1`**, in both runs, where the default timer is
+  5–12% late, drops 33–70 thousand frames and loses calls (59 "media write failed: broken pipe" in one window: the far end
+  gave up on calls the engine fell behind on).
+- At 3,000 calls the per-worker timer uses ~7% fewer cores and ~85% fewer context switches.
+- On 8 workers at 2,000 calls both timers are clean at the same CPU (the limit there is CPU, as expected); the per-worker
+  timer still halves the context switches.
+- Inside the windows the only other warnings were 2–6 `media.port_busy` per run (a port from the previous run still
+  closing, so the next port was taken).
+- Teardown is not measured: loadgen is killed after the window, so the end of each log is full of hung-up calls.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
