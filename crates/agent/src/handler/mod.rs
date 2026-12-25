@@ -476,12 +476,10 @@ impl Stepper {
         let a = &mut self.a;
         let out = a.process_frame(&pcm);
         a.recorder.frame(&pcm, out.as_ref());
-        if let Some(out) = out {
-            if self.media.outbound.try_send(out).is_ok() {
-                a.sent(&out);
-            } else {
-                metrics::MEDIA_QUEUE_DROPPED.fetch_add(1, Relaxed); // queue full: dropped, never blocks the tick
-            }
+        if self.media.emit(out)
+            && let Some(out) = &out
+        {
+            a.sent(out);
         }
     }
 

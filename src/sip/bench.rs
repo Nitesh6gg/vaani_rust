@@ -136,9 +136,7 @@ async fn bench_sip_calls() {
                         while let Ok(f) = io.inbound.try_recv() {
                             newest = Some(f);
                         }
-                        if let Some(f) = newest {
-                            let _ = io.outbound.try_send(f);
-                        }
+                        io.emit(newest);
                     }
                 }
             }

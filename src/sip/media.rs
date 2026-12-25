@@ -3,7 +3,7 @@
 //! RTP bytes are read only in `Depacketizer::push` and written only in `Packetizer::packet` (where SRTP would go).
 
 use super::g711::{self, Downsampler, Upsampler};
-use crate::media::call::{INBOUND_QUEUE, MediaIo, MediaStats, new_ticker};
+use crate::media::call::{INBOUND_QUEUE, MediaIo, MediaStats, Output, new_ticker};
 use crate::media::{FRAME_INTERVAL, Frame, SILENCE};
 use crate::metrics;
 use std::net::SocketAddr;
@@ -199,7 +199,7 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
         }
     });
 
-    MediaIo { inbound: in_rx, outbound: out_tx, closed, stats }
+    MediaIo::new(in_rx, Output::Queue(out_tx), closed, stats, Duration::ZERO)
 }
 
 /// Consecutive socket receive errors (no good datagram between them) before the media gives up.
@@ -447,7 +447,7 @@ mod tests {
         .await;
         assert_eq!(io.stats.packets_in.load(Relaxed), 50);
 
-        io.outbound.try_send([1u8; 640]).unwrap();
+        assert!(io.emit(Some([1u8; 640])));
         let mut buf = [0u8; 2048];
         let mut stamps = Vec::new();
         for _ in 0..5 {

@@ -146,15 +146,103 @@ impl MediaStats {
     }
 }
 
+/// What a direct sink did with a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkResult {
+    Sent,
+    /// Not sent, the call carries on (the socket was full).
+    Dropped,
+    /// The media can't be used any more: it is closed.
+    Closed,
+}
+
+/// Sends one frame to the far end without waiting: a media shard's tick calls it for every call it steps.
+pub trait FrameSink: Send {
+    fn send(&mut self, frame: &Frame) -> SinkResult;
+}
+
+/// Where the agent's audio goes.
+pub enum Output {
+    /// To the call's writer task, which has its own 20 ms tick and sends silence when this is empty. `try_send`: a full
+    /// queue drops (never blocks the tick).
+    Queue(mpsc::Sender<Frame>),
+    /// Straight to the socket on the caller's (a shard's) tick: something is sent every tick, silence when there's no frame.
+    Direct(Box<dyn FrameSink>),
+}
+
 pub struct MediaIo {
     /// Caller audio, 20ms frames. Empty between arrivals: the consumer
     /// substitutes silence on its own tick, and takes every frame waiting when several are.
     pub inbound: mpsc::Receiver<Frame>,
-    /// Agent audio to play. `try_send`: a full queue drops (never blocks the tick).
-    pub outbound: mpsc::Sender<Frame>,
+    /// Agent audio to play: `emit`.
+    pub output: Output,
     /// Cancelled when the connection ends: far-end hangup, error, or dead media.
     pub closed: CancellationToken,
     pub stats: Arc<MediaStats>,
+    /// No caller audio for this long is dead media (0 = never): checked by `check_dead` with direct output.
+    pub dead_after: Duration,
+    /// When the direct output last sent, for the pacer drift.
+    last_sent: Option<std::time::Instant>,
+}
+
+impl MediaIo {
+    pub fn new(
+        inbound: mpsc::Receiver<Frame>,
+        output: Output,
+        closed: CancellationToken,
+        stats: Arc<MediaStats>,
+        dead_after: Duration,
+    ) -> Self {
+        Self { inbound, output, closed, stats, dead_after, last_sent: None }
+    }
+
+    /// Plays one tick of agent audio; true when a real frame was accepted.
+    /// - Queue: `Some` is queued for the writer (a full queue drops and counts it); `None` does nothing, the writer sends
+    ///   silence.
+    /// - Direct: sends the frame, or silence, every call. Times this call's spacing since its previous send against 20 ms
+    ///   (`vaani_pacer_drift_ms`); a drop is counted; a closed sink closes the media.
+    pub fn emit(&mut self, frame: Option<Frame>) -> bool {
+        match &mut self.output {
+            Output::Queue(q) => {
+                let Some(f) = frame else { return false };
+                if q.try_send(f).is_ok() {
+                    return true;
+                }
+                metrics::MEDIA_QUEUE_DROPPED.fetch_add(1, Relaxed); // queue full: dropped, never blocks the tick
+                false
+            }
+            Output::Direct(sink) => {
+                let now = std::time::Instant::now();
+                if let Some(prev) = self.last_sent.replace(now) {
+                    metrics::PACER_DRIFT_MS.observe((now - prev).abs_diff(FRAME_INTERVAL).as_secs_f64() * 1000.0);
+                }
+                match sink.send(frame.as_ref().unwrap_or(&SILENCE)) {
+                    SinkResult::Sent => {
+                        self.stats.packets_out.fetch_add(1, Relaxed);
+                        if frame.is_none() {
+                            self.stats.silence_out.fetch_add(1, Relaxed);
+                        }
+                        frame.is_some()
+                    }
+                    SinkResult::Dropped => {
+                        metrics::MEDIA_QUEUE_DROPPED.fetch_add(1, Relaxed);
+                        false
+                    }
+                    SinkResult::Closed => {
+                        self.stats.media_ended();
+                        self.closed.cancel();
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Direct output with a `dead_after`: declares the media dead (once) when the caller has sent nothing for that long.
+    /// With queue output the writer task checks it on its own tick.
+    pub fn check_dead(&mut self, call_id: &str) -> bool {
+        matches!(self.output, Output::Direct(_)) && declare_dead(call_id, &self.stats, self.dead_after, &self.closed)
+    }
 }
 
 /// Whether a call's media counts as dead: `dead_after` set (0 = never) and no caller frame for that long.
@@ -242,7 +330,7 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
         let _ = wr.shutdown().await;
     });
 
-    MediaIo { inbound: in_rx, outbound: out_tx, closed, stats }
+    MediaIo::new(in_rx, Output::Queue(out_tx), closed, stats, dead_after)
 }
 
 async fn read_loop(
@@ -451,6 +539,106 @@ mod tests {
         // time instead. The needle is split so this test's own source doesn't match it.
         let needle = concat!("time::sleep(", "dead_after)");
         assert!(!include_str!("call.rs").contains(needle), "the reader must not re-arm a per-frame deadline");
+    }
+
+    /// Records what it was sent and answers `reply`.
+    struct CountingSink {
+        sent: Arc<std::sync::Mutex<Vec<Frame>>>,
+        reply: SinkResult,
+    }
+
+    impl FrameSink for CountingSink {
+        fn send(&mut self, frame: &Frame) -> SinkResult {
+            self.sent.lock().unwrap().push(*frame);
+            self.reply
+        }
+    }
+
+    fn direct_io(reply: SinkResult) -> (MediaIo, Arc<std::sync::Mutex<Vec<Frame>>>) {
+        let sent = Arc::new(std::sync::Mutex::new(vec![]));
+        let (_tx, rx) = mpsc::channel(1);
+        let sink = CountingSink { sent: sent.clone(), reply };
+        let io = MediaIo::new(rx, Output::Direct(Box::new(sink)), CancellationToken::new(), Arc::default(), Duration::ZERO);
+        (io, sent)
+    }
+
+    #[test]
+    fn direct_output_sends_silence_when_there_is_no_frame() {
+        let (mut io, sent) = direct_io(SinkResult::Sent);
+        for _ in 0..3 {
+            assert!(!io.emit(None), "silence is not a real frame");
+        }
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3, "a direct sink is sent something every tick");
+        assert!(sent.iter().all(|f| *f == SILENCE));
+        assert_eq!(io.stats.silence_out.load(Relaxed), 3);
+        assert_eq!(io.stats.packets_out.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn direct_output_sends_the_frame_given() {
+        let (mut io, sent) = direct_io(SinkResult::Sent);
+        assert!(io.emit(Some([7u8; FRAME_SIZE])));
+        assert_eq!(sent.lock().unwrap()[0], [7u8; FRAME_SIZE]);
+        assert_eq!(io.stats.silence_out.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn direct_output_observes_pacer_drift_once_per_send() {
+        let (mut io, _) = direct_io(SinkResult::Sent);
+        let before = metrics::PACER_DRIFT_MS.count();
+        for _ in 0..5 {
+            io.emit(None);
+        }
+        // Other tests running alongside can observe too, so at least: each send after the first is timed.
+        assert!(metrics::PACER_DRIFT_MS.count() - before >= 4);
+    }
+
+    #[test]
+    fn a_dropped_send_is_counted() {
+        let (mut io, _) = direct_io(SinkResult::Dropped);
+        let before = metrics::MEDIA_QUEUE_DROPPED.load(Relaxed);
+        assert!(!io.emit(Some([1u8; FRAME_SIZE])));
+        assert!(metrics::MEDIA_QUEUE_DROPPED.load(Relaxed) > before);
+        assert!(!io.closed.is_cancelled());
+    }
+
+    #[test]
+    fn a_closed_sink_cancels_the_media() {
+        let (mut io, _) = direct_io(SinkResult::Closed);
+        assert!(!io.emit(Some([1u8; FRAME_SIZE])));
+        assert!(io.closed.is_cancelled());
+    }
+
+    #[test]
+    fn queue_output_drops_when_full_and_counts_it() {
+        let (_in_tx, in_rx) = mpsc::channel(1);
+        let (out_tx, _out_rx) = mpsc::channel(QUEUE);
+        let mut io = MediaIo::new(in_rx, Output::Queue(out_tx), CancellationToken::new(), Arc::default(), Duration::ZERO);
+        assert!(!io.emit(None), "no frame: nothing queued (the writer sends silence)");
+        for _ in 0..QUEUE {
+            assert!(io.emit(Some([1u8; FRAME_SIZE])));
+        }
+        let before = metrics::MEDIA_QUEUE_DROPPED.load(Relaxed);
+        assert!(!io.emit(Some([1u8; FRAME_SIZE])), "a full queue drops");
+        assert!(metrics::MEDIA_QUEUE_DROPPED.load(Relaxed) > before);
+    }
+
+    #[test]
+    fn check_dead_is_only_for_direct_output_with_a_timeout() {
+        let (_in_tx, in_rx) = mpsc::channel(1);
+        let (out_tx, _out_rx) = mpsc::channel(QUEUE);
+        let mut q = MediaIo::new(in_rx, Output::Queue(out_tx), CancellationToken::new(), Arc::default(), Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!q.check_dead("t"), "the queue's writer task checks it");
+        let (mut d, _) = direct_io(SinkResult::Sent);
+        assert!(!d.check_dead("t"), "dead_after 0: never");
+        let (_in_tx, in_rx) = mpsc::channel(1);
+        let sink = CountingSink { sent: Arc::default(), reply: SinkResult::Sent };
+        let mut d = MediaIo::new(in_rx, Output::Direct(Box::new(sink)), CancellationToken::new(), Arc::default(), Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(d.check_dead("t") && d.closed.is_cancelled());
+        assert!(!d.check_dead("t"), "declared once");
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use crate::{
     },
     media::{
         FRAME_SIZE, Frame, SILENCE,
-        call::{MediaIo, MediaStats},
+        call::{MediaIo, MediaStats, Output},
     },
     testkit::*,
 };
@@ -74,7 +74,7 @@ async fn rig_tuned(
 
     let (in_tx, in_rx) = mpsc::channel(crate::media::call::INBOUND_QUEUE);
     let (out_tx, out_rx) = mpsc::channel(5);
-    let media = MediaIo { inbound: in_rx, outbound: out_tx, closed: CancellationToken::new(), stats: Arc::new(MediaStats::default()) };
+    let media = MediaIo::new(in_rx, Output::Queue(out_tx), CancellationToken::new(), Arc::new(MediaStats::default()), Duration::ZERO);
     let hangups = Arc::new(AtomicUsize::new(0));
     let h = hangups.clone();
 
@@ -377,7 +377,7 @@ async fn bench_concurrent_agents() {
         .unwrap();
         let (in_tx, in_rx) = mpsc::channel(5);
         let (out_tx, mut out_rx) = mpsc::channel(5);
-        let media = MediaIo { inbound: in_rx, outbound: out_tx, closed: CancellationToken::new(), stats: Arc::new(MediaStats::default()) };
+        let media = MediaIo::new(in_rx, Output::Queue(out_tx), CancellationToken::new(), Arc::new(MediaStats::default()), Duration::ZERO);
         // Stand-in for the writer task: drain agent frames, as the AudioSocket writer would.
         tokio::spawn(async move { while out_rx.recv().await.is_some() {} });
         let wf =
