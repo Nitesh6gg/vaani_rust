@@ -39,8 +39,12 @@ pub enum Runner {
 }
 
 impl Runner {
-    /// 0 = `Direct`; otherwise that many shards (needs a tokio runtime: it starts them).
-    pub fn new(n: usize) -> Runner {
+    /// 0 = `Direct`; otherwise that many shards (needs a tokio runtime: it starts them). `profile` (`SHARD_PROFILE=1`) times
+    /// the parts of every call step, for the slow-tick counters.
+    pub fn new(n: usize, profile: bool) -> Runner {
+        if profile {
+            profile::ON.store(true, Relaxed);
+        }
         if n == 0 { Runner::Direct } else { Runner::Shards(Shards::new(n)) }
     }
 
@@ -54,6 +58,49 @@ impl Runner {
             Runner::Direct => crate::handler::run_guarded(cfg, io, cancel).await,
             Runner::Shards(s) => s.run(cfg, io, cancel).await,
         }
+    }
+}
+
+/// Where a call step's time goes (`SHARD_PROFILE=1`, a diagnostic): `Stepper::tick` adds each step's parts here, and the
+/// shard charges a slow tick's sum to `vaani_shard_slow_tick_part_us_total`. Per thread: a shard's tick never awaits, so
+/// its calls' steps all land on the thread that runs it.
+pub mod profile {
+    use crate::metrics;
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicBool, Ordering::Relaxed},
+    };
+
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    /// A call step over this long is counted, by its slowest part.
+    const SLOW_STEP_US: u64 = 5_000;
+
+    thread_local! {
+        static PARTS: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+    }
+
+    pub fn on() -> bool {
+        ON.load(Relaxed)
+    }
+
+    /// One call step's parts (µs): frames, stt, events, play (`metrics::SHARD_PARTS`).
+    pub fn add_step(parts: [u64; 4]) {
+        PARTS.with(|p| {
+            let mut sum = p.get();
+            for (s, v) in sum.iter_mut().zip(parts) {
+                *s += v;
+            }
+            p.set(sum);
+        });
+        if parts.iter().sum::<u64>() > SLOW_STEP_US {
+            let slowest = (0..4).max_by_key(|&i| parts[i]).unwrap_or(0);
+            metrics::SHARD_SLOW_STEPS[slowest].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// This thread's sum since the last `take`, reset to zero.
+    pub fn take() -> [u64; 4] {
+        PARTS.with(|p| p.replace([0; 4]))
     }
 }
 
@@ -166,12 +213,17 @@ impl Shards {
     }
 }
 
+/// A shard tick over this long is counted as slow (half a frame: its later calls' sends are visibly late).
+const SLOW_TICK: std::time::Duration = std::time::Duration::from_millis(10);
+
 async fn shard_loop(i: usize, mut rx: mpsc::UnboundedReceiver<Placed>, count: Arc<AtomicUsize>, start: Instant) {
     let mut tick = time::interval_at(start, FRAME_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut calls: Vec<Placed> = Vec::new();
     loop {
-        tick.tick().await;
+        let at = tick.tick().await;
+        metrics::SHARD_WAKE_LATE_MS.observe(Instant::now().saturating_duration_since(at).as_secs_f64() * 1000.0);
+        let _ = profile::take(); // whatever another shard left on this thread is not this tick's
         loop {
             match rx.try_recv() {
                 Ok(p) => calls.push(p),
@@ -213,7 +265,15 @@ async fn shard_loop(i: usize, mut rx: mpsc::UnboundedReceiver<Placed>, count: Ar
             });
             let _ = p.done.send(result);
         }
-        metrics::SHARD_TICK_MS.observe(started.elapsed().as_secs_f64() * 1000.0);
+        let took = started.elapsed();
+        metrics::SHARD_TICK_MS.observe(took.as_secs_f64() * 1000.0);
+        let parts = profile::take();
+        if took > SLOW_TICK {
+            metrics::SHARD_SLOW_TICKS.fetch_add(1, Relaxed);
+            for (total, us) in metrics::SHARD_SLOW_TICK_PART_US.iter().zip(parts) {
+                total.fetch_add(us, Relaxed);
+            }
+        }
         metrics::shard_calls(i, calls.len());
     }
 }
@@ -251,6 +311,9 @@ mod tests {
             let t = Instant::now();
             while t.elapsed() < self.spin {
                 std::hint::spin_loop();
+            }
+            if profile::on() {
+                profile::add_step([0, 0, t.elapsed().as_micros() as u64, 0]); // as if its events took the time
             }
         }
         fn done(&self) -> bool {
@@ -371,6 +434,45 @@ mod tests {
         b.cancel.cancel();
         slow.done.await.unwrap();
         b.done.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn how_late_a_shard_wakes_is_measured() {
+        let before = crate::metrics::SHARD_WAKE_LATE_MS.count();
+        let shards = Shards::new(1);
+        let c = place(&shards, "c", None, Duration::ZERO);
+        poll_until("5 ticks", Duration::from_secs(1), || c.ticks.load(SeqCst) >= 5).await;
+        assert!(crate::metrics::SHARD_WAKE_LATE_MS.count() - before >= 5, "vaani_shard_wake_late_ms: every tick");
+        c.cancel.cancel();
+        c.done.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_ticks_are_counted_and_their_time_attributed_when_profiling() {
+        use crate::metrics::{SHARD_SLOW_STEPS, SHARD_SLOW_TICK_PART_US, SHARD_SLOW_TICKS};
+        const EVENTS: usize = 2;
+        profile::ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (ticks0, us0, steps0) =
+            (SHARD_SLOW_TICKS.load(SeqCst), SHARD_SLOW_TICK_PART_US[EVENTS].load(SeqCst), SHARD_SLOW_STEPS[EVENTS].load(SeqCst));
+        let shards = Shards::new(1);
+        let slow = place(&shards, "slow", None, Duration::from_millis(15));
+        poll_until("3 slow ticks", Duration::from_secs(2), || slow.ticks.load(SeqCst) >= 3).await;
+        slow.cancel.cancel();
+        slow.done.await.unwrap();
+        assert!(SHARD_SLOW_TICKS.load(SeqCst) - ticks0 >= 2, "vaani_shard_slow_ticks_total: ticks over 10 ms");
+        assert!(SHARD_SLOW_TICK_PART_US[EVENTS].load(SeqCst) - us0 >= 2 * 15_000, "the slow ticks' time is charged to events");
+        assert!(SHARD_SLOW_STEPS[EVENTS].load(SeqCst) - steps0 >= 2, "a call step over 5 ms, named by its slowest part");
+    }
+
+    #[test]
+    fn a_step_is_slow_over_5_ms_and_named_by_its_slowest_part() {
+        use crate::metrics::SHARD_SLOW_STEPS;
+        let before: Vec<u64> = SHARD_SLOW_STEPS.iter().map(|c| c.load(SeqCst)).collect();
+        profile::add_step([1_000, 0, 0, 2_000]); // 3 ms: not slow
+        profile::add_step([100, 200, 300, 6_000]); // sending took the time
+        let after: Vec<u64> = SHARD_SLOW_STEPS.iter().map(|c| c.load(SeqCst)).collect();
+        assert!(after[3] > before[3], "play");
+        let _ = profile::take(); // leave this thread's accumulator empty for the shard tests
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

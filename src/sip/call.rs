@@ -67,7 +67,7 @@ impl Shared {
     pub(super) fn new(stack: Arc<SipStack>, cfg: Arc<Config>, store: Store, post: Arc<PostCall>) -> Arc<Self> {
         let ports = PortAllocator::new(0, (cfg.rtp_port_max.saturating_sub(cfg.rtp_port_min) / 2).max(1));
         let cfg_prepare = cfg.prepare_concurrency.max(1);
-        let cfg_shards = cfg.media_shards;
+        let (cfg_shards, cfg_profile) = (cfg.media_shards, cfg.shard_profile);
         Arc::new(Self {
             stack,
             cfg,
@@ -78,7 +78,7 @@ impl Shared {
             stopping: CancellationToken::new(),
             overloaded: OnceLock::new(),
             prepare_sem: Semaphore::new(cfg_prepare),
-            runner: Runner::new(cfg_shards),
+            runner: Runner::new(cfg_shards, cfg_profile),
         })
     }
 

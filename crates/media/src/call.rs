@@ -221,6 +221,7 @@ impl MediaIo {
                 let now = std::time::Instant::now();
                 if let Some(prev) = self.last_sent.replace(now) {
                     metrics::PACER_DRIFT_MS.observe((now - prev).abs_diff(FRAME_INTERVAL).as_secs_f64() * 1000.0);
+                    metrics::SEND_SPACING_MS.observe((now - prev).as_secs_f64() * 1000.0);
                 }
                 match sink.send(frame.as_ref().unwrap_or(&SILENCE)) {
                     SinkResult::Sent => {
@@ -322,6 +323,7 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
         let mut tick = new_ticker();
         let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE]; // reused: no per-frame alloc
         let mut last_tick: Option<time::Instant> = None;
+        let mut last_send: Option<std::time::Instant> = None;
         let cancelled = cancel.cancelled();
         let closed_fut = closed_w.cancelled();
         tokio::pin!(cancelled);
@@ -337,6 +339,11 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
                 metrics::PACER_DRIFT_MS.observe((at - prev).abs_diff(FRAME_INTERVAL).as_secs_f64() * 1000.0);
             }
             last_tick = Some(at);
+            // The real spacing of this call's sends, by the clock (the tick's `at` is its schedule, not when it fired).
+            let now = std::time::Instant::now();
+            if let Some(prev) = last_send.replace(now) {
+                metrics::SEND_SPACING_MS.observe((now - prev).as_secs_f64() * 1000.0);
+            }
             // Dead media, checked on the tick the writer already has, instead of a deadline the reader re-armed per frame.
             if declare_dead(&call_id, &stats_w, dead_after, &closed_w) {
                 break;
@@ -588,6 +595,7 @@ mod tests {
         let count = |name: &str| m.lines().find_map(|l| l.strip_prefix(name)?.trim().parse::<f64>().ok()).unwrap_or(0.0);
         assert!(count("vaani_pacer_drift_ms_count ") >= 2.0, "each tick after the first is timed against the nominal 20ms");
         assert!(count("vaani_audiosocket_frames_out_total ") >= 3.0 && count("vaani_audiosocket_silence_sent_total ") >= 3.0);
+        assert!(count("vaani_send_spacing_ms_count ") >= 2.0, "the writer times its real send spacing, by the clock");
         cancel.cancel();
     }
 
@@ -788,6 +796,17 @@ mod tests {
         }
         // Other tests running alongside can observe too, so at least: each send after the first is timed.
         assert!(metrics::PACER_DRIFT_MS.count() - before >= 4);
+    }
+
+    #[test]
+    fn direct_output_times_the_real_spacing_of_its_sends() {
+        let (mut io, _) = direct_io(SinkResult::Sent);
+        let before = metrics::SEND_SPACING_MS.count();
+        for _ in 0..3 {
+            io.emit(None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(metrics::SEND_SPACING_MS.count() - before >= 2, "vaani_send_spacing_ms: each send after the first");
     }
 
     #[test]

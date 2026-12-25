@@ -145,7 +145,7 @@ impl Manager {
         Arc::new(Self {
             ari,
             post: PostCall::new(cfg.clone(), store.clone()),
-            runner: Runner::new(cfg.media_shards),
+            runner: Runner::new(cfg.media_shards, cfg.shard_profile),
             cfg,
             ports,
             store,

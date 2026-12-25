@@ -492,9 +492,17 @@ impl Stepper {
 
     /// Acts on every STT event, then every helper-task event, waiting now.
     pub fn drain_events(&mut self) {
+        self.drain_stt();
+        self.drain_helpers();
+    }
+
+    fn drain_stt(&mut self) {
         while let Ok(ev) = self.stt_events.try_recv() {
             self.a.on_stt(ev);
         }
+    }
+
+    fn drain_helpers(&mut self) {
         while let Ok(ev) = self.events.try_recv() {
             self.a.on_event(ev);
         }
@@ -522,9 +530,24 @@ impl Stepper {
         if self.media.check_dead(&self.a.id) {
             return;
         }
+        if !crate::shards::profile::on() {
+            let pcm = self.take_frames();
+            self.drain_events();
+            self.play(pcm);
+            return;
+        }
+        // SHARD_PROFILE=1: the same steps, timed (frames, stt, events, play).
+        let us = |a: Instant, b: Instant| (b - a).as_micros() as u64;
+        let t0 = Instant::now();
         let pcm = self.take_frames();
-        self.drain_events();
+        let t1 = Instant::now();
+        self.drain_stt();
+        let t2 = Instant::now();
+        self.drain_helpers();
+        let t3 = Instant::now();
         self.play(pcm);
+        let t4 = Instant::now();
+        crate::shards::profile::add_step([us(t0, t1), us(t1, t2), us(t2, t3), us(t3, t4)]);
     }
 
     /// The call ended: what it heard and said, and the extraction still to run after teardown.

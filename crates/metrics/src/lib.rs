@@ -250,6 +250,22 @@ pub static PACER_DRIFT_MS: Histogram<9> = Histogram::new(&PACER_MS);
 const SHARD_TICK_BOUNDS: [f64; 9] = [1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 100.0];
 /// `vaani_shard_tick_ms`: how long one media shard's tick took, stepping all its calls (over 20 ms: its next tick is late).
 pub static SHARD_TICK_MS: Histogram<10> = Histogram::new(&SHARD_TICK_BOUNDS);
+const SEND_SPACING_BOUNDS: [f64; 12] = [5.0, 7.0, 10.0, 15.0, 18.0, 22.0, 25.0, 30.0, 33.0, 40.0, 60.0, 100.0];
+/// `vaani_send_spacing_ms`: the real time between two sends of one call's audio (20 ms is on time), read by the clock at
+/// each send, by whichever sends it: the call's writer task or its shard. `vaani_pacer_drift_ms` differs: a writer task
+/// takes it from its ticker's schedule, which shows only whole missed ticks.
+pub static SEND_SPACING_MS: Histogram<13> = Histogram::new(&SEND_SPACING_BOUNDS);
+const SHARD_WAKE_BOUNDS: [f64; 8] = [1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0];
+/// `vaani_shard_wake_late_ms`: how long after its scheduled time each shard tick began (the runtime busy elsewhere).
+pub static SHARD_WAKE_LATE_MS: Histogram<9> = Histogram::new(&SHARD_WAKE_BOUNDS);
+/// `vaani_shard_slow_ticks_total`: shard ticks that took over 10 ms.
+pub static SHARD_SLOW_TICKS: AtomicU64 = AtomicU64::new(0);
+/// The parts of one call's step on a shard, for the two counters below (`SHARD_PROFILE=1` only).
+pub const SHARD_PARTS: [&str; 4] = ["frames", "stt", "events", "play"];
+/// `vaani_shard_slow_tick_part_us_total{part}`: the time slow ticks spent in each part, summed over their calls.
+pub static SHARD_SLOW_TICK_PART_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `vaani_shard_slow_steps_total{part}`: single call steps over 5 ms, by the part that took longest.
+pub static SHARD_SLOW_STEPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `vaani_shard_calls{shard}`: calls on each media shard, after its latest tick.
 static SHARD_CALLS: std::sync::OnceLock<Vec<AtomicU64>> = std::sync::OnceLock::new();
 
@@ -565,6 +581,22 @@ vaani_redis_errors_total {}
     PACER_DRIFT_MS.render(&mut out, "vaani_pacer_drift_ms", "");
     out.push_str("# TYPE vaani_shard_tick_ms histogram\n");
     SHARD_TICK_MS.render(&mut out, "vaani_shard_tick_ms", "");
+    out.push_str("# TYPE vaani_send_spacing_ms histogram\n");
+    SEND_SPACING_MS.render(&mut out, "vaani_send_spacing_ms", "");
+    out.push_str("# TYPE vaani_shard_wake_late_ms histogram\n");
+    SHARD_WAKE_LATE_MS.render(&mut out, "vaani_shard_wake_late_ms", "");
+    out.push_str(&format!(
+        "# TYPE vaani_shard_slow_ticks_total counter\nvaani_shard_slow_ticks_total {}\n",
+        SHARD_SLOW_TICKS.load(Relaxed)
+    ));
+    out.push_str("# TYPE vaani_shard_slow_tick_part_us_total counter\n");
+    for (part, n) in SHARD_PARTS.iter().zip(&SHARD_SLOW_TICK_PART_US) {
+        out.push_str(&format!("vaani_shard_slow_tick_part_us_total{{part=\"{part}\"}} {}\n", n.load(Relaxed)));
+    }
+    out.push_str("# TYPE vaani_shard_slow_steps_total counter\n");
+    for (part, n) in SHARD_PARTS.iter().zip(&SHARD_SLOW_STEPS) {
+        out.push_str(&format!("vaani_shard_slow_steps_total{{part=\"{part}\"}} {}\n", n.load(Relaxed)));
+    }
     if let Some(shards) = SHARD_CALLS.get() {
         out.push_str("# TYPE vaani_shard_calls gauge\n");
         for (i, n) in shards.iter().enumerate() {

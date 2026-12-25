@@ -127,6 +127,8 @@ pub struct Config {
     /// MEDIA_SHARDS: 0 (default) = two media tasks per call; N = each call's audio stepped by one of N shards from one 20 ms
     /// clock (A4); "auto" = 4 × the tokio workers.
     pub media_shards: usize,
+    /// SHARD_PROFILE=1: time the parts of every shard call step, for the slow-tick counters (a diagnostic; default 0).
+    pub shard_profile: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +285,7 @@ impl Config {
             sip_peers_path: get("SIP_PEERS", ""),
             sip_peer_invite_rate: get_num("SIP_PEER_INVITE_RATE", 20)?,
             media_shards: parse_media_shards(&get("MEDIA_SHARDS", "0"), worker_threads(), cpus())?,
+            shard_profile: get("SHARD_PROFILE", "0") == "1",
         };
         c.validate()?;
         c.check_ports(ephemeral_ports())?;
@@ -492,6 +495,7 @@ impl Config {
             sip_peers_path: String::new(),
             sip_peer_invite_rate: 20,
             media_shards: 0,
+            shard_profile: false,
         }
     }
 }

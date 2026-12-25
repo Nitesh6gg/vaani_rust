@@ -854,6 +854,32 @@ Neither the compiler nor stage 2's code: run back to back at the same hour, Gate
 (within 1%). The 6.2 against 5.75 is the time of day: Gate 1 ran at 1 a.m., these between 10 a.m. and noon, when the VM
 host is busier. So comparisons hold only within one session (shards 0 against auto above were interleaved).
 
+## Why shards showed "0.07% late": the same ruler for both (Dec 25, 15:40–15:49 IST, .88 + .82)
+
+`vaani_pacer_drift_ms` is not the same measurement in the two modes. A writer task (shards off) takes it from its
+ticker's `tick()`, which in tokio 1.54.1 returns the tick's scheduled deadline, not when it fired: it shows only whole
+missed ticks (the Gate 2 data has no shards-off sends between 5 and 13 ms off, only 20 ms jumps). The shard path reads
+the clock at each send, early and late alike. So `vaani_send_spacing_ms` was added: the real time between two sends of
+one call, read by the clock at every send in both modes. Diagnostics added with it: `vaani_shard_wake_late_ms`,
+`vaani_shard_slow_ticks_total` (ticks over 10 ms) and, with `SHARD_PROFILE=1`, where slow ticks' time goes.
+
+3,500 calls on 16 workers, `TOKIO_ALT_TIMER=1`, `SHARD_PROFILE=1`, 60 s windows, interleaved:
+
+| `MEDIA_SHARDS` | Sends 15–25 ms apart | Late, over 33 ms | Very late, over 40 ms | Early, under 7 ms | Cores | Gaps |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 98.85% · 98.80% | 0.114% · 0.124% | 0.033% · 0.024% | 0.040% · 0.052% | 11.95 · 11.96 | 26 · 0 |
+| auto | 98.65% · 98.89% | **0.078% · 0.040%** | **0.007% · 0.005%** | 0.051% · 0.028% | **10.23 · 10.24** | **0 · 0** |
+
+- **On the same ruler shards are less late than the writer tasks**: about 2× fewer sends over 33 ms and 4× fewer over
+  40 ms. The "0.07% against 0.005%" of Gate 1/2 compared a clock reading with a schedule reading.
+- Where the shards' remaining lateness comes from:
+  - **Late wakes** (the runtime busy with other tasks): of 192,000 shard ticks a minute, 436 and 268 began over 10 ms
+    late and 104 and 46 over 15 ms. A late wake delays all ~55 calls of that shard; this is the larger share.
+  - **Slow ticks**: 136 and 120 a minute took over 10 ms (none over 20). 86% and 94% of their time was in `play` (the
+    agent's frame work, the recording and the send); single call steps over 5 ms were 261 and 208 in `play`, against
+    4–23 in each of the other parts.
+- Writer tasks wake late for the same reason (the same busy runtime), which is their 0.11–0.12%.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.

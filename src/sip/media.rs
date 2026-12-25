@@ -194,6 +194,7 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
         let mut pk = Packetizer::new(codec, rand::random());
         let mut buf = [0u8; PACKET];
         let mut last_tick: Option<time::Instant> = None;
+        let mut last_send: Option<std::time::Instant> = None;
         loop {
             let at = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -204,6 +205,11 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
                 metrics::PACER_DRIFT_MS.observe((at - prev).abs_diff(FRAME_INTERVAL).as_secs_f64() * 1000.0);
             }
             last_tick = Some(at);
+            // The real spacing of this call's sends, by the clock (the tick's `at` is its schedule, not when it fired).
+            let now = std::time::Instant::now();
+            if let Some(prev) = last_send.replace(now) {
+                metrics::SEND_SPACING_MS.observe((now - prev).as_secs_f64() * 1000.0);
+            }
             let (frame, filler) = match out_rx.try_recv() {
                 Ok(f) => (f, false),
                 Err(_) => (SILENCE, true),
@@ -504,6 +510,7 @@ mod tests {
         .await;
         assert_eq!(io.stats.packets_in.load(Relaxed), 50);
 
+        let spacing0 = metrics::SEND_SPACING_MS.count();
         assert!(io.emit(Some([1u8; 640])));
         let mut buf = [0u8; 2048];
         let mut stamps = Vec::new();
@@ -514,6 +521,7 @@ mod tests {
         }
         let spread = stamps[4] - stamps[0];
         assert!(spread >= Duration::from_millis(60) && spread <= Duration::from_millis(140), "{spread:?} for 4 intervals");
+        assert!(metrics::SEND_SPACING_MS.count() - spacing0 >= 4, "the RTP writer times its real send spacing, by the clock");
         io.closed.cancel();
     }
 
