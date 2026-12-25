@@ -903,6 +903,22 @@ the same window. `MEDIA_SHARDS=auto` is 96 shards on 24 workers and 128 on 32.
 - **To confirm 5,000 for callers** the fake callers need more CPU: .82 at 16 vCPU, or a bigger load box. loadgen can't
   split its fake Asterisk across machines.
 
+## 4,000 calls: 24 and 16 workers (Dec 25, 17:16–17:26 IST, .88 + .82)
+
+As the 5,000-call runs above, at 4,000 calls, where the fake-caller box stays below saturation.
+
+| Workers | `MEDIA_SHARDS` | Calls up | Engine cores | Dropped | Sends late > 33 ms (> 40 ms) | Gaps | Setup failures | Loadgen box CPU |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 24 | auto | 3,997 · 3,999 | **11.90 · 11.91** | 0 · 0 | **0.037% · 0.054%** (0.005% · 0.014%) | **0 · 217** | 0 · 0 | 75% · 79% |
+| 24 | 0 | 3,998 | 14.40 | 1 | 0.121% (0.019%) | 364 | 0 | 82% |
+| 16 | auto | 3,999 | 11.59 | 0 | 0.091% (0.018%) | 128 | 0 | 77% |
+
+- **4,000 calls run well with shards on 24 workers**: every call set up, agent audio 1.00, no dropped frames, 0 and 217
+  gaps over 60 ms (about 0.05 per call-minute at worst), 11.9 cores (37% of .88).
+- Against shards off on the same 24 workers: **17% fewer cores**, 2–3× fewer late sends, fewer gaps.
+- 24 workers beat 16 on late sends (0.04–0.05% against 0.09%) for 0.3 more cores.
+- The load box was at 75–82%, under saturation this time, though its own load may still add some of the gaps.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
