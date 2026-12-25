@@ -460,6 +460,11 @@ impl Stepper {
         &self.a.id
     }
 
+    /// The call's LLM (for a finisher with nothing pending, when the call fails).
+    pub fn llm(&self) -> &LlmClient {
+        &self.a.cfg.llm
+    }
+
     /// The call is over: its token cancelled or its media closed.
     pub fn done(&self) -> bool {
         self.cancel.is_cancelled() || self.media.closed.is_cancelled()
@@ -511,8 +516,12 @@ impl Stepper {
         }
     }
 
-    /// A shard's step: frames in, events, frame out, in that order.
+    /// A shard's step: frames in, events, frame out, in that order. With direct output (no writer task) the dead-media
+    /// check runs here first; a dead call is `done` and plays nothing more.
     pub fn tick(&mut self) {
+        if self.media.check_dead(&self.a.id) {
+            return;
+        }
         let pcm = self.take_frames();
         self.drain_events();
         self.play(pcm);

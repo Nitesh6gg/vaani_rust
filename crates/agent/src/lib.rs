@@ -11,6 +11,7 @@ pub mod handler;
 pub mod hearing;
 pub mod recorder;
 pub mod recordings;
+pub mod shards;
 pub mod sttgate;
 pub mod vad;
 pub mod workflow;

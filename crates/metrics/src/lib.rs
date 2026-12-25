@@ -247,6 +247,23 @@ pub static CALLER_WAIT_MS: Histogram<18> = Histogram::new(&TTFB_MS);
 pub static CALL_DURATION_SECONDS: Histogram<13> = Histogram::new(&CALL_SECONDS);
 /// How far each 20ms tick of a call's writer was from its nominal interval.
 pub static PACER_DRIFT_MS: Histogram<9> = Histogram::new(&PACER_MS);
+const SHARD_TICK_BOUNDS: [f64; 9] = [1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 100.0];
+/// `vaani_shard_tick_ms`: how long one media shard's tick took, stepping all its calls (over 20 ms: its next tick is late).
+pub static SHARD_TICK_MS: Histogram<10> = Histogram::new(&SHARD_TICK_BOUNDS);
+/// `vaani_shard_calls{shard}`: calls on each media shard, after its latest tick.
+static SHARD_CALLS: std::sync::OnceLock<Vec<AtomicU64>> = std::sync::OnceLock::new();
+
+/// Sizes `vaani_shard_calls` for `n` shards (the first call wins: one shard set per process).
+pub fn init_shards(n: usize) {
+    let _ = SHARD_CALLS.set((0..n).map(|_| AtomicU64::new(0)).collect());
+}
+
+/// Shard `i` now has `calls` calls.
+pub fn shard_calls(i: usize, calls: usize) {
+    if let Some(c) = SHARD_CALLS.get().and_then(|v| v.get(i)) {
+        c.store(calls as u64, Relaxed);
+    }
+}
 
 pub fn caller_wait(d: std::time::Duration) {
     CALLER_WAIT_MS.observe(d.as_secs_f64() * 1000.0);
@@ -546,6 +563,14 @@ vaani_redis_errors_total {}
     CALL_DURATION_SECONDS.render(&mut out, "vaani_call_duration_seconds", "");
     out.push_str("# TYPE vaani_pacer_drift_ms histogram\n");
     PACER_DRIFT_MS.render(&mut out, "vaani_pacer_drift_ms", "");
+    out.push_str("# TYPE vaani_shard_tick_ms histogram\n");
+    SHARD_TICK_MS.render(&mut out, "vaani_shard_tick_ms", "");
+    if let Some(shards) = SHARD_CALLS.get() {
+        out.push_str("# TYPE vaani_shard_calls gauge\n");
+        for (i, n) in shards.iter().enumerate() {
+            out.push_str(&format!("vaani_shard_calls{{shard=\"{i}\"}} {}\n", n.load(Relaxed)));
+        }
+    }
     let c = |a: &AtomicU64| a.load(Relaxed);
     out.push_str(&format!(
         "# TYPE vaani_agent_bargein_total counter\nvaani_agent_bargein_total {}\n\

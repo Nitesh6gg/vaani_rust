@@ -42,11 +42,16 @@ struct Rig {
 }
 
 async fn rig(tts_frames: usize, allow_interrupt: bool, llm_text: &'static str) -> Rig {
+    rig_mode(tts_frames, allow_interrupt, llm_text, false).await
+}
+
+/// `rig`, with the agent run through a media shard (`Shards::new(1)`) when `via_shards`.
+async fn rig_mode(tts_frames: usize, allow_interrupt: bool, llm_text: &'static str, via_shards: bool) -> Rig {
     let wf = Workflow {
         start: 0,
         nodes: vec![Node { name: "start".into(), prompt: "You are an agent.".into(), allow_interrupt, ..Default::default() }],
     };
-    rig_wf(wf, tts_frames, move |_| sse(llm_text)).await
+    rig_full(wf, tts_frames, move |_| sse(llm_text), |_| {}, via_shards).await
 }
 
 async fn rig_wf(wf: Workflow, tts_frames: usize, llm_reply: impl Fn(&serde_json::Value) -> String + Send + Sync + 'static) -> Rig {
@@ -58,6 +63,16 @@ async fn rig_tuned(
     tts_frames: usize,
     llm_reply: impl Fn(&serde_json::Value) -> String + Send + Sync + 'static,
     tune: impl FnOnce(&mut AgentConfig),
+) -> Rig {
+    rig_full(wf, tts_frames, llm_reply, tune, false).await
+}
+
+async fn rig_full(
+    wf: Workflow,
+    tts_frames: usize,
+    llm_reply: impl Fn(&serde_json::Value) -> String + Send + Sync + 'static,
+    tune: impl FnOnce(&mut AgentConfig),
+    via_shards: bool,
 ) -> Rig {
     let (tts_url, tts) = mock_tts(tts_frames).await;
     let (stt_url, stt_tx, stt_audio, stt_flushes) = mock_stt().await;
@@ -106,7 +121,13 @@ async fn rig_tuned(
         beep_audio: tone_pcm(BEEP_TONE, 3),
     };
     tune(&mut cfg);
-    let done = tokio::spawn(run_guarded(cfg, AgentIo { media, stt, stt_events }, cancel.clone()));
+    let io = AgentIo { media, stt, stt_events };
+    let done = if via_shards {
+        let c = cancel.clone();
+        tokio::spawn(async move { super::shards::Shards::new(1).run(cfg, io, c).await })
+    } else {
+        tokio::spawn(run_guarded(cfg, io, cancel.clone()))
+    };
     Rig { inbound: in_tx, outbound: out_rx, stt_tx, stt_audio, stt_flushes, tts, llm_reqs, cancel, hangups, done }
 }
 
@@ -173,7 +194,16 @@ fn loud() -> Frame {
 
 #[tokio::test]
 async fn llm_opening_is_spoken_in_full_then_agent_listens() {
-    let mut r = rig(10, true, "Hello caller. How are you?").await;
+    llm_opening_case(false).await;
+}
+
+#[tokio::test]
+async fn llm_opening_is_spoken_in_full_then_agent_listens_via_shards() {
+    llm_opening_case(true).await;
+}
+
+async fn llm_opening_case(via_shards: bool) {
+    let mut r = rig_mode(10, true, "Hello caller. How are you?", via_shards).await;
     // Two sentences -> two TTS requests of 10 frames each.
     let seen = collect_tone(&mut r, 20, Duration::from_secs(5)).await;
     assert_eq!(seen, 20, "both sentences must play in full");
@@ -202,7 +232,16 @@ async fn llm_opening_is_spoken_in_full_then_agent_listens() {
 
 #[tokio::test]
 async fn confirmed_barge_in_pauses_then_cuts_all_five() {
-    let mut r = rig(100, true, "One long sentence here.").await; // 2s of audio
+    barge_in_case(false).await;
+}
+
+#[tokio::test]
+async fn confirmed_barge_in_pauses_then_cuts_all_five_via_shards() {
+    barge_in_case(true).await;
+}
+
+async fn barge_in_case(via_shards: bool) {
+    let mut r = rig_mode(100, true, "One long sentence here.", via_shards).await; // 2s of audio
     assert!(collect_tone(&mut r, 5, Duration::from_secs(5)).await >= 5, "reply is playing");
 
     // Caller talks over the agent: detected -> paused, nothing is cut yet.
@@ -497,8 +536,17 @@ fn start_node() -> Node {
 
 #[tokio::test]
 async fn a_recorded_greeting_plays_without_tts_and_is_remembered_as_its_transcript() {
+    recorded_greeting_case(false).await;
+}
+
+#[tokio::test]
+async fn a_recorded_greeting_plays_without_tts_and_is_remembered_as_its_transcript_via_shards() {
+    recorded_greeting_case(true).await;
+}
+
+async fn recorded_greeting_case(via_shards: bool) {
     let wf = Workflow { start: 0, nodes: vec![Node { greeting_clip: Some(clip("hello", 6, "Namaste!")), ..start_node() }] };
-    let mut r = rig_wf(wf, 10, |_| sse("ok.")).await;
+    let mut r = rig_full(wf, 10, |_| sse("ok."), |_| {}, via_shards).await;
     let order = heard(&mut r, 6, 0, Duration::from_secs(5)).await;
     assert_eq!(order, "c", "only the recording plays");
     assert!(r.tts.texts.lock().unwrap().is_empty(), "nothing was synthesized");
@@ -1080,4 +1128,54 @@ async fn a_panicking_agent_returns_the_agent_error_ending_and_cancels_the_call()
     assert!(finisher.pending.is_empty() && finisher.last.is_none(), "nothing left to extract from a call that panicked");
     assert!(r.cancel.is_cancelled(), "the call is ended, not left running");
     assert!(panics_counted() > before, "vaani_agent_errors_total{{stage=\"panic\"}}");
+}
+
+/// One scripted call (opening, one caller turn, its reply, hang-up) in the given mode; its summary.
+async fn scripted_call(via_shards: bool) -> super::calllog::Summary {
+    let mut r = rig_mode(10, true, "Hello caller.", via_shards).await;
+    assert_eq!(collect_tone(&mut r, 10, Duration::from_secs(5)).await, 10, "the opening plays");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"mujhe madad chahiye"}}"#.into()).unwrap();
+    assert_eq!(collect_tone(&mut r, 10, Duration::from_secs(5)).await, 10, "the reply plays");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.cancel.cancel();
+    let (mut s, fin) = r.done.await.unwrap();
+    fin.finish(&mut s).await;
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shard_mode_summary_matches_run_mode() {
+    // Both at once, so the script's own timing is the same for both.
+    let (run, shard) = tokio::join!(scripted_call(false), scripted_call(true));
+    assert_eq!(run.end_reason, shard.end_reason);
+    assert_eq!((run.user_turns, run.agent_replies, run.barge_ins), (shard.user_turns, shard.agent_replies, shard.barge_ins));
+    assert_eq!(run.nodes_visited, shard.nodes_visited);
+    let kinds = |s: &super::calllog::Summary| s.events.iter().map(|e| e.kind.clone()).collect::<Vec<_>>();
+    assert_eq!(kinds(&run), kinds(&shard), "the same events in the same order");
+    let offsets = |s: &super::calllog::Summary| {
+        let t0 = s.events.iter().map(super::calllog::event_sort_time).min().unwrap_or(0);
+        s.events.iter().map(|e| super::calllog::event_sort_time(e) - t0).collect::<Vec<_>>()
+    };
+    for (i, (a, b)) in offsets(&run).iter().zip(offsets(&shard)).enumerate() {
+        // The two modes' 20 ms clocks start at unrelated phases: the same audio can play a tick apart, plus scheduling jitter.
+        assert!((a - b).abs() <= 40, "event {i} ({}) at {a} ms in run mode, {b} ms through a shard", run.events[i].kind);
+    }
+}
+
+#[tokio::test]
+async fn a_transcript_between_ticks_is_acted_on_in_shard_mode() {
+    // The shard drains the STT's events on every tick: a transcript must not wait for anything else to happen.
+    let mut r = rig_mode(10, true, "Hello caller.", true).await;
+    assert_eq!(collect_tone(&mut r, 10, Duration::from_secs(5)).await, 10);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let asked = r.llm_reqs.lock().unwrap().len();
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"mujhe madad chahiye"}}"#.into()).unwrap();
+    let t = std::time::Instant::now();
+    while r.llm_reqs.lock().unwrap().len() == asked {
+        assert!(t.elapsed() < Duration::from_millis(500), "the transcript was not acted on within 500 ms");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    r.cancel.cancel();
+    let _ = r.done.await.unwrap();
 }
