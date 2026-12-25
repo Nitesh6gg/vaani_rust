@@ -9,6 +9,7 @@ mod campaign;
 mod config;
 mod dograh;
 mod load;
+mod runtime;
 mod sip;
 
 // The workspace's library crates (crates/), under the module names the code uses (`crate::agent::...`).
@@ -49,13 +50,31 @@ fn init_logging() -> telemetry::Telemetry {
     tel
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // `.env` first, before tokio's runtime and its worker threads exist: TOKIO_WORKER_THREADS and TOKIO_ALT_TIMER set
+    // there then apply, and load_dotenv's set_var really runs on the only thread.
     config::load_dotenv();
+    let alt_timer = runtime::alt_timer_from_env();
+    runtime::build(alt_timer).context("starting the tokio runtime")?.block_on(run(alt_timer))
+}
+
+async fn run(alt_timer: bool) -> Result<()> {
     // reqwest and tokio-tungstenite both use rustls; pick the provider explicitly, before anything (the OTLP
     // exporter's HTTP client, built by `init_logging`) builds a TLS config.
     rustls::crypto::ring::default_provider().install_default().map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
     let telemetry = init_logging();
+    if alt_timer && !runtime::alt_timer_available() {
+        tracing::warn!(
+            event = "runtime.alt_timer_unavailable",
+            "TOKIO_ALT_TIMER=1 but this build lacks --cfg tokio_unstable: default timer"
+        );
+    }
+    tracing::info!(
+        event = "runtime.started",
+        alt_timer = alt_timer && runtime::alt_timer_available(),
+        workers = tokio::runtime::Handle::current().metrics().num_workers(),
+        "tokio runtime started"
+    );
     load::raise_open_files();
 
     let cfg = Arc::new(config::Config::load()?);

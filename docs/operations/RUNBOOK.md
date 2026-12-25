@@ -19,6 +19,9 @@ exist yet. Settings are in the `README.md` environment table, measured numbers i
 - **Open files:** about 3 per call. At start the engine raises its own soft limit to the hard one (as Go does) and logs
   `fd_limit` (or `fd_limit.low` below 4,096: about limit/3 calls). The hard limit must allow it: `LimitNOFILE=65536` under
   systemd, or `ulimit -Hn`. `process_max_fds` is the limit in force; `process_open_fds` near it means calls are about to fail.
+- **Runtime settings (`TOKIO_WORKER_THREADS`, `TOKIO_ALT_TIMER`):** read before the runtime starts, from the environment or
+  `.env`. A systemd drop-in (`Environment=...`) still wins over `.env`. The start line `runtime.started` shows the worker
+  count and whether the alternative timer is on.
 
 ## What it does when busy
 
