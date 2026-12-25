@@ -797,6 +797,63 @@ audio 1.00, 0 gaps over 60 ms, 0 setup failures, 0 frames dropped, 0 warnings or
 - With shards a "tick" is a call's spacing between two sends, so a shard that wakes over 5 ms late makes all of its calls
   late together: 50 such sends of 300,425. Gate 2's ladder decides whether that grows with load.
 
+## A4 Gate 2: `MEDIA_SHARDS=0` against `auto` (Dec 25, .88 + .82)
+
+`sip-a4` at `7bc5114`, release build with Rust 1.97.0, `TOKIO_ALT_TIMER=1` (Gate 1's choice) in every run. The Gate 1
+method otherwise: loadgen on .82, 60 s calls, ramp 100/s on 16 workers and 50/s on 8, a 60 s window inside the held load,
+`LOG_LEVEL=warn`, runs interleaved 0/auto, two each, 10:21–10:58 IST, production idle. The start check showed
+`alt_timer=true workers=16` with 0 shards and with 64 (`auto` = 4 × 16). "Gaps" are loadgen's agent-audio gaps over 60 ms
+in the window, as the caller would hear them.
+
+| Workers · calls | `MEDIA_SHARDS` | Engine cores | Late sends (> 13 ms) | Dropped frames | Gaps | Context switches/s |
+|---|---|---:|---:|---:|---:|---:|
+| 8 · 2,000 | 0 | 6.25 · 6.19 | 0.004% · 0.027% | 0 · 0 | 0 · 9 | 9,461 · 7,732 |
+| 8 · 2,000 | auto | **5.66 · 5.67** | 0.043% · 0.010% | 0 · 0 | 0 · 0 | 21,431 · 21,755 |
+| 16 · 3,000 | 0 | 10.79 · 10.67 | 0.019% · 0.011% | 0 · 0 | 0 · 0 | 16,876 · 18,404 |
+| 16 · 3,000 | auto | **8.92 · 8.86** | 0.063% · 0.062% | 0 · 0 | 0 · 0 | 22,214 · 22,560 |
+| 16 · 3,500 | 0 | 12.51 · 12.41 | 0.061% · 0.034% | 0 · 0 | 297 · 187 | 14,111 · 14,082 |
+| 16 · 3,500 | auto | **10.39 · 10.45** | 0.070% · 0.064% | 0 · 0 | **0 · 0** | 20,684 · 20,533 |
+| 16 · 4,000 | 0 | 13.86 · 13.97 | 0.14% · 0.17% | 5 · 64 | 403 · 899 | 10,492 · 9,709 |
+| 16 · 4,000 | auto | **12.11 · 12.14** | 0.22% · 0.26% | 0 · 0 | 34 · 473 | 18,450 · 17,652 |
+
+Agent audio 1.00 in every run. Shard ticks averaged 1.2–1.7 ms; one tick in all eight shard runs went over 20 ms.
+
+- **Shards use 9% fewer cores at 2,000 calls and 13–17% fewer at 3,000–4,000.**
+- **G2 (core per call at 2,000 below 0.00291) is met:** 0.00283 with shards, 0.00311 without.
+- **G1 as the plan wrote it (0 late sends at 3,500) is not met by either setting.** With shards, 3,500 calls had 0 dropped
+  frames and 0 gaps (without: 187–297 gaps), but 0.064–0.070% of sends were over 13 ms late, against 0.034–0.061% without
+  and 0.004–0.006% in Gate 1. A shard that wakes late makes its whole group of calls late together; here it didn't reach the
+  caller as gaps.
+- At 4,000 neither is clean; shards drop no frames and have fewer gaps.
+- Shards switch context more (one wake per shard per tick, 64 shards), though CPU is lower.
+
+**`bench_sip_calls`, 1,000 and 3,000 calls** (loopback against SIPp, default workers = 32, `ulimit -n 200000`: a first
+attempt at the shell's 1,024 failed with "Too many open files"; direct output holds two descriptors per call, the socket and
+its clone for sending, and production's `LimitNOFILE` is 65,535):
+
+| Calls | `BENCH_SHARDS` | Calls failed | Engine cores | Core per call | RSS | Late ticks over 5 ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 0 | 0 | 7.070 | 0.00707 | 147 MB | 0 of 1,501,816 |
+| 1,000 | 64 | 0 | **3.688** | **0.00369** | 104 MB | 28 of 1,501,712 |
+| 3,000 | 0 | 0 | 9.479 | 0.00316 | 373 MB | **1,278,585 of 3,112,903 (41%)** |
+| 3,000 | 64 | 0 | **7.777** | **0.00259** | 254 MB | 288 of 4,505,076 (0.006%) |
+
+- At 1,000 SIP calls shards **halve the CPU**. At 3,000 the writer-task path falls apart: 41% of its sends are late and
+  it sends only 3.1 million of the window's 4.5 million frames, where the shards send them all on time.
+
+**Why the `MEDIA_SHARDS=0` runs cost more than Gate 1's** (6.2 against 5.75 cores at 2,000 on 8 workers):
+
+| Build | Engine cores, 2,000 calls on 8 workers, shards off (runs alternated) |
+|---|---|
+| this commit, Rust 1.100.1 | 6.13 · 6.16 |
+| this commit, Rust 1.97.0 | 6.15 · 6.19 |
+| Gate 1's code (`ac350c3`, stage 1 only), Rust 1.97.0 | 6.10 · 6.09 |
+| this commit, Rust 1.97.0, the same session | 6.16 · 6.11 |
+
+Neither the compiler nor stage 2's code: run back to back at the same hour, Gate 1's code costs the same as this commit
+(within 1%). The 6.2 against 5.75 is the time of day: Gate 1 ran at 1 a.m., these between 10 a.m. and noon, when the VM
+host is busier. So comparisons hold only within one session (shards 0 against auto above were interleaved).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
