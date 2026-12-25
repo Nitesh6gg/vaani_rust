@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 description = "Mock Sarvam/LLM/MinIO servers speaking the real protocols, and log capture, for tests."
 
+[lints]
+workspace = true
+
 [dependencies]
 base64 = { workspace = true }
 futures-util = { workspace = true }

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 description = "The media plane: 640-byte frames, AudioSocket, per-call reader/writer tasks and the 20 ms pacer."
 
+[lints]
+workspace = true
+
 [dependencies]
 tokio = { workspace = true }
 tokio-util = { workspace = true }

@@ -35,7 +35,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+# Pinned while the unstable alternative timer (TOKIO_ALT_TIMER) is in use: unstable APIs can change in a minor release.
+tokio = { version = "=1.54.1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -51,12 +52,18 @@ vaani-testkit = { path = "crates/testkit" }
 vaani-ai = { path = "crates/ai" }
 vaani-agent = { path = "crates/agent" }
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+
 [package]
 name = "vaani"
 default-run = "vaani"
 version = "0.1.0"
 edition = "2024"
 description = "Real-time voice agent: Asterisk ARI + AudioSocket media plane + Sarvam STT/TTS + OpenAI-compatible LLM (Rust port of vaani)"
+
+[lints]
+workspace = true
 
 [dependencies]
 vaani-metrics = { workspace = true }
