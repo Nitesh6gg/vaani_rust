@@ -16,7 +16,7 @@ use crate::metrics;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -58,6 +58,9 @@ pub struct MediaStats {
     /// When the media connection ended (offset, ms); `NEVER` while it is up. The gap at the end is measured to here, not to
     /// when the summary happens to be written (which can wait behind other post-call work).
     ended_ms: AtomicU64,
+    /// Set by whichever task first declares the media dead (the writer's tick or the reader's slow check), so it is logged
+    /// and counted once.
+    dead_declared: AtomicBool,
 }
 
 const NEVER: u64 = u64::MAX;
@@ -78,6 +81,7 @@ impl Default for MediaStats {
             last_in_ms: AtomicU64::new(NEVER),
             max_gap_ms: AtomicU64::new(0),
             ended_ms: AtomicU64::new(NEVER),
+            dead_declared: AtomicBool::new(false),
         }
     }
 }
@@ -123,6 +127,13 @@ impl MediaStats {
         let _ = self.ended_ms.compare_exchange(NEVER, self.origin.elapsed().as_millis() as u64, Relaxed, Relaxed);
     }
 
+    /// How long since the latest caller frame, or since the media connection was set up if none came yet.
+    pub fn quiet_for(&self) -> Duration {
+        let now = self.origin.elapsed().as_millis() as u64;
+        let last = self.last_in_ms.load(Relaxed);
+        Duration::from_millis(if last == NEVER { now } else { now.saturating_sub(last) })
+    }
+
     pub fn caller_audio(&self) -> CallerAudio {
         let ended = self.ended_ms.load(Relaxed);
         let now = if ended == NEVER { self.origin.elapsed().as_millis() as u64 } else { ended };
@@ -144,6 +155,24 @@ pub struct MediaIo {
     /// Cancelled when the connection ends: far-end hangup, error, or dead media.
     pub closed: CancellationToken,
     pub stats: Arc<MediaStats>,
+}
+
+/// Whether a call's media counts as dead: `dead_after` set (0 = never) and no caller frame for that long.
+pub(crate) fn dead(stats: &MediaStats, dead_after: Duration) -> bool {
+    !dead_after.is_zero() && stats.quiet_for() >= dead_after
+}
+
+/// Declares the media dead if it is, once per call: logs `media.dead`, counts it, freezes the caller-audio end gap and
+/// closes the media. True when this call did it.
+fn declare_dead(call_id: &str, stats: &MediaStats, dead_after: Duration, closed: &CancellationToken) -> bool {
+    if !dead(stats, dead_after) || stats.dead_declared.swap(true, Relaxed) {
+        return false;
+    }
+    metrics::MEDIA_WATCHDOG_TIMEOUTS.fetch_add(1, Relaxed);
+    tracing::warn!(call_id = %call_id, event = "media.dead", secs = dead_after.as_secs(), "no inbound media; ending call media");
+    stats.media_ended();
+    closed.cancel();
+    true
 }
 
 pub fn new_ticker() -> time::Interval {
@@ -185,6 +214,10 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
                 metrics::PACER_DRIFT_MS.observe((at - prev).abs_diff(FRAME_INTERVAL).as_secs_f64() * 1000.0);
             }
             last_tick = Some(at);
+            // Dead media, checked on the tick the writer already has, instead of a deadline the reader re-armed per frame.
+            if declare_dead(&call_id, &stats_w, dead_after, &closed_w) {
+                break;
+            }
             let (frame, filler) = match out_rx.try_recv() {
                 Ok(f) => (f, false),
                 Err(_) => (SILENCE, true),
@@ -222,32 +255,35 @@ async fn read_loop(
     stats: Arc<MediaStats>,
 ) {
     let cancelled = cancel.cancelled();
+    let closed_fut = closed.cancelled();
     tokio::pin!(cancelled);
-    let has_timeout = !dead_after.is_zero();
-    let deadline = time::sleep(dead_after);
-    tokio::pin!(deadline);
+    tokio::pin!(closed_fut);
+    // No per-frame deadline: the writer's tick declares dead media within 20 ms of `dead_after`. This slow check (every
+    // quarter of `dead_after`, not re-armed per frame) covers a writer blocked on a peer that stopped reading, which can't
+    // reach its tick.
+    let watching = !dead_after.is_zero();
+    let mut check = time::interval(if watching { dead_after / 4 } else { Duration::from_secs(3600) });
+    check.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        if has_timeout {
-            deadline.as_mut().reset(time::Instant::now() + dead_after);
-        }
         let res = tokio::select! {
             _ = &mut cancelled => break,
-            _ = &mut deadline, if has_timeout => Err(()),
-            r = audiosocket::read_frame(&mut rd) => Ok(r),
+            _ = &mut closed_fut => break,
+            _ = check.tick(), if watching => {
+                if declare_dead(&call_id, &stats, dead_after, &closed) {
+                    break;
+                }
+                continue;
+            }
+            r = audiosocket::read_frame(&mut rd) => r,
         };
         let frame = match res {
-            Err(_) => {
-                metrics::MEDIA_WATCHDOG_TIMEOUTS.fetch_add(1, Relaxed);
-                tracing::warn!(call_id = %call_id, event = "media.dead", secs = dead_after.as_secs(), "no inbound media; ending call media");
-                break;
-            }
-            Ok(Err(e)) => {
+            Err(e) => {
                 if e.kind() != std::io::ErrorKind::UnexpectedEof {
                     tracing::warn!(call_id = %call_id, error = %e, "media read error");
                 }
                 break;
             }
-            Ok(Ok(f)) => f,
+            Ok(f) => f,
         };
         match frame {
             audiosocket::Inbound::Audio(f) => {
@@ -346,6 +382,75 @@ mod tests {
         assert!(count("vaani_pacer_drift_ms_count ") >= 2.0, "each tick after the first is timed against the nominal 20ms");
         assert!(count("vaani_audiosocket_frames_out_total ") >= 3.0 && count("vaani_audiosocket_silence_sent_total ") >= 3.0);
         cancel.cancel();
+    }
+
+    /// A server-side `MediaIo` with `dead_after`, and the connected client socket.
+    async fn media_pair(dead_after: Duration) -> (MediaIo, TcpStream, CancellationToken) {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
+        let (srv, _) = lis.accept().await.unwrap();
+        let cancel = CancellationToken::new();
+        (spawn("t".into(), srv, dead_after, cancel.clone()), client, cancel)
+    }
+
+    #[tokio::test]
+    async fn silent_peer_is_declared_dead_after_the_timeout_not_before() {
+        let before = crate::metrics::MEDIA_WATCHDOG_TIMEOUTS.load(Relaxed);
+        let (io, _client, cancel) = media_pair(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!io.closed.is_cancelled(), "declared dead before dead_after");
+        let t = std::time::Instant::now();
+        while !io.closed.is_cancelled() && t.elapsed() < Duration::from_millis(400) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(io.closed.is_cancelled(), "a silent peer must be declared dead soon after dead_after");
+        assert!(crate::metrics::MEDIA_WATCHDOG_TIMEOUTS.load(Relaxed) > before);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_peer_sending_every_20ms_is_never_declared_dead() {
+        let (io, mut client, cancel) = media_pair(Duration::from_millis(100)).await;
+        let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_millis(500) {
+            audiosocket::write_frame(&mut client, &mut scratch, audiosocket::KIND_SLIN16, &[1u8; FRAME_SIZE]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!io.closed.is_cancelled(), "a peer sending audio is alive");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_frozen_peer_that_neither_sends_nor_reads_is_still_declared_dead() {
+        // The peer keeps the TCP connection but reads nothing: with small buffers the writer's write blocks within a few
+        // frames, so its tick can't run the dead check. Media must still be declared dead (as the reader's old deadline did).
+        // The frozen peer is accepted from a listener with a tiny receive buffer; our media side connects with a tiny send
+        // buffer. A few 643-byte frames fill both, long before the 2 s dead_after.
+        let lsock = tokio::net::TcpSocket::new_v4().unwrap();
+        lsock.set_recv_buffer_size(1024).unwrap();
+        lsock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let lis = lsock.listen(8).unwrap();
+        let csock = tokio::net::TcpSocket::new_v4().unwrap();
+        csock.set_send_buffer_size(1024).unwrap();
+        let ours = csock.connect(lis.local_addr().unwrap()).await.unwrap();
+        let (_frozen, _) = lis.accept().await.unwrap();
+        let cancel = CancellationToken::new();
+        let io = spawn("t".into(), ours, Duration::from_secs(2), cancel.clone());
+        let t = std::time::Instant::now();
+        while !io.closed.is_cancelled() && t.elapsed() < Duration::from_secs(4) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(io.closed.is_cancelled(), "a frozen peer must be declared dead even while the writer is blocked");
+        cancel.cancel();
+    }
+
+    #[test]
+    fn read_loop_has_no_deadline_timer() {
+        // Re-arming a sleep on every frame was ~50 timer operations a second per call (A4); the writer's tick checks quiet
+        // time instead. The needle is split so this test's own source doesn't match it.
+        let needle = concat!("time::sleep(", "dead_after)");
+        assert!(!include_str!("call.rs").contains(needle), "the reader must not re-arm a per-frame deadline");
     }
 
     #[tokio::test]
