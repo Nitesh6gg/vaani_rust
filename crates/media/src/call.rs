@@ -16,7 +16,10 @@ use crate::metrics;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
     time::Duration,
 };
@@ -48,6 +51,8 @@ pub struct MediaStats {
     pub rtp_gaps: AtomicU64,
     /// RTP from an address other than the latched one, dropped (SIP only).
     pub rtp_dropped_source: AtomicU64,
+    /// AudioSocket with direct output only: frames the socket took only part of (the rest flushed by a task).
+    pub partial_writes: AtomicU64,
     /// When the media connection was set up: the offsets below count from here.
     origin: std::time::Instant,
     /// Offsets (ms) of the first and the latest caller frame; `NEVER` until one arrives.
@@ -76,6 +81,7 @@ impl Default for MediaStats {
             rtp_dropped_pt: AtomicU64::new(0),
             rtp_gaps: AtomicU64::new(0),
             rtp_dropped_source: AtomicU64::new(0),
+            partial_writes: AtomicU64::new(0),
             origin: std::time::Instant::now(),
             first_in_ms: AtomicU64::new(NEVER),
             last_in_ms: AtomicU64::new(NEVER),
@@ -272,13 +278,42 @@ pub fn new_ticker() -> time::Interval {
 /// Starts the reader and writer tasks. `dead_after` (0 = never) is how long
 /// inbound may be completely silent before the call's media is declared dead.
 /// `cancel` is the call's lifetime: cancelling it stops both tasks.
-pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: CancellationToken) -> MediaIo {
+///
+/// `direct`: no writer task; the agent's audio goes out through a `SocketSink` on whoever steps the call (a media shard),
+/// which also runs the dead check (`MediaIo::check_dead`).
+pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: CancellationToken, direct: bool) -> MediaIo {
     let _ = stream.set_nodelay(true);
-    let (rd, mut wr) = stream.into_split();
     let (in_tx, in_rx) = mpsc::channel::<Frame>(INBOUND_QUEUE);
-    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(QUEUE);
     let closed = CancellationToken::new();
     let stats = Arc::new(MediaStats::default());
+
+    if direct {
+        let (stream, socket) = match with_sender(stream) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(call_id = %call_id, event = "media.socket_failed", error = %e,
+                    "could not clone the AudioSocket connection for direct output; ending call media");
+                stats.media_ended();
+                closed.cancel();
+                return MediaIo::new(in_rx, Output::Queue(mpsc::channel(1).0), closed, stats, dead_after);
+            }
+        };
+        let (rd, wr) = stream.into_split();
+        tokio::spawn(read_loop(call_id.clone(), rd, in_tx, dead_after, cancel, closed.clone(), stats.clone()));
+        let sink = SocketSink {
+            call_id,
+            socket,
+            wr: Arc::new(tokio::sync::Mutex::new(wr)),
+            flushing: Arc::new(AtomicBool::new(false)),
+            closed: closed.clone(),
+            scratch: [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
+            stats: stats.clone(),
+        };
+        return MediaIo::new(in_rx, Output::Direct(Box::new(sink)), closed, stats, dead_after);
+    }
+
+    let (rd, mut wr) = stream.into_split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(QUEUE);
 
     tokio::spawn(read_loop(call_id.clone(), rd, in_tx, dead_after, cancel.clone(), closed.clone(), stats.clone()));
 
@@ -331,6 +366,90 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
     });
 
     MediaIo::new(in_rx, Output::Queue(out_tx), closed, stats, dead_after)
+}
+
+/// How long the rest of a partly written frame may take to go out before the media is closed.
+const FLUSH_WITHIN: Duration = FRAME_INTERVAL;
+
+/// The connection for the reader, and a clone of it for writing from a shard's tick. The clone is a plain non-blocking
+/// socket: tokio's `try_write` reports `WouldBlock` until its reactor has seen the socket writable, which drops a new
+/// call's first frames; the kernel's own answer doesn't.
+fn with_sender(stream: TcpStream) -> std::io::Result<(TcpStream, std::net::TcpStream)> {
+    let std = stream.into_std()?; // still non-blocking, and the clone shares that
+    let sender = std.try_clone()?;
+    Ok((TcpStream::from_std(std)?, sender))
+}
+
+/// Writes the agent's audio straight from the stepping tick, never waiting. A frame goes out in one write (invariant 11);
+/// when the socket takes only part of it, the rest is flushed at once by a task (Asterisk allows 5 ms between a frame's
+/// header and payload), later frames are dropped until it is done, and a flush that takes longer than 20 ms closes the
+/// media: the framed stream can no longer be trusted.
+struct SocketSink {
+    call_id: String,
+    socket: std::net::TcpStream,
+    /// The flush's async write half (the same connection).
+    wr: Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    flushing: Arc<AtomicBool>,
+    closed: CancellationToken,
+    scratch: [u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
+    stats: Arc<MediaStats>,
+}
+
+impl FrameSink for SocketSink {
+    fn send(&mut self, frame: &Frame) -> SinkResult {
+        use std::io::{ErrorKind, Write};
+        if self.flushing.load(Acquire) {
+            return SinkResult::Dropped;
+        }
+        let framed = match audiosocket::encode_into(&mut self.scratch, audiosocket::KIND_SLIN16, frame) {
+            Ok(f) => f,
+            Err(_) => return SinkResult::Dropped, // can't happen: the scratch fits a frame
+        };
+        match self.socket.write(framed) {
+            Ok(n) if n == framed.len() => {}
+            Ok(0) => return SinkResult::Closed,
+            Ok(n) => {
+                metrics::AUDIOSOCKET_PARTIAL_WRITES.fetch_add(1, Relaxed);
+                self.stats.partial_writes.fetch_add(1, Relaxed);
+                self.flushing.store(true, Release);
+                let mut rest = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];
+                let len = framed.len() - n;
+                rest[..len].copy_from_slice(&framed[n..]);
+                let (wr, flushing, closed, call_id) = (self.wr.clone(), self.flushing.clone(), self.closed.clone(), self.call_id.clone());
+                tokio::spawn(async move {
+                    match time::timeout(FLUSH_WITHIN, async { wr.lock().await.write_all(&rest[..len]).await }).await {
+                        Ok(Ok(())) => flushing.store(false, Release),
+                        Ok(Err(e)) => {
+                            if !closed.is_cancelled() {
+                                tracing::error!(call_id = %call_id, error = %e, "media write failed; closing (framed stream can no longer be trusted)");
+                            }
+                            metrics::AUDIOSOCKET_SEND_ERRORS.fetch_add(1, Relaxed);
+                            closed.cancel();
+                        }
+                        Err(_) => {
+                            tracing::warn!(call_id = %call_id, event = "media.flush_stalled", ms = FLUSH_WITHIN.as_millis() as u64,
+                                "the rest of a partly written frame didn't go out in time; closing call media");
+                            metrics::AUDIOSOCKET_SEND_ERRORS.fetch_add(1, Relaxed);
+                            closed.cancel();
+                        }
+                    }
+                });
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => return SinkResult::Dropped,
+            Err(e) => {
+                if !self.closed.is_cancelled() {
+                    tracing::error!(call_id = %self.call_id, error = %e, "media write failed; closing (framed stream can no longer be trusted)");
+                }
+                metrics::AUDIOSOCKET_SEND_ERRORS.fetch_add(1, Relaxed);
+                return SinkResult::Closed;
+            }
+        }
+        metrics::AUDIOSOCKET_FRAMES_OUT.fetch_add(1, Relaxed);
+        if *frame == SILENCE {
+            metrics::AUDIOSOCKET_SILENCE_SENT.fetch_add(1, Relaxed);
+        }
+        SinkResult::Sent
+    }
 }
 
 async fn read_loop(
@@ -454,7 +573,7 @@ mod tests {
         });
         let (srv, _) = lis.accept().await.unwrap();
         let cancel = CancellationToken::new();
-        let mut io = spawn("t".into(), srv, Duration::from_secs(5), cancel.clone());
+        let mut io = spawn("t".into(), srv, Duration::from_secs(5), cancel.clone(), false);
 
         let f = io.inbound.recv().await.unwrap();
         assert_eq!(f[0], 42);
@@ -478,7 +597,7 @@ mod tests {
         let client = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
         let (srv, _) = lis.accept().await.unwrap();
         let cancel = CancellationToken::new();
-        (spawn("t".into(), srv, dead_after, cancel.clone()), client, cancel)
+        (spawn("t".into(), srv, dead_after, cancel.clone(), false), client, cancel)
     }
 
     #[tokio::test]
@@ -524,7 +643,7 @@ mod tests {
         let ours = csock.connect(lis.local_addr().unwrap()).await.unwrap();
         let (_frozen, _) = lis.accept().await.unwrap();
         let cancel = CancellationToken::new();
-        let io = spawn("t".into(), ours, Duration::from_secs(2), cancel.clone());
+        let io = spawn("t".into(), ours, Duration::from_secs(2), cancel.clone(), false);
         let t = std::time::Instant::now();
         while !io.closed.is_cancelled() && t.elapsed() < Duration::from_secs(4) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -560,6 +679,83 @@ mod tests {
         let sink = CountingSink { sent: sent.clone(), reply };
         let io = MediaIo::new(rx, Output::Direct(Box::new(sink)), CancellationToken::new(), Arc::default(), Duration::ZERO);
         (io, sent)
+    }
+
+    /// Our media side (direct output, a small send buffer) and the peer (a small receive buffer), so a few frames fill both.
+    async fn direct_pair_small_buffers() -> (MediaIo, TcpStream, CancellationToken) {
+        let lsock = tokio::net::TcpSocket::new_v4().unwrap();
+        lsock.set_recv_buffer_size(4096).unwrap();
+        lsock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let lis = lsock.listen(8).unwrap();
+        let csock = tokio::net::TcpSocket::new_v4().unwrap();
+        csock.set_send_buffer_size(4096).unwrap();
+        let ours = csock.connect(lis.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = lis.accept().await.unwrap();
+        let cancel = CancellationToken::new();
+        (spawn("t".into(), ours, Duration::ZERO, cancel.clone(), true), peer, cancel)
+    }
+
+    #[tokio::test]
+    async fn a_partial_write_completes_whole_before_any_later_frame() {
+        // Review Focus 4: a peer that is slow but alive. It reads in small bites, slower than we send, so the buffers stay
+        // full and writes go out partly; each partial frame must be finished before any later frame, and the call lives.
+        let (mut io, mut peer, cancel) = direct_pair_small_buffers().await;
+        let partial_before = metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed);
+        let reader = tokio::spawn(async move {
+            let mut wire = Vec::new();
+            let mut bite = [0u8; 1000];
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            loop {
+                match tokio::time::timeout(Duration::from_millis(300), peer.read(&mut bite)).await {
+                    Ok(Ok(n)) if n > 0 => wire.extend_from_slice(&bite[..n]),
+                    _ => return wire,
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        // At least 200 frames, and on until this call has made partial writes (how the kernel splits space varies by run).
+        for i in 0..3000u16 {
+            let mut f = [0u8; FRAME_SIZE];
+            f[..2].copy_from_slice(&i.to_be_bytes());
+            io.emit(Some(f));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if i >= 200 && io.stats.partial_writes.load(Relaxed) >= 3 {
+                break;
+            }
+        }
+        let wire = reader.await.unwrap();
+        assert!(!io.closed.is_cancelled(), "a slow but alive peer must not lose the call");
+        assert!(!wire.is_empty() && wire.len() % 643 == 0, "{} bytes is not whole frames", wire.len());
+        let mut last = None;
+        for frame in wire.chunks_exact(643) {
+            assert_eq!(&frame[..3], &[0x12, 0x02, 0x80], "a frame header where one should start");
+            let i = u16::from_be_bytes([frame[3], frame[4]]);
+            assert!(last.is_none_or(|l| i > l), "frame {i} after {last:?}: out of order or torn");
+            last = Some(i);
+        }
+        assert!(io.stats.partial_writes.load(Relaxed) >= 3, "the test never made partial writes");
+        assert!(metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed) > partial_before, "vaani_audiosocket_partial_writes_total");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_never_reads_closes_the_media_after_the_flush_stalls() {
+        let (mut io, _peer, cancel) = direct_pair_small_buffers().await;
+        let partial_before = metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed);
+        let t = std::time::Instant::now();
+        let mut last_accepted = t;
+        while !io.closed.is_cancelled() && t.elapsed() < Duration::from_secs(3) {
+            if io.emit(Some([3u8; FRAME_SIZE])) {
+                last_accepted = std::time::Instant::now();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(io.closed.is_cancelled(), "a stalled partial frame must close the media");
+        assert_eq!(io.stats.partial_writes.load(Relaxed), 1, "after the partial frame nothing more is written");
+        assert!(metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed) > partial_before);
+        let after = last_accepted.elapsed();
+        assert!(after <= Duration::from_millis(120), "closed {after:?} after the last (partial) frame: the flush waits 20 ms");
+        cancel.cancel();
     }
 
     #[test]
@@ -647,7 +843,7 @@ mod tests {
         let addr = lis.local_addr().unwrap();
         let c = TcpStream::connect(addr).await.unwrap();
         let (srv, _) = lis.accept().await.unwrap();
-        let io = spawn("t".into(), srv, Duration::ZERO, CancellationToken::new());
+        let io = spawn("t".into(), srv, Duration::ZERO, CancellationToken::new(), false);
         drop(c);
         tokio::time::timeout(Duration::from_secs(2), io.closed.cancelled()).await.unwrap();
     }

@@ -318,6 +318,9 @@ pub static AUDIOSOCKET_FRAMES_OUT: AtomicU64 = AtomicU64::new(0);
 pub static AUDIOSOCKET_BYTES_IN: AtomicU64 = AtomicU64::new(0);
 pub static AUDIOSOCKET_SILENCE_SENT: AtomicU64 = AtomicU64::new(0);
 pub static AUDIOSOCKET_SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// `vaani_audiosocket_partial_writes_total`: frames a media shard (direct output) could write only partly; the rest is
+/// flushed at once (invariant 11: Asterisk waits 5 ms for a frame's payload), or the media closes after 20 ms.
+pub static AUDIOSOCKET_PARTIAL_WRITES: AtomicU64 = AtomicU64::new(0);
 pub static AUDIOSOCKET_MALFORMED: AtomicU64 = AtomicU64::new(0);
 /// Agent output frames dropped because the outbound queue was full (the writer not keeping up).
 pub static MEDIA_QUEUE_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -598,6 +601,10 @@ vaani_redis_errors_total {}
     }
     out.push_str(&format!("# TYPE vaani_rtp_packets_in_total counter\nvaani_rtp_packets_in_total {}\n", c(&RTP_PACKETS_IN)));
     out.push_str(&format!("# TYPE vaani_rtp_send_errors_total counter\nvaani_rtp_send_errors_total {}\n", c(&RTP_SEND_ERRORS)));
+    out.push_str(&format!(
+        "# TYPE vaani_audiosocket_partial_writes_total counter\nvaani_audiosocket_partial_writes_total {}\n",
+        c(&AUDIOSOCKET_PARTIAL_WRITES)
+    ));
     out.push_str("# TYPE vaani_rtp_dropped_total counter\n");
     for (why, n) in RTP_DROPPED_WHY.iter().zip(&RTP_DROPPED) {
         out.push_str(&format!("vaani_rtp_dropped_total{{why=\"{why}\"}} {}\n", c(n)));
