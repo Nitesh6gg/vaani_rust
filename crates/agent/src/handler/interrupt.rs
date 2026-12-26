@@ -73,6 +73,33 @@ impl Agent {
         self.cut_reply();
     }
 
+    /// The talker gate's verdict on a span of `level`, counted under `at` (`vaani_talker_gate_total`). `None` when the
+    /// gate is off or the span was too short to have a level.
+    pub(super) fn talker_verdict(&self, at: &str, level: Option<f32>) -> Option<crate::talker::Verdict> {
+        let gate = self.cfg.talker_gate.as_ref()?;
+        let verdict = self.talker.verdict(level?, gate);
+        metrics::talker_gate(at, verdict.label());
+        Some(verdict)
+    }
+
+    /// With the gate `on`: whether this speech run is background (TV, people nearby) and must not pause the reply.
+    /// Judged on every frame of the run, counted and logged once per run.
+    pub(super) fn talker_blocks_pause(&mut self, level: Option<f32>) -> bool {
+        let (Some(gate), Some(level)) = (self.cfg.talker_gate, level) else { return false };
+        if gate.mode != crate::talker::GateMode::On {
+            return false;
+        }
+        let verdict = self.talker.verdict(level, &gate);
+        let crate::talker::Verdict::Block { margin_db } = verdict else { return false };
+        if !self.talker_blocked_run {
+            self.talker_blocked_run = true;
+            metrics::talker_gate("pause", verdict.label());
+            tracing::info!(call_id = %self.id, event = "talker.ignored", at = "pause", level_db = level,
+                reference_db = self.talker.reference(), margin_db, "speech judged background; the reply plays on");
+        }
+        true
+    }
+
     /// `pause_levels` rounded to 0.1 dB for the logs.
     pub(super) fn pause_dbs(&self) -> (f64, f64) {
         let r = |x: f32| (f64::from(x) * 10.0).round() / 10.0;

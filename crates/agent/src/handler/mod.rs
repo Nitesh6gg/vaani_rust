@@ -83,6 +83,12 @@ const HELLOS_CANNOT_HEAR: usize = 3;
 const AUDIBLE_RMS: f64 = 3.3;
 /// An STT speech start older than this belongs to an earlier utterance.
 const MAX_UTTERANCE_AGE: Duration = Duration::from_secs(60);
+/// Sarvam signals speech start a little after it begins: an utterance's level is measured from this much earlier.
+const UTTERANCE_LEAD: Duration = Duration::from_millis(300);
+/// A barge-in's level is measured from this long before its speech run began (the VAD's votes lag the voice).
+const PAUSE_LEAD: Duration = Duration::from_millis(200);
+/// The talker gate judges a speech run over the agent on its most recent this-long.
+const PAUSE_SPAN: Duration = Duration::from_millis(400);
 
 /// Dograh's caller-silence instructions, added as user messages exactly as it does.
 const IDLE_FIRST: &str =
@@ -121,6 +127,10 @@ pub struct AgentConfig {
     pub stt_flush_after: Duration,
     /// `Some`: send the STT only the caller's speech (see `sttgate`).
     pub stt_gate: Option<GateConfig>,
+    /// `Some`: judge speech over the agent and its transcript against this caller's own level (`talker`).
+    pub talker_gate: Option<crate::talker::TalkerGate>,
+    /// Keep a caller-only recording too (`RECORD_CALLER_DIR`).
+    pub record_caller: bool,
     pub ack_filter: bool,
     pub ack_end_margin: Duration,
     /// 0 disables caller-silence handling.
@@ -347,6 +357,10 @@ struct Agent {
     replaying: bool,
     replay_idx: usize,
     held: Vec<Held>,
+    /// This caller's frame levels and learned speech level (fed only when the talker gate is set).
+    talker: crate::talker::Talker,
+    /// The current speech run over the agent was judged background (logged once per run).
+    talker_blocked_run: bool,
 
     // caller timing
     caller_speaking: bool,
@@ -444,7 +458,10 @@ impl Stepper {
     pub fn new(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> Self {
         let (ev_tx, events) = mpsc::unbounded_channel();
         let AgentIo { media, stt, stt_events } = io;
-        let a = Agent::new(cfg, ev_tx, stt, cancel.clone());
+        let mut a = Agent::new(cfg, ev_tx, stt, cancel.clone());
+        if a.cfg.record_caller {
+            a.recorder.keep_caller();
+        }
         if a.cfg.max_duration > Duration::ZERO {
             let (tx, d, c) = (a.ev_tx.clone(), a.cfg.max_duration, cancel.clone());
             tokio::spawn(async move {
@@ -577,6 +594,8 @@ impl Stepper {
         }
         let mut summary = a.log.into_summary();
         summary.recording_truncated = truncated;
+        summary.talker_ref_db = a.talker.reference();
+        summary.caller_recording = a.recorder.finish_caller();
         summary.recording = a.recorder.finish();
         (summary, finisher)
     }
@@ -649,6 +668,8 @@ impl Agent {
             replaying: false,
             replay_idx: 0,
             held: vec![],
+            talker: crate::talker::Talker::new(),
+            talker_blocked_run: false,
             caller_speaking: false,
             utt_start: None,
             speech_end_at: None,

@@ -266,6 +266,18 @@ pub const SHARD_PARTS: [&str; 4] = ["frames", "stt", "events", "play"];
 pub static SHARD_SLOW_TICK_PART_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `vaani_shard_slow_steps_total{part}`: single call steps over 5 ms, by the part that took longest.
 pub static SHARD_SLOW_STEPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `vaani_talker_gate_total{at, verdict}`: the talker gate's verdicts — at a barge-in pause, at a transcript said over
+/// the agent, at a transcript said while it listened — as no_ref, pass or block (`BARGE_IN_TALKER_GATE`).
+const TALKER_AT: [&str; 3] = ["pause", "transcript", "listening"];
+const TALKER_VERDICT: [&str; 3] = ["no_ref", "pass", "block"];
+static TALKER_GATE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+pub fn talker_gate(at: &str, verdict: &str) {
+    if let (Some(a), Some(v)) = (TALKER_AT.iter().position(|s| *s == at), TALKER_VERDICT.iter().position(|s| *s == verdict)) {
+        TALKER_GATE[a * 3 + v].fetch_add(1, Relaxed);
+    }
+}
 /// `vaani_shard_calls{shard}`: calls on each media shard, after its latest tick.
 static SHARD_CALLS: std::sync::OnceLock<Vec<AtomicU64>> = std::sync::OnceLock::new();
 
@@ -596,6 +608,15 @@ vaani_redis_errors_total {}
     out.push_str("# TYPE vaani_shard_slow_steps_total counter\n");
     for (part, n) in SHARD_PARTS.iter().zip(&SHARD_SLOW_STEPS) {
         out.push_str(&format!("vaani_shard_slow_steps_total{{part=\"{part}\"}} {}\n", n.load(Relaxed)));
+    }
+    out.push_str("# TYPE vaani_talker_gate_total counter\n");
+    for (a, at) in TALKER_AT.iter().enumerate() {
+        for (v, verdict) in TALKER_VERDICT.iter().enumerate() {
+            out.push_str(&format!(
+                "vaani_talker_gate_total{{at=\"{at}\",verdict=\"{verdict}\"}} {}\n",
+                TALKER_GATE[a * 3 + v].load(Relaxed)
+            ));
+        }
     }
     if let Some(shards) = SHARD_CALLS.get() {
         out.push_str("# TYPE vaani_shard_calls gauge\n");

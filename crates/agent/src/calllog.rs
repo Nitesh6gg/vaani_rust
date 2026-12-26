@@ -122,6 +122,10 @@ pub struct Summary {
     pub stt_seconds: f64,
     /// Only the caller's speech was sent to the STT (`STT_SPEECH_ONLY`), not every frame of the call.
     pub stt_gated: bool,
+    /// The caller's learned speech level (dBFS) at the end of the call, with the talker gate set.
+    pub talker_ref_db: Option<f32>,
+    /// The caller-only recording (`RECORD_CALLER_DIR`).
+    pub caller_recording: Option<crate::recorder::Recording>,
     /// Every variable extraction's result merged, later ones winning (`None`: none
     /// returned); `extracted_keys` its keys in arrival order.
     pub extracted: Option<Map<String, Value>>,

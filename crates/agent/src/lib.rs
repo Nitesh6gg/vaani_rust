@@ -13,6 +13,7 @@ pub mod recorder;
 pub mod recordings;
 pub mod shards;
 pub mod sttgate;
+pub mod talker;
 pub mod vad;
 pub mod workflow;
 
