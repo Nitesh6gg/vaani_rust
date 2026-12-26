@@ -247,6 +247,39 @@ pub static CALLER_WAIT_MS: Histogram<18> = Histogram::new(&TTFB_MS);
 pub static CALL_DURATION_SECONDS: Histogram<13> = Histogram::new(&CALL_SECONDS);
 /// How far each 20ms tick of a call's writer was from its nominal interval.
 pub static PACER_DRIFT_MS: Histogram<9> = Histogram::new(&PACER_MS);
+const SHARD_TICK_BOUNDS: [f64; 9] = [1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 100.0];
+/// `vaani_shard_tick_ms`: how long one media shard's tick took, stepping all its calls (over 20 ms: its next tick is late).
+pub static SHARD_TICK_MS: Histogram<10> = Histogram::new(&SHARD_TICK_BOUNDS);
+const SEND_SPACING_BOUNDS: [f64; 12] = [5.0, 7.0, 10.0, 15.0, 18.0, 22.0, 25.0, 30.0, 33.0, 40.0, 60.0, 100.0];
+/// `vaani_send_spacing_ms`: the real time between two sends of one call's audio (20 ms is on time), read by the clock at
+/// each send, by whichever sends it: the call's writer task or its shard. `vaani_pacer_drift_ms` differs: a writer task
+/// takes it from its ticker's schedule, which shows only whole missed ticks.
+pub static SEND_SPACING_MS: Histogram<13> = Histogram::new(&SEND_SPACING_BOUNDS);
+const SHARD_WAKE_BOUNDS: [f64; 8] = [1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0];
+/// `vaani_shard_wake_late_ms`: how long after its scheduled time each shard tick began (the runtime busy elsewhere).
+pub static SHARD_WAKE_LATE_MS: Histogram<9> = Histogram::new(&SHARD_WAKE_BOUNDS);
+/// `vaani_shard_slow_ticks_total`: shard ticks that took over 10 ms.
+pub static SHARD_SLOW_TICKS: AtomicU64 = AtomicU64::new(0);
+/// The parts of one call's step on a shard, for the two counters below (`SHARD_PROFILE=1` only).
+pub const SHARD_PARTS: [&str; 4] = ["frames", "stt", "events", "play"];
+/// `vaani_shard_slow_tick_part_us_total{part}`: the time slow ticks spent in each part, summed over their calls.
+pub static SHARD_SLOW_TICK_PART_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `vaani_shard_slow_steps_total{part}`: single call steps over 5 ms, by the part that took longest.
+pub static SHARD_SLOW_STEPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `vaani_shard_calls{shard}`: calls on each media shard, after its latest tick.
+static SHARD_CALLS: std::sync::OnceLock<Vec<AtomicU64>> = std::sync::OnceLock::new();
+
+/// Sizes `vaani_shard_calls` for `n` shards (the first call wins: one shard set per process).
+pub fn init_shards(n: usize) {
+    let _ = SHARD_CALLS.set((0..n).map(|_| AtomicU64::new(0)).collect());
+}
+
+/// Shard `i` now has `calls` calls.
+pub fn shard_calls(i: usize, calls: usize) {
+    if let Some(c) = SHARD_CALLS.get().and_then(|v| v.get(i)) {
+        c.store(calls as u64, Relaxed);
+    }
+}
 
 pub fn caller_wait(d: std::time::Duration) {
     CALLER_WAIT_MS.observe(d.as_secs_f64() * 1000.0);
@@ -266,9 +299,9 @@ pub fn add_stt_seconds(s: f64) {
 }
 
 /// `vaani_agent_errors_total{stage}`.
-const ERROR_STAGES: [&str; 8] =
-    ["stt", "llm", "tts_open", "tts_speak", "tts_cancel", "tts_outbound_full", "tts_closed", "tts_drain_timeout"];
-static AGENT_ERRORS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const ERROR_STAGES: [&str; 9] =
+    ["stt", "llm", "tts_open", "tts_speak", "tts_cancel", "tts_outbound_full", "tts_closed", "tts_drain_timeout", "panic"];
+static AGENT_ERRORS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 pub fn agent_error(stage: &str) {
     if let Some(i) = ERROR_STAGES.iter().position(|s| *s == stage) {
@@ -318,6 +351,9 @@ pub static AUDIOSOCKET_FRAMES_OUT: AtomicU64 = AtomicU64::new(0);
 pub static AUDIOSOCKET_BYTES_IN: AtomicU64 = AtomicU64::new(0);
 pub static AUDIOSOCKET_SILENCE_SENT: AtomicU64 = AtomicU64::new(0);
 pub static AUDIOSOCKET_SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// `vaani_audiosocket_partial_writes_total`: frames a media shard (direct output) could write only partly; the rest is
+/// flushed at once (invariant 11: Asterisk waits 5 ms for a frame's payload), or the media closes after 20 ms.
+pub static AUDIOSOCKET_PARTIAL_WRITES: AtomicU64 = AtomicU64::new(0);
 pub static AUDIOSOCKET_MALFORMED: AtomicU64 = AtomicU64::new(0);
 /// Agent output frames dropped because the outbound queue was full (the writer not keeping up).
 pub static MEDIA_QUEUE_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -336,6 +372,9 @@ pub static ARI_RECONNECTS: AtomicU64 = AtomicU64::new(0);
 pub static SIP_MODE: AtomicBool = AtomicBool::new(false);
 /// `vaani_rtp_packets_in_total`: RTP packets of the calls' codec read and decoded (SIP; AudioSocket has its own).
 pub static RTP_PACKETS_IN: AtomicU64 = AtomicU64::new(0);
+/// `vaani_rtp_send_errors_total`: RTP sends from a media shard (direct output) that the socket refused with an error other
+/// than a full buffer; the frame is lost, the call carries on.
+pub static RTP_SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// `vaani_rtp_dropped_total{why}`: RTP packets dropped, by why (an indexed array).
 pub static RTP_DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub const RTP_DROPPED_PT: usize = 0;
@@ -540,6 +579,30 @@ vaani_redis_errors_total {}
     CALL_DURATION_SECONDS.render(&mut out, "vaani_call_duration_seconds", "");
     out.push_str("# TYPE vaani_pacer_drift_ms histogram\n");
     PACER_DRIFT_MS.render(&mut out, "vaani_pacer_drift_ms", "");
+    out.push_str("# TYPE vaani_shard_tick_ms histogram\n");
+    SHARD_TICK_MS.render(&mut out, "vaani_shard_tick_ms", "");
+    out.push_str("# TYPE vaani_send_spacing_ms histogram\n");
+    SEND_SPACING_MS.render(&mut out, "vaani_send_spacing_ms", "");
+    out.push_str("# TYPE vaani_shard_wake_late_ms histogram\n");
+    SHARD_WAKE_LATE_MS.render(&mut out, "vaani_shard_wake_late_ms", "");
+    out.push_str(&format!(
+        "# TYPE vaani_shard_slow_ticks_total counter\nvaani_shard_slow_ticks_total {}\n",
+        SHARD_SLOW_TICKS.load(Relaxed)
+    ));
+    out.push_str("# TYPE vaani_shard_slow_tick_part_us_total counter\n");
+    for (part, n) in SHARD_PARTS.iter().zip(&SHARD_SLOW_TICK_PART_US) {
+        out.push_str(&format!("vaani_shard_slow_tick_part_us_total{{part=\"{part}\"}} {}\n", n.load(Relaxed)));
+    }
+    out.push_str("# TYPE vaani_shard_slow_steps_total counter\n");
+    for (part, n) in SHARD_PARTS.iter().zip(&SHARD_SLOW_STEPS) {
+        out.push_str(&format!("vaani_shard_slow_steps_total{{part=\"{part}\"}} {}\n", n.load(Relaxed)));
+    }
+    if let Some(shards) = SHARD_CALLS.get() {
+        out.push_str("# TYPE vaani_shard_calls gauge\n");
+        for (i, n) in shards.iter().enumerate() {
+            out.push_str(&format!("vaani_shard_calls{{shard=\"{i}\"}} {}\n", n.load(Relaxed)));
+        }
+    }
     let c = |a: &AtomicU64| a.load(Relaxed);
     out.push_str(&format!(
         "# TYPE vaani_agent_bargein_total counter\nvaani_agent_bargein_total {}\n\
@@ -594,6 +657,11 @@ vaani_redis_errors_total {}
         out.push_str(&format!("vaani_llm_fallback_total{{kind=\"{k}\"}} {}\n", c(n)));
     }
     out.push_str(&format!("# TYPE vaani_rtp_packets_in_total counter\nvaani_rtp_packets_in_total {}\n", c(&RTP_PACKETS_IN)));
+    out.push_str(&format!("# TYPE vaani_rtp_send_errors_total counter\nvaani_rtp_send_errors_total {}\n", c(&RTP_SEND_ERRORS)));
+    out.push_str(&format!(
+        "# TYPE vaani_audiosocket_partial_writes_total counter\nvaani_audiosocket_partial_writes_total {}\n",
+        c(&AUDIOSOCKET_PARTIAL_WRITES)
+    ));
     out.push_str("# TYPE vaani_rtp_dropped_total counter\n");
     for (why, n) in RTP_DROPPED_WHY.iter().zip(&RTP_DROPPED) {
         out.push_str(&format!("vaani_rtp_dropped_total{{why=\"{why}\"}} {}\n", c(n)));

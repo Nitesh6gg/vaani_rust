@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 description = "Prometheus-style counters and histograms, and /metrics rendering."
 
+[lints]
+workspace = true
+
 [dependencies]
 tokio = { workspace = true }
 tracing = { workspace = true }

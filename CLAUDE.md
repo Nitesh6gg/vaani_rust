@@ -15,7 +15,8 @@ The crate roots alias their neighbours (`use vaani_media as media;`), so paths r
 - `crates/ai/src/` — `stt.rs`, `tts.rs`, `llm.rs`, `chunker.rs`
 - `crates/agent/src/` — `handler/` (the per-call state machine: `mod.rs` the tick and events, `listening.rs`, `speaking.rs`,
   `interrupt.rs`, `timers.rs`, `turn.rs`), `vad.rs` (Earshot), `workflow.rs`, `backchannel.rs`,
-  `calllog.rs` (Dograh's call-history events + summary), `recorder.rs` (mono mix + WAV), `recordings.rs` (`●`/`▸` reply router)
+  `calllog.rs` (Dograh's call-history events + summary), `recorder.rs` (mono mix + WAV), `recordings.rs` (`●`/`▸` reply router),
+  `shards.rs` (media shards, `MEDIA_SHARDS`: N tasks with one 20 ms clock each stepping their calls; `Runner` picks shards or a task per call)
 - `src/dograh/` — Postgres reads: `store.rs`, `workflow.rs`, `services.rs`, `tools.rs`, `template.rs`;
   writes: `run.rs` (`workflow_runs`); MinIO: `storage.rs` (SigV4), `recordings.rs` (clips via ffmpeg)
 - `src/campaign/` — outbound campaigns (`docs/architecture/OUTBOUND.md`): `runner.rs` the dialer, `limiter.rs` Redis counters, `testcall.rs`;
@@ -38,7 +39,9 @@ The crate roots alias their neighbours (`use vaani_media as media;`), so paths r
 2. **Media = ARI externalMedia over AudioSocket** (`transport=tcp`, `slin16`). RTP is out of scope.
 3. **No allocation per frame**: frames are `Frame = [u8; 640]` moved by value.
 4. **Two tasks per call** (reader, writer) joined to the agent by bounded channels (agent audio out: cap 5; caller audio in:
-   cap 50, and the agent's tick takes EVERY frame waiting, `Agent::hear_late`, never one per tick); never a task per frame.
+   cap 50, and the agent's tick takes EVERY frame waiting, `Agent::hear_late`, never one per tick) — or, with `MEDIA_SHARDS>0`,
+   **one reader task per call, and its media stepped by a shard** (one 20 ms interval per shard, `crates/agent/src/shards.rs`;
+   the frame goes out from the shard's tick through a non-blocking `FrameSink`, no writer task); never a task per frame.
 5. **One shared HTTP client** (`ai::llm::http()`, HTTP/2, 200 idle/host). No per-request clients.
 6. **One ARI WebSocket per process** (`ari::run_events`).
 7. **Barge-in = 5 cuts, only once CONFIRMED** (`Agent::confirm_interruption` → `cut_reply`): stop feeding
@@ -66,6 +69,8 @@ The crate roots alias their neighbours (`use vaani_media as media;`), so paths r
   record at once; shutdown waits `SHUTDOWN_WAIT_SECONDS` for them. New per-call work after teardown goes through the same pool.
 - Errors: `anyhow` with `.context()`, never panic in the request path. Logging: `tracing`, `call_id` on
   every call line, an `event` field (`turn.user`, `call.summary`, …). INFO tells the call's story; detail is DEBUG.
+- **A change to the media path or the runtime ships behind a setting whose default is today's behaviour** (`TOKIO_ALT_TIMER`,
+  `MEDIA_SHARDS`, both 0), with a README row, until a load gate and real calls have passed with it on.
 - Edition 2024: `gen` is reserved — use `generation`.
 - Tests: a behaviour that matters gets a test that fails if it breaks. Provider behaviour is tested against
   `testkit` mocks speaking the real protocol; Postgres tests are gated on `DOGRAH_TEST_DB_URL`, Redis ones on `REDIS_TEST_URL`;

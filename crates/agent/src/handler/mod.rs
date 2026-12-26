@@ -378,109 +378,14 @@ struct Agent {
     end_label: String,
 }
 
-/// Runs the agent for one call until the call ends (`cancel`, far-end hangup).
+/// Runs the agent for one call until the call ends (`cancel`, far-end hangup): its own 20 ms tick, and the STT's and
+/// helper tasks' events as they come.
 pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (Summary, Finisher) {
-    let (ev_tx, mut events) = mpsc::unbounded_channel();
-    let AgentIo { mut media, stt, mut stt_events } = io;
-    let now = Instant::now();
-    let node = cfg.workflow.start;
-    let gate = cfg.stt_gate.map(|g| SttGate::new(g, now));
-    let llm_usage_key = format!("LLM|||{}", cfg.llm.model);
-    let mut a = Agent {
-        id: cfg.call_id.clone(),
-        cfg,
-        ev_tx,
-        stt,
-        cancel: cancel.clone(),
-        log: CallLog::default(),
-        recorder: MixRecorder::default(),
-        stt_frames: 0,
-        gate,
-        flushed_utt: None,
-        llm_usage_key,
-        turn_speech_end: None,
-        turn_vad_end: None,
-        turn_flush: None,
-        turn_tts_cold: false,
-        flushed_at: None,
-        extracting: vec![],
-        hold: None,
-        state: State::Listening,
-        node,
-        history: vec![],
-        generation: 0,
-        turn: 0,
-        turn_cancel: None,
-        llm_failures: Arc::new(AtomicU32::new(0)),
-        tool_running: Arc::new(AtomicBool::new(false)),
-        transferred: Arc::new(AtomicBool::new(false)),
-        tts: None,
-        next_conn: 0,
-        tts_buf: vec![],
-        out_q: VecDeque::new(),
-        tts_delivery_done: false,
-        empty_ticks: 0,
-        drop_warned_gen: 0,
-        turn_chunks: vec![],
-        turn_tool_msgs: vec![],
-        hangup_after_turn: false,
-        playing_req: 0,
-        playing_since: now,
-        turn_started: now,
-        ttfa_logged_gen: 0,
-        turn_ttfa: None,
-        turn_ttfa_clip: false,
-        turn_ttft: None,
-        paused: false,
-        paused_at: now,
-        stt_speech_after_pause: None,
-        pause_levels: (-100.0, -100.0),
-        stt_drop_warned: false,
-        speaking_since: now,
-        speech_run_start: None,
-        silence_until: None,
-        resume_seq: 0,
-        sent_frames: vec![],
-        sent_gen: 0,
-        sent_req: 0,
-        replay_pending: false,
-        replaying: false,
-        replay_idx: 0,
-        held: vec![],
-        caller_speaking: false,
-        utt_start: None,
-        speech_end_at: None,
-        prev_speech_end_at: None,
-        agent_quiet_since: now,
-        turn_tts_chars: 0,
-        turn_audible: 0,
-        audible_total: 0,
-        hellos: 0,
-        caller_heard: false,
-        dead_air_armed: false,
-        idle_task: None,
-        idle_seq: 0,
-        idle_count: 0,
-        idle_armed: false,
-        ending: false,
-        closing: false,
-        hung_up: false,
-        end_label: String::new(),
-    };
-
-    if a.cfg.max_duration > Duration::ZERO {
-        let (tx, d, c) = (a.ev_tx.clone(), a.cfg.max_duration, cancel.clone());
-        tokio::spawn(async move {
-            tokio::select! { _ = c.cancelled() => {}, _ = tokio::time::sleep(d) => { let _ = tx.send(Event::MaxDuration); } }
-        });
-    }
-
-    a.start();
-
+    let mut s = Stepper::new(cfg, io, cancel.clone());
     let mut tick = new_ticker();
-    let mut backlog: Vec<Frame> = Vec::new(); // reused: allocates only the first time frames arrive late
+    let closed = s.media.closed.clone();
     let cancelled = cancel.cancelled();
-    let media_closed = media.closed.cancelled();
+    let media_closed = closed.cancelled();
     tokio::pin!(cancelled);
     tokio::pin!(media_closed);
     loop {
@@ -489,64 +394,282 @@ pub async fn run(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (S
             _ = &mut cancelled => break,
             _ = &mut media_closed => break,
             _ = tick.tick() => {
-                // Everything the caller sent since the last tick. Normally one frame; several after the
-                // call's start-up or a clump from Asterisk. The older ones are heard (STT, VAD, recording)
-                // and the newest takes the tick: taking one per tick could never catch up, and the queue's
-                // overflow was the caller's words.
-                let mut pcm = media.inbound.try_recv().unwrap_or(SILENCE);
-                let mut late = 0;
-                while let Ok(next) = media.inbound.try_recv() {
-                    a.hear_late(&pcm);
-                    backlog.push(pcm);
-                    pcm = next;
-                    late += 1;
-                }
-                if late > 0 {
-                    metrics::MEDIA_INBOUND_LATE.fetch_add(late, Relaxed);
-                    a.recorder.late(&backlog);
-                    backlog.clear();
-                }
-                let out = a.process_frame(&pcm);
-                a.recorder.frame(&pcm, out.as_ref());
-                if let Some(out) = out {
-                    if media.outbound.try_send(out).is_ok() {
-                        a.sent(&out);
-                    } else {
-                        metrics::MEDIA_QUEUE_DROPPED.fetch_add(1, Relaxed); // queue full: dropped, never blocks the tick
-                    }
-                }
+                let pcm = s.take_frames();
+                s.play(pcm);
             }
-            Some(ev) = stt_events.recv() => a.on_stt(ev),
-            Some(ev) = events.recv() => a.on_event(ev),
+            Some(ev) = s.stt_events.recv() => s.a.on_stt(ev),
+            Some(ev) = s.events.recv() => s.a.on_event(ev),
+        }
+    }
+    s.finish()
+}
+
+/// `run`, but a panic inside it ends only this call: it is logged (`agent.panic`) and counted
+/// (`vaani_agent_errors_total{stage="panic"}`), the call is cancelled (so it is hung up and its port freed), and the call
+/// gets the `agent_error` ending with nothing to extract.
+pub async fn run_guarded(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (Summary, Finisher) {
+    use futures_util::FutureExt;
+    let (call_id, llm) = (cfg.call_id.clone(), cfg.llm.clone());
+    match std::panic::AssertUnwindSafe(run(cfg, io, cancel.clone())).catch_unwind().await {
+        Ok(done) => done,
+        Err(_) => agent_panicked(call_id, llm, &cancel),
+    }
+}
+
+/// The panic path shared by `run_guarded` and the media shards.
+pub fn agent_panicked(call_id: String, llm: LlmClient, cancel: &CancellationToken) -> (Summary, Finisher) {
+    tracing::error!(call_id = %call_id, event = "agent.panic", "the call's agent panicked; ending the call");
+    metrics::agent_error("panic");
+    cancel.cancel();
+    (calllog::error_summary(), Finisher::none(call_id, llm))
+}
+
+/// Tests only: the call whose agent panics on its next tick (keyed by call so tests running alongside are unaffected).
+#[cfg(any(test, feature = "testing"))]
+pub static PANIC_CALL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// One call's agent, stepped from outside: `run`'s own loop, or a media shard's tick (`tick`).
+pub struct Stepper {
+    a: Agent,
+    media: MediaIo,
+    stt_events: UnboundedReceiver<SttEvent>,
+    events: UnboundedReceiver<Event>,
+    /// Reused: allocates only the first time frames arrive late.
+    backlog: Vec<Frame>,
+    cancel: CancellationToken,
+}
+
+impl Stepper {
+    /// Builds the agent and starts the call (greeting or opening turn), and its max-duration timer.
+    pub fn new(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> Self {
+        let (ev_tx, events) = mpsc::unbounded_channel();
+        let AgentIo { media, stt, stt_events } = io;
+        let a = Agent::new(cfg, ev_tx, stt, cancel.clone());
+        if a.cfg.max_duration > Duration::ZERO {
+            let (tx, d, c) = (a.ev_tx.clone(), a.cfg.max_duration, cancel.clone());
+            tokio::spawn(async move {
+                tokio::select! { _ = c.cancelled() => {}, _ = tokio::time::sleep(d) => { let _ = tx.send(Event::MaxDuration); } }
+            });
+        }
+        let mut s = Stepper { a, media, stt_events, events, backlog: Vec::new(), cancel };
+        s.a.start();
+        s
+    }
+
+    pub fn call_id(&self) -> &str {
+        &self.a.id
+    }
+
+    /// The call's LLM (for a finisher with nothing pending, when the call fails).
+    pub fn llm(&self) -> &LlmClient {
+        &self.a.cfg.llm
+    }
+
+    /// The call is over: its token cancelled or its media closed.
+    pub fn done(&self) -> bool {
+        self.cancel.is_cancelled() || self.media.closed.is_cancelled()
+    }
+
+    /// Everything the caller sent since the last tick. Normally one frame; several after the call's start-up or a clump
+    /// from Asterisk. The older ones are heard (STT, VAD, recording) and the newest is returned for the tick (silence when
+    /// none came): taking one per tick could never catch up, and the queue's overflow was the caller's words.
+    pub fn take_frames(&mut self) -> Frame {
+        let mut pcm = self.media.inbound.try_recv().unwrap_or(SILENCE);
+        let mut late = 0;
+        while let Ok(next) = self.media.inbound.try_recv() {
+            self.a.hear_late(&pcm);
+            self.backlog.push(pcm);
+            pcm = next;
+            late += 1;
+        }
+        if late > 0 {
+            metrics::MEDIA_INBOUND_LATE.fetch_add(late, Relaxed);
+            self.a.recorder.late(&self.backlog);
+            self.backlog.clear();
+        }
+        pcm
+    }
+
+    /// Acts on every STT event, then every helper-task event, waiting now.
+    pub fn drain_events(&mut self) {
+        self.drain_stt();
+        self.drain_helpers();
+    }
+
+    fn drain_stt(&mut self) {
+        while let Ok(ev) = self.stt_events.try_recv() {
+            self.a.on_stt(ev);
         }
     }
 
-    // The call ended mid-reply (usually the caller hanging up): log what they
-    // heard of it, which would otherwise be lost.
-    if !a.turn_chunks.is_empty() {
-        a.record_reply(true);
+    fn drain_helpers(&mut self) {
+        while let Ok(ev) = self.events.try_recv() {
+            self.a.on_event(ev);
+        }
     }
-    a.stop_idle_timer();
-    if let Some(t) = a.tts.take() {
-        t.client.cancel();
+
+    /// The tick's caller frame in, the agent's frame out.
+    pub fn play(&mut self, pcm: Frame) {
+        #[cfg(any(test, feature = "testing"))]
+        if PANIC_CALL.lock().unwrap().as_deref() == Some(self.a.id.as_str()) {
+            panic!("PANIC_CALL: test panic in {}", self.a.id);
+        }
+        let a = &mut self.a;
+        let out = a.process_frame(&pcm);
+        a.recorder.frame(&pcm, out.as_ref());
+        if self.media.emit(out)
+            && let Some(out) = &out
+        {
+            a.sent(out);
+        }
     }
-    a.cancel_turn();
-    if a.transferred.load(Relaxed) {
-        a.log.ending(calllog::TRANSFER);
+
+    /// A shard's step: frames in, events, frame out, in that order. With direct output (no writer task) the dead-media
+    /// check runs here first; a dead call is `done` and plays nothing more.
+    pub fn tick(&mut self) {
+        if self.media.check_dead(&self.a.id) {
+            return;
+        }
+        if !crate::shards::profile::on() {
+            let pcm = self.take_frames();
+            self.drain_events();
+            self.play(pcm);
+            return;
+        }
+        // SHARD_PROFILE=1: the same steps, timed (frames, stt, events, play).
+        let us = |a: Instant, b: Instant| (b - a).as_micros() as u64;
+        let t0 = Instant::now();
+        let pcm = self.take_frames();
+        let t1 = Instant::now();
+        self.drain_stt();
+        let t2 = Instant::now();
+        self.drain_helpers();
+        let t3 = Instant::now();
+        self.play(pcm);
+        let t4 = Instant::now();
+        crate::shards::profile::add_step([us(t0, t1), us(t1, t2), us(t2, t3), us(t3, t4)]);
     }
-    a.stt_frames_to_log();
-    // Dograh extracts the last node's variables as the call ends, after any still
-    // running from earlier nodes: handed back, to run after teardown.
-    let last = a.node().extraction.clone().map(|x| (a.node().name.clone(), (*x).clone(), std::mem::take(&mut a.history)));
-    let finisher = Finisher { call_id: a.id.clone(), llm: a.cfg.llm.clone(), pending: std::mem::take(&mut a.extracting), last };
-    let truncated = a.recorder.truncated;
-    if truncated {
-        metrics::RECORDING_TRUNCATED.fetch_add(1, Relaxed);
+
+    /// The call ended: what it heard and said, and the extraction still to run after teardown.
+    pub fn finish(self) -> (Summary, Finisher) {
+        let mut a = self.a;
+        // The call ended mid-reply (usually the caller hanging up): log what they
+        // heard of it, which would otherwise be lost.
+        if !a.turn_chunks.is_empty() {
+            a.record_reply(true);
+        }
+        a.stop_idle_timer();
+        if let Some(t) = a.tts.take() {
+            t.client.cancel();
+        }
+        a.cancel_turn();
+        if a.transferred.load(Relaxed) {
+            a.log.ending(calllog::TRANSFER);
+        }
+        a.stt_frames_to_log();
+        // Dograh extracts the last node's variables as the call ends, after any still
+        // running from earlier nodes: handed back, to run after teardown.
+        let last = a.node().extraction.clone().map(|x| (a.node().name.clone(), (*x).clone(), std::mem::take(&mut a.history)));
+        let finisher = Finisher { call_id: a.id.clone(), llm: a.cfg.llm.clone(), pending: std::mem::take(&mut a.extracting), last };
+        let truncated = a.recorder.truncated;
+        if truncated {
+            metrics::RECORDING_TRUNCATED.fetch_add(1, Relaxed);
+        }
+        let mut summary = a.log.into_summary();
+        summary.recording_truncated = truncated;
+        summary.recording = a.recorder.finish();
+        (summary, finisher)
     }
-    let mut summary = a.log.into_summary();
-    summary.recording_truncated = truncated;
-    summary.recording = a.recorder.finish();
-    (summary, finisher)
+}
+
+impl Agent {
+    fn new(cfg: AgentConfig, ev_tx: UnboundedSender<Event>, stt: SttClient, cancel: CancellationToken) -> Agent {
+        let now = Instant::now();
+        let node = cfg.workflow.start;
+        let gate = cfg.stt_gate.map(|g| SttGate::new(g, now));
+        let llm_usage_key = format!("LLM|||{}", cfg.llm.model);
+        Agent {
+            id: cfg.call_id.clone(),
+            cfg,
+            ev_tx,
+            stt,
+            cancel,
+            log: CallLog::default(),
+            recorder: MixRecorder::default(),
+            stt_frames: 0,
+            gate,
+            flushed_utt: None,
+            llm_usage_key,
+            turn_speech_end: None,
+            turn_vad_end: None,
+            turn_flush: None,
+            turn_tts_cold: false,
+            flushed_at: None,
+            extracting: vec![],
+            hold: None,
+            state: State::Listening,
+            node,
+            history: vec![],
+            generation: 0,
+            turn: 0,
+            turn_cancel: None,
+            llm_failures: Arc::new(AtomicU32::new(0)),
+            tool_running: Arc::new(AtomicBool::new(false)),
+            transferred: Arc::new(AtomicBool::new(false)),
+            tts: None,
+            next_conn: 0,
+            tts_buf: vec![],
+            out_q: VecDeque::new(),
+            tts_delivery_done: false,
+            empty_ticks: 0,
+            drop_warned_gen: 0,
+            turn_chunks: vec![],
+            turn_tool_msgs: vec![],
+            hangup_after_turn: false,
+            playing_req: 0,
+            playing_since: now,
+            turn_started: now,
+            ttfa_logged_gen: 0,
+            turn_ttfa: None,
+            turn_ttfa_clip: false,
+            turn_ttft: None,
+            paused: false,
+            paused_at: now,
+            stt_speech_after_pause: None,
+            pause_levels: (-100.0, -100.0),
+            stt_drop_warned: false,
+            speaking_since: now,
+            speech_run_start: None,
+            silence_until: None,
+            resume_seq: 0,
+            sent_frames: vec![],
+            sent_gen: 0,
+            sent_req: 0,
+            replay_pending: false,
+            replaying: false,
+            replay_idx: 0,
+            held: vec![],
+            caller_speaking: false,
+            utt_start: None,
+            speech_end_at: None,
+            prev_speech_end_at: None,
+            agent_quiet_since: now,
+            turn_tts_chars: 0,
+            turn_audible: 0,
+            audible_total: 0,
+            hellos: 0,
+            caller_heard: false,
+            dead_air_armed: false,
+            idle_task: None,
+            idle_seq: 0,
+            idle_count: 0,
+            idle_armed: false,
+            ending: false,
+            closing: false,
+            hung_up: false,
+            end_label: String::new(),
+        }
+    }
 }
 
 /// Appends `pcm` to `buf` and hands out every whole frame in order; the rest stays in `buf` for the next audio.

@@ -687,6 +687,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sip_call_runs_through_shards_and_sends_rtp() {
+        let Some(mut a) = answered_with("t_sip_shards", ANSWER, 10, "{}", |c| c.media_shards = 2).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let shard_ticks = metrics::SHARD_TICK_MS.count();
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        poll_until("the agent's RTP", || a.r.peer.rtp_received() > 10).await;
+        poll_until("the greeting", || !a.llm_reqs.lock().unwrap().is_empty()).await;
+        // A shard's tick sends every 20 ms, agent audio or silence: about 20 packets in 400 ms.
+        let before = a.r.peer.rtp_received();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let n = a.r.peer.rtp_received() - before;
+        assert!((14..=26).contains(&n), "{n} RTP packets in 400 ms through a shard");
+        assert!(metrics::SHARD_TICK_MS.count() > shard_ticks, "the call was stepped by a shard (MEDIA_SHARDS=2)");
+        assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
+        assert_eq!(a.r.outcome().await, Outcome::connected());
+        let summary = logs::wait_for(&id, "call.summary").await;
+        assert_eq!(summary["disposition"], "user_hangup", "{summary:?}");
+        a.wait_completed().await;
+        assert_released(&a.r).await;
+    }
+
+    #[tokio::test]
+    async fn a_panicking_sip_call_still_sends_bye_and_frees_its_port() {
+        let Some(mut a) = answered_with("t_sip_shard_panic", ANSWER, 10, "{}", |c| c.media_shards = 2).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        poll_until("the agent's RTP", || a.r.peer.rtp_received() > 5).await;
+        *crate::agent::handler::PANIC_CALL.lock().unwrap() = Some(id.clone());
+        poll_until("our BYE", || a.r.peer.byes_received() == 1).await;
+        assert_eq!(a.r.outcome().await, Outcome::connected());
+        let summary = logs::wait_for(&id, "call.summary").await;
+        assert_eq!(summary["disposition"], "agent_error", "{summary:?}");
+        let panic =
+            logs::of(&id).into_iter().find(|l| l.get("event").map(String::as_str) == Some("agent.panic")).expect("agent.panic logged");
+        assert!(panic.contains_key("shard"), "the shard caught it, not a task of the call's own: {panic:?}");
+        a.wait_completed().await;
+        assert_released(&a.r).await;
+    }
+
+    #[tokio::test]
     async fn early_media_never_reaches_the_agent() {
         let script = Script::Answer { early_media: true, retransmit_200: 0, bye_after: Some(Duration::from_secs(1)) };
         let Some(mut a) = answered("t_sip_early_media", script, 10, "{}").await else {

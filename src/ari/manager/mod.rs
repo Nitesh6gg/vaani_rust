@@ -22,7 +22,10 @@ use super::{
     uuid_v4,
 };
 use crate::{
-    agent::handler::{self, ConnectFn, TransferFn},
+    agent::{
+        handler::{ConnectFn, TransferFn},
+        shards::Runner,
+    },
     callagent::{self, CallEnd, CallInfo, PostCall, log_summary},
     campaign::runner::Probe,
     config::Config,
@@ -124,6 +127,8 @@ pub struct Manager {
     prepare_sem: Arc<Semaphore>,
     /// Ended calls finishing their Dograh record (`POST_CALL_WORKERS` at once).
     pub(super) post: PostCall,
+    /// Runs the calls' agents: a task per call, or media shards (`MEDIA_SHARDS`).
+    runner: Runner,
 }
 
 /// What happened to a ringing transfer destination.
@@ -140,6 +145,7 @@ impl Manager {
         Arc::new(Self {
             ari,
             post: PostCall::new(cfg.clone(), store.clone()),
+            runner: Runner::new(cfg.media_shards, cfg.shard_profile),
             cfg,
             ports,
             store,

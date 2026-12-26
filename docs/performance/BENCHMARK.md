@@ -719,6 +719,227 @@ the engine's metrics, a `perf record -g` profile (60 s / 30 s), RSS, threads and
 **What these runs do not show:** real Sarvam and LLM traffic over TLS (mocks on the LAN), direct SIP at scale (loadgen
 speaks AudioSocket only), and hardware-counter data. Raw files on .88: `~/lt2/` (perf data, metrics snapshots, `diag*.tsv`).
 
+## A4 stage 0, tickbench (Dec 25, .88)
+
+`crates/media/examples/tickbench.rs` (`sip-a4`, built with `--cfg tokio_unstable`): fake calls that only tick every 20 ms
+and busy-spin 60 µs per call per tick, no I/O. `default` = two tasks per call on `call::new_ticker()` (today's timer);
+`alt` = the same on tokio's per-worker timer (`enable_alt_timer`); `shards` = 4 × workers tasks, one ticker each, stepping
+their calls. 30 s per run after a 2 s warm-up, 00:20–00:47 IST, production idle. Late = a tick more than 13 ms after its
+slot; CPU and context switches from `/proc`, summed over all threads.
+
+| 16 workers, calls | default: late / cores / ctx sw/s | alt | shards |
+|---:|---|---|---|
+| 1,000 | 0% / 4.02 / 17,961 | 0% / 3.35 / 1,514 | 0% / 3.07 / 827 |
+| 2,000 | 0% / 7.01 / 33,527 | 0% / 6.41 / 2,068 | 0% / 6.05 / 819 |
+| 3,000 | 0% / 10.41 / 50,030 | 0% / 9.50 / 976 | 0% / 9.04 / 819 |
+| 3,500 | 0% / 12.13 / 60,982 | 0% / 11.01 / 1,470 | 0.001% / 10.54 / 820 |
+| 4,000 | 0.006% / 13.86 / 73,382 | 0% / 12.58 / 942 | 0% / 12.04 / 819 |
+| **5,000** | **13.6% / 13.90** / 78,694 | **0% / 15.70** / 481 | 6.3% / 15.02 / 800 |
+| 6,000 | 42.1% / 13.88 / 76,134 | 16.1% / 15.99 / 206 | 14.3% / 16.00 / 21 |
+| 8,000 | 74.5% / 13.78 / 79,347 | 18.8% / 16.00 / 111 | 33.0% / 15.99 / 259 |
+
+- **The cause is confirmed** (the plan's test: a cliff in `default` that `alt` and `shards` don't show at similar CPU).
+  With today's timer the runtime cannot use more than ~13.9 of its 16 workers' cores, and goes late once the load needs
+  more; the per-worker timer runs clean to 15.7 cores and is late only when the CPU is full.
+- Today's timer also costs CPU: 10–30% more cores for the same work than `alt` or `shards` (the most at low load), and
+  12× (1,000 calls) to 50× (3,000) the context switches of `alt`.
+- 8 workers: every mode is CPU-bound from 3,000 calls (the spin alone needs ~9 cores); clean to 2,000 in all three.
+  Over the limit, `default` is much later than the others (70% of ticks against ~18–25% for `alt`), and its cores stop
+  at 7.77 of 8.
+
+## A4 Gate 1: the real engine with `TOKIO_ALT_TIMER` (Dec 25, .88 + .82)
+
+The Dec 24 setup ("Load ladder on .88, Dec 24"): `sip-a4` at `d5d2b29` plus stage 1 (Tasks 1–3), loadgen on
+192.168.26.82, `NO_CALLER_AUDIO_SECONDS=0`, `LOG_LEVEL=warn`, ramp 100/s on 16 workers and 50/s on 8, 60 s calls. Each
+measurement is 60 s inside the held load (after the ramp + 20 s): late ticks and dropped frames from the engine's metrics,
+cores from `process_cpu_seconds_total`, context switches summed over `/proc/<pid>/task/*`, loadgen's agent audio every 5 s.
+A start check confirmed each setting reached the runtime (`runtime.started alt_timer=false` / `true`, `workers=16`). Runs
+interleaved 0/1, 00:54–01:22 IST, production idle. The reader's slow dead-media check (one timer firing per call every
+`MEDIA_DEAD_TIMEOUT_SECONDS`/4, for a writer blocked on a frozen peer) was added after these runs, from the branch review.
+
+| Workers · calls | `TOKIO_ALT_TIMER` | Late ticks | Dropped frames | Agent audio | Engine cores | Context switches/s |
+|---|---:|---:|---:|---|---:|---:|
+| 16 · 3,000 | 0 | 0.46% · 0.41% | 319 · 150 | 0.99–1.00 | 10.49 · 10.51 | 126,878 · 126,181 |
+| 16 · 3,000 | **1** | **0.003% · 0.004%** | **0 · 0** | **1.00** | **9.76 · 9.70** | **18,672 · 18,604** |
+| 16 · 3,500 | 0 | **5.6% · 12.2%** | 32,884 · 70,231 | 0.88–0.96 | 11.15 · 11.07 | 101,027 · 97,514 |
+| 16 · 3,500 | **1** | **0.004% · 0.006%** | **0 · 0** | **1.00** | 11.32 · 11.36 | **16,455 · 17,568** |
+| 8 · 2,000 | 0 | 0.013% · 0.006% | 0 · 0 | 1.00 | 5.74 · 5.84 | 12,968 · 14,988 |
+| 8 · 2,000 | 1 | 0.018% · 0.024% | 0 · 0 | 1.00 | 5.77 · 5.75 | 7,996 · 8,030 |
+
+- **G1 is met: 3,500 calls run clean on 16 workers with `TOKIO_ALT_TIMER=1`**, in both runs, where the default timer is
+  5–12% late, drops 33–70 thousand frames and loses calls (59 "media write failed: broken pipe" in one window: the far end
+  gave up on calls the engine fell behind on).
+- At 3,000 calls the per-worker timer uses ~7% fewer cores and ~85% fewer context switches.
+- On 8 workers at 2,000 calls both timers are clean at the same CPU (the limit there is CPU, as expected); the per-worker
+  timer still halves the context switches.
+- Inside the windows the only other warnings were 2–6 `media.port_busy` per run (a port from the previous run still
+  closing, so the next port was taken).
+- Teardown is not measured: loadgen is killed after the window, so the end of each log is full of hung-up calls.
+
+## A4 stage 2: media shards, first checks (Dec 25, .88 + .82)
+
+`sip-a4` with stage 2 (Tasks 4–11), release build with Rust 1.97.0. These are the plan's checks before Gate 2, not Gate 2
+itself (the ladder at 2,000–4,000 calls with `MEDIA_SHARDS=0` against `auto` is still to run). Production idle throughout.
+
+**Smoke, the real engine** (`MEDIA_SHARDS=auto` = 32 shards on `TOKIO_WORKER_THREADS=8`, default timer, loadgen
+`--concurrent 20 --call-secs 20 --duration 40`): `RESULT: every call was set up and kept its audio.` 47 calls, agent
+audio 1.00, 0 gaps over 60 ms, 0 setup failures, 0 frames dropped, 0 warnings or errors, every send within 13 ms
+(46,162 of 46,162 under `le="13"`), 0 panics. Shard ticks averaged 0.034 ms (88,295 ticks, 3.0 s in all).
+
+**`bench_sip_calls`, 200 calls on loopback against SIPp** (the R&D's echo per call, `BENCH_CALLS=200`, default workers):
+
+| `BENCH_SHARDS` | Calls failed | Engine cores | Core per call | RSS | Late ticks over 5 ms |
+|---:|---:|---:|---:|---:|---:|
+| 0 (writer task per call) | 0 | 0.982 | 0.00491 | 40 MB | 0 of 300,400 |
+| 8 | 0 | **0.736** | **0.00368** | **30 MB** | 50 of 300,425 (0.017%) |
+
+- Through shards the SIP echo costs **25% less CPU** and 10 MB less memory at 200 calls.
+- With shards a "tick" is a call's spacing between two sends, so a shard that wakes over 5 ms late makes all of its calls
+  late together: 50 such sends of 300,425. Gate 2's ladder decides whether that grows with load.
+
+## A4 Gate 2: `MEDIA_SHARDS=0` against `auto` (Dec 25, .88 + .82)
+
+`sip-a4` at `7bc5114`, release build with Rust 1.97.0, `TOKIO_ALT_TIMER=1` (Gate 1's choice) in every run. The Gate 1
+method otherwise: loadgen on .82, 60 s calls, ramp 100/s on 16 workers and 50/s on 8, a 60 s window inside the held load,
+`LOG_LEVEL=warn`, runs interleaved 0/auto, two each, 10:21–10:58 IST, production idle. The start check showed
+`alt_timer=true workers=16` with 0 shards and with 64 (`auto` = 4 × 16). "Gaps" are loadgen's agent-audio gaps over 60 ms
+in the window, as the caller would hear them.
+
+| Workers · calls | `MEDIA_SHARDS` | Engine cores | Late sends (> 13 ms) | Dropped frames | Gaps | Context switches/s |
+|---|---|---:|---:|---:|---:|---:|
+| 8 · 2,000 | 0 | 6.25 · 6.19 | 0.004% · 0.027% | 0 · 0 | 0 · 9 | 9,461 · 7,732 |
+| 8 · 2,000 | auto | **5.66 · 5.67** | 0.043% · 0.010% | 0 · 0 | 0 · 0 | 21,431 · 21,755 |
+| 16 · 3,000 | 0 | 10.79 · 10.67 | 0.019% · 0.011% | 0 · 0 | 0 · 0 | 16,876 · 18,404 |
+| 16 · 3,000 | auto | **8.92 · 8.86** | 0.063% · 0.062% | 0 · 0 | 0 · 0 | 22,214 · 22,560 |
+| 16 · 3,500 | 0 | 12.51 · 12.41 | 0.061% · 0.034% | 0 · 0 | 297 · 187 | 14,111 · 14,082 |
+| 16 · 3,500 | auto | **10.39 · 10.45** | 0.070% · 0.064% | 0 · 0 | **0 · 0** | 20,684 · 20,533 |
+| 16 · 4,000 | 0 | 13.86 · 13.97 | 0.14% · 0.17% | 5 · 64 | 403 · 899 | 10,492 · 9,709 |
+| 16 · 4,000 | auto | **12.11 · 12.14** | 0.22% · 0.26% | 0 · 0 | 34 · 473 | 18,450 · 17,652 |
+
+Agent audio 1.00 in every run. Shard ticks averaged 1.2–1.7 ms; one tick in all eight shard runs went over 20 ms.
+
+- **Shards use 9% fewer cores at 2,000 calls and 13–17% fewer at 3,000–4,000.**
+- **G2 (core per call at 2,000 below 0.00291) is met:** 0.00283 with shards, 0.00311 without.
+- **G1 as the plan wrote it (0 late sends at 3,500) is not met by either setting.** With shards, 3,500 calls had 0 dropped
+  frames and 0 gaps (without: 187–297 gaps), but 0.064–0.070% of sends were over 13 ms late, against 0.034–0.061% without
+  and 0.004–0.006% in Gate 1. A shard that wakes late makes its whole group of calls late together; here it didn't reach the
+  caller as gaps.
+- At 4,000 neither is clean; shards drop no frames and have fewer gaps.
+- Shards switch context more (one wake per shard per tick, 64 shards), though CPU is lower.
+
+**`bench_sip_calls`, 1,000 and 3,000 calls** (loopback against SIPp, default workers = 32, `ulimit -n 200000`: a first
+attempt at the shell's 1,024 failed with "Too many open files"; direct output holds two descriptors per call, the socket and
+its clone for sending, and production's `LimitNOFILE` is 65,535):
+
+| Calls | `BENCH_SHARDS` | Calls failed | Engine cores | Core per call | RSS | Late ticks over 5 ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 0 | 0 | 7.070 | 0.00707 | 147 MB | 0 of 1,501,816 |
+| 1,000 | 64 | 0 | **3.688** | **0.00369** | 104 MB | 28 of 1,501,712 |
+| 3,000 | 0 | 0 | 9.479 | 0.00316 | 373 MB | **1,278,585 of 3,112,903 (41%)** |
+| 3,000 | 64 | 0 | **7.777** | **0.00259** | 254 MB | 288 of 4,505,076 (0.006%) |
+
+- At 1,000 SIP calls shards **halve the CPU**. At 3,000 the writer-task path falls apart: 41% of its sends are late and
+  it sends only 3.1 million of the window's 4.5 million frames, where the shards send them all on time.
+
+**Why the `MEDIA_SHARDS=0` runs cost more than Gate 1's** (6.2 against 5.75 cores at 2,000 on 8 workers):
+
+| Build | Engine cores, 2,000 calls on 8 workers, shards off (runs alternated) |
+|---|---|
+| this commit, Rust 1.100.1 | 6.13 · 6.16 |
+| this commit, Rust 1.97.0 | 6.15 · 6.19 |
+| Gate 1's code (`ac350c3`, stage 1 only), Rust 1.97.0 | 6.10 · 6.09 |
+| this commit, Rust 1.97.0, the same session | 6.16 · 6.11 |
+
+Neither the compiler nor stage 2's code: run back to back at the same hour, Gate 1's code costs the same as this commit
+(within 1%). The 6.2 against 5.75 is the time of day: Gate 1 ran at 1 a.m., these between 10 a.m. and noon, when the VM
+host is busier. So comparisons hold only within one session (shards 0 against auto above were interleaved).
+
+## Why shards showed "0.07% late": the same ruler for both (Dec 25, 15:40–15:49 IST, .88 + .82)
+
+`vaani_pacer_drift_ms` is not the same measurement in the two modes. A writer task (shards off) takes it from its
+ticker's `tick()`, which in tokio 1.54.1 returns the tick's scheduled deadline, not when it fired: it shows only whole
+missed ticks (the Gate 2 data has no shards-off sends between 5 and 13 ms off, only 20 ms jumps). The shard path reads
+the clock at each send, early and late alike. So `vaani_send_spacing_ms` was added: the real time between two sends of
+one call, read by the clock at every send in both modes. Diagnostics added with it: `vaani_shard_wake_late_ms`,
+`vaani_shard_slow_ticks_total` (ticks over 10 ms) and, with `SHARD_PROFILE=1`, where slow ticks' time goes.
+
+3,500 calls on 16 workers, `TOKIO_ALT_TIMER=1`, `SHARD_PROFILE=1`, 60 s windows, interleaved:
+
+| `MEDIA_SHARDS` | Sends 15–25 ms apart | Late, over 33 ms | Very late, over 40 ms | Early, under 7 ms | Cores | Gaps |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 98.85% · 98.80% | 0.114% · 0.124% | 0.033% · 0.024% | 0.040% · 0.052% | 11.95 · 11.96 | 26 · 0 |
+| auto | 98.65% · 98.89% | **0.078% · 0.040%** | **0.007% · 0.005%** | 0.051% · 0.028% | **10.23 · 10.24** | **0 · 0** |
+
+- **On the same ruler shards are less late than the writer tasks**: about 2× fewer sends over 33 ms and 4× fewer over
+  40 ms. The "0.07% against 0.005%" of Gate 1/2 compared a clock reading with a schedule reading.
+- Where the shards' remaining lateness comes from:
+  - **Late wakes** (the runtime busy with other tasks): of 192,000 shard ticks a minute, 436 and 268 began over 10 ms
+    late and 104 and 46 over 15 ms. A late wake delays all ~55 calls of that shard; this is the larger share.
+  - **Slow ticks**: 136 and 120 a minute took over 10 ms (none over 20). 86% and 94% of their time was in `play` (the
+    agent's frame work, the recording and the send); single call steps over 5 ms were 261 and 208 in `play`, against
+    4–23 in each of the other parts.
+- Writer tasks wake late for the same reason (the same busy runtime), which is their 0.11–0.12%.
+
+## 5,000 calls: 24 and 32 workers (Dec 25, 16:41–16:54 IST, .88 + .82)
+
+`sip-a4` at `04ad2ad`, `TOKIO_ALT_TIMER=1`, ramp 100/s, 60 s calls, the Gate 2 method, plus the fake-caller box's CPU over
+the same window. `MEDIA_SHARDS=auto` is 96 shards on 24 workers and 128 on 32.
+
+| Workers | `MEDIA_SHARDS` | Calls up | Engine cores | Dropped frames | Sends late > 33 ms | Loadgen box CPU | Loadgen gaps · audio |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 24 | auto | 4,990 · 4,994 | 14.62 · 14.50 | 0 · 0 | 0.24% · 0.26% | **91% · 92%** | 8,408 · 8,912 · 1.22–1.32 |
+| 32 | auto | 4,994 · 4,994 | 14.67 · 14.68 | 0 · 0 | 0.21% · 0.23% | **91% · 92%** | 9,976 · 10,107 · 1.23–1.35 |
+| 24 | 0 | 4,993 | 17.04 | 2,536 | 0.35% | **91%** | 10,532 · 1.19–1.28 |
+
+- **This run is limited by the load generator, not the engine.** loadgen on .82 (8 vCPU) was at 91–92% CPU in every run:
+  its own 20 ms clocks fell behind ("agent audio" 1.2–1.35, where 1.00 is on time), so its gap counts measure .82 as
+  much as the engine. They are the same with shards on or off, on 24 or 32 workers, which points at .82.
+- **What the engine side shows:** 5,000 calls take **14.6 cores with shards** (0.0029 core per call, 46% of .88's 32
+  cores) against 17.0 without (−14%); **0 dropped frames with shards**, 2,536 without; late sends 0.21–0.26% against
+  0.35%. 24 and 32 workers measure the same: workers are not the limit at 5,000.
+- Shard wakes over 15 ms late rose to ~700 a minute (from ~100 at 3,500), and loadgen saw 5–6 setup failures and engine
+  hangups per run. With the load box saturated, part of this may be audio arriving in clumps from .82; it can't be
+  separated in this setup.
+- **To confirm 5,000 for callers** the fake callers need more CPU: .82 at 16 vCPU, or a bigger load box. loadgen can't
+  split its fake Asterisk across machines.
+
+## 4,000 calls: 24 and 16 workers (Dec 25, 17:16–17:26 IST, .88 + .82)
+
+As the 5,000-call runs above, at 4,000 calls, where the fake-caller box stays below saturation.
+
+| Workers | `MEDIA_SHARDS` | Calls up | Engine cores | Dropped | Sends late > 33 ms (> 40 ms) | Gaps | Setup failures | Loadgen box CPU |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 24 | auto | 3,997 · 3,999 | **11.90 · 11.91** | 0 · 0 | **0.037% · 0.054%** (0.005% · 0.014%) | **0 · 217** | 0 · 0 | 75% · 79% |
+| 24 | 0 | 3,998 | 14.40 | 1 | 0.121% (0.019%) | 364 | 0 | 82% |
+| 16 | auto | 3,999 | 11.59 | 0 | 0.091% (0.018%) | 128 | 0 | 77% |
+
+- **4,000 calls run well with shards on 24 workers**: every call set up, agent audio 1.00, no dropped frames, 0 and 217
+  gaps over 60 ms (about 0.05 per call-minute at worst), 11.9 cores (37% of .88).
+- Against shards off on the same 24 workers: **17% fewer cores**, 2–3× fewer late sends, fewer gaps.
+- 24 workers beat 16 on late sends (0.04–0.05% against 0.09%) for 0.3 more cores.
+- The load box was at 75–82%, under saturation this time, though its own load may still add some of the gaps.
+
+## Real SIP calls with shards (Dec 25, 20:18–20:24 IST, via voice_agent_230)
+
+The `sip-a4` build at `04ad2ad` as a test engine on .88 (production untouched), the settings of the Dec 23 calls
+(`VAD_MIN_DBFS=-45`, org 7, workflow 27, `OUTBOUND_TEST_CALL` to the owner's mobile through voice_agent_230), plus
+`TOKIO_WORKER_THREADS=8`, `TOKIO_ALT_TIMER=1`, `MEDIA_SHARDS=auto` (32 shards).
+
+| Run | Call | Length | Turns (caller · agent) | Barge-ins | Ending | Agent sends 15–25 ms apart | Caller RTP |
+|---:|---|---:|---|---|---|---|---|
+| 37924 | quiet room, two deliberate interruptions | 49 s | 4 · 4 | 2 confirmed, 0 false | the agent finished the survey and hung up (`user_qualified`) | **2,470 of 2,470** | 2,478 packets, 0 gaps |
+| 37925 | a TV on in the background | 40 s | 6 · 6 | 4 confirmed, 1 false (resumed) | the owner hung up (`user_hangup`) | **2,018 of 2,018** | 966 packets (silence suppression), 0 gaps |
+
+- **Shards on a real call: every agent frame went out on time** (none early or late), no slow shard ticks, no dropped
+  frames, no panics; recordings uploaded and runs completed in Dograh. The owner heard clear audio, and the deliberate
+  interruptions worked.
+- **The TV interrupted the agent four times**, a barge-in matter, not a shard one: the STT transcribed TV dialogue as the
+  caller ("जब की शादी की रस्म शुरू होने से पहले…", "अगले दिन सुबह तक") and the agent answered it. The TV's speech measured
+  −28 to −41 dBFS against the owner's −10 to −13 dBFS in call 37924: 15–30 dB quieter, but above the −45 dBFS floor.
+  Next (owner's word): a loudness rule relative to the caller's own speech level, tried in the VAD lab first.
+- On the second interruption of call 37924 the reply stayed paused 3.3 s before it was cut, waiting for the STT's
+  transcript (unchanged logic, not shards).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 description = "The per-call agent: STT -> LLM -> TTS state machine, barge-in, VAD, workflow, call log, recording."
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = { workspace = true }
 bytes = { workspace = true }

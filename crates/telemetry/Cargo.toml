@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 description = "OTLP logs and traces: a span per call, keyed by call_id."
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = { workspace = true }
 opentelemetry = { workspace = true }

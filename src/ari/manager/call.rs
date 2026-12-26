@@ -108,7 +108,8 @@ impl Manager {
         if let Some(out) = &call.out {
             out.agent_started(); // from here its Dograh run is completed by the agent's own record
         }
-        let media = media_call::spawn(id.clone(), stream, self.cfg.media_dead_timeout, call.media_cancel.child_token());
+        let media =
+            media_call::spawn(id.clone(), stream, self.cfg.media_dead_timeout, call.media_cancel.child_token(), self.runner.direct_media());
         tracing::info!(call_id = %id, component = "media", event = "media.started", "audiosocket connected, media plane running");
         let stats = media.stats.clone();
 
@@ -131,7 +132,7 @@ impl Manager {
         };
         let (agent_cfg, io) = prepared.into_agent(&self.cfg, &id, media, hangup, Some(transfer));
         let started = std::time::Instant::now();
-        let (summary, finisher) = handler::run(agent_cfg, io, call.media_cancel.clone()).await;
+        let (summary, finisher) = self.runner.run(agent_cfg, io, call.media_cancel.clone()).await;
         let duration = started.elapsed();
         if let Some(out) = &call.out {
             out.agent_done(summary.end_reason);
