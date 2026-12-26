@@ -38,15 +38,25 @@ impl Agent {
         let now = Instant::now();
         if !detected {
             self.speech_run_start = None;
+            self.talker_blocked_run = false;
         } else if self.speech_run_start.is_none() {
             self.speech_run_start = Some(now);
         }
 
         let run = self.speech_run_start.map(|s| now - s).unwrap_or_default();
-        if detected && run >= self.cfg.barge_in_min_speech && now - self.speaking_since >= self.cfg.barge_in_guard && self.interruptible() {
-            // The talker gate's verdict on this speech run (from just before the VAD's votes began).
+        let would_pause =
+            detected && run >= self.cfg.barge_in_min_speech && now - self.speaking_since >= self.cfg.barge_in_guard && self.interruptible();
+        // The talker gate's level for this speech run: its last 400 ms (from just before the VAD's votes began), so a
+        // caller who starts talking over a blocked TV is heard as soon as their voice dominates.
+        let talker_level = if would_pause && self.cfg.talker_gate.is_some() {
             let run_from = self.speech_run_start.map(|s| s.checked_sub(PAUSE_LEAD).unwrap_or(s)).unwrap_or(now);
-            let talker_level = self.cfg.talker_gate.and_then(|_| self.talker.level(run_from, now));
+            self.talker.level(run_from.max(now.checked_sub(PAUSE_SPAN).unwrap_or(now)), now)
+        } else {
+            None
+        };
+        if would_pause && self.talker_blocks_pause(talker_level) {
+            // Background (TV, people nearby): no pause, the reply plays on.
+        } else if would_pause {
             let talker = self.talker_verdict("pause", talker_level);
             // Pause, don't cut: whether this is the caller or noise isn't known yet.
             self.paused = true;

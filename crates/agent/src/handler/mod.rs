@@ -87,6 +87,8 @@ const MAX_UTTERANCE_AGE: Duration = Duration::from_secs(60);
 const UTTERANCE_LEAD: Duration = Duration::from_millis(300);
 /// A barge-in's level is measured from this long before its speech run began (the VAD's votes lag the voice).
 const PAUSE_LEAD: Duration = Duration::from_millis(200);
+/// The talker gate judges a speech run over the agent on its most recent this-long.
+const PAUSE_SPAN: Duration = Duration::from_millis(400);
 
 /// Dograh's caller-silence instructions, added as user messages exactly as it does.
 const IDLE_FIRST: &str =
@@ -355,6 +357,8 @@ struct Agent {
     held: Vec<Held>,
     /// This caller's frame levels and learned speech level (fed only when the talker gate is set).
     talker: crate::talker::Talker,
+    /// The current speech run over the agent was judged background (logged once per run).
+    talker_blocked_run: bool,
 
     // caller timing
     caller_speaking: bool,
@@ -659,6 +663,7 @@ impl Agent {
             replay_idx: 0,
             held: vec![],
             talker: crate::talker::Talker::new(),
+            talker_blocked_run: false,
             caller_speaking: false,
             utt_start: None,
             speech_end_at: None,

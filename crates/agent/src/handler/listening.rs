@@ -153,6 +153,18 @@ impl Agent {
             // yet. No new turns: on Dec 2 one such call went on for 14 more replies after its goodbye.
             return ignore(self, "hung_up");
         }
+        if over_agent
+            && matches!(talker, Some(crate::talker::Verdict::Block { .. }))
+            && self.cfg.talker_gate.is_some_and(|g| g.mode == crate::talker::GateMode::On)
+        {
+            // Background (a TV, people nearby) said over the agent: neither an interruption, nor held, nor answered.
+            // While listening the gate only logs (a quiet caller's real turn must not be lost).
+            ignore(self, "background_voice");
+            if self.paused && !self.closing {
+                self.resume_reply("background voice");
+            }
+            return;
+        }
         if self.caller_cannot_hear(&text) {
             return;
         }
