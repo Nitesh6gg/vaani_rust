@@ -391,20 +391,27 @@ fn with_sender(stream: TcpStream) -> std::io::Result<(TcpStream, std::net::TcpSt
 /// when the socket takes only part of it, the rest is flushed at once by a task (Asterisk allows 5 ms between a frame's
 /// header and payload), later frames are dropped until it is done, and a flush that takes longer than 20 ms closes the
 /// media: the framed stream can no longer be trusted.
-struct SocketSink {
+///
+/// `W` is the non-blocking socket and `A` the flush's async writer: in a call, a std clone of the connection and its tokio
+/// write half; in tests, a scripted socket that takes part of a frame on purpose (some kernels never split a 643-byte write).
+struct SocketSink<W, A> {
     call_id: String,
-    socket: std::net::TcpStream,
-    /// The flush's async write half (the same connection).
-    wr: Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    socket: W,
+    /// The flush's async writer (the same connection).
+    wr: Arc<tokio::sync::Mutex<A>>,
     flushing: Arc<AtomicBool>,
     closed: CancellationToken,
     scratch: [u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
     stats: Arc<MediaStats>,
 }
 
-impl FrameSink for SocketSink {
+impl<W, A> FrameSink for SocketSink<W, A>
+where
+    W: std::io::Write + Send,
+    A: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     fn send(&mut self, frame: &Frame) -> SinkResult {
-        use std::io::{ErrorKind, Write};
+        use std::io::ErrorKind;
         if self.flushing.load(Acquire) {
             return SinkResult::Dropped;
         }
@@ -704,11 +711,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_partial_write_completes_whole_before_any_later_frame() {
-        // Review Focus 4: a peer that is slow but alive. It reads in small bites, slower than we send, so the buffers stay
-        // full and writes go out partly; each partial frame must be finished before any later frame, and the call lives.
+    async fn frames_on_a_real_socket_arrive_whole_and_in_order() {
+        // A real connection to a slow peer (it reads in small bites, slower than we send): whatever the kernel does with
+        // the writes, the peer reads only whole frames, in order, and the call lives. The partial-write cases themselves are
+        // tested with a scripted socket below, since some kernels never split a 643-byte write.
         let (mut io, mut peer, cancel) = direct_pair_small_buffers().await;
-        let partial_before = metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed);
         let reader = tokio::spawn(async move {
             let mut wire = Vec::new();
             let mut bite = [0u8; 1000];
@@ -721,49 +728,162 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         });
-        // At least 200 frames, and on until this call has made partial writes (how the kernel splits space varies by run).
-        for i in 0..3000u16 {
+        for i in 0..200u16 {
             let mut f = [0u8; FRAME_SIZE];
             f[..2].copy_from_slice(&i.to_be_bytes());
             io.emit(Some(f));
             tokio::time::sleep(Duration::from_millis(1)).await;
-            if i >= 200 && io.stats.partial_writes.load(Relaxed) >= 3 {
-                break;
-            }
         }
         let wire = reader.await.unwrap();
         assert!(!io.closed.is_cancelled(), "a slow but alive peer must not lose the call");
-        assert!(!wire.is_empty() && wire.len() % 643 == 0, "{} bytes is not whole frames", wire.len());
-        let mut last = None;
-        for frame in wire.chunks_exact(643) {
-            assert_eq!(&frame[..3], &[0x12, 0x02, 0x80], "a frame header where one should start");
-            let i = u16::from_be_bytes([frame[3], frame[4]]);
-            assert!(last.is_none_or(|l| i > l), "frame {i} after {last:?}: out of order or torn");
-            last = Some(i);
-        }
-        assert!(io.stats.partial_writes.load(Relaxed) >= 3, "the test never made partial writes");
-        assert!(metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed) > partial_before, "vaani_audiosocket_partial_writes_total");
+        assert_whole_frames_in_order(&wire);
         cancel.cancel();
     }
 
-    #[tokio::test]
-    async fn a_peer_that_never_reads_closes_the_media_after_the_flush_stalls() {
-        let (mut io, _peer, cancel) = direct_pair_small_buffers().await;
-        let partial_before = metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed);
-        let t = std::time::Instant::now();
-        let mut last_accepted = t;
-        while !io.closed.is_cancelled() && t.elapsed() < Duration::from_secs(3) {
-            if io.emit(Some([3u8; FRAME_SIZE])) {
-                last_accepted = std::time::Instant::now();
+    /// The bytes parse into whole AudioSocket frames whose first two payload bytes (the frame's index) only go up.
+    fn assert_whole_frames_in_order(wire: &[u8]) -> Vec<u16> {
+        assert!(!wire.is_empty() && wire.len().is_multiple_of(643), "{} bytes is not whole frames", wire.len());
+        let mut seen: Vec<u16> = Vec::new();
+        for frame in wire.chunks_exact(643) {
+            assert_eq!(&frame[..3], &[0x12, 0x02, 0x80], "a frame header where one should start");
+            let i = u16::from_be_bytes([frame[3], frame[4]]);
+            assert!(seen.last().is_none_or(|l| i > *l), "frame {i} after {seen:?}: out of order or torn");
+            seen.push(i);
+        }
+        seen
+    }
+
+    /// What the scripted socket does with each write, in order; once the script runs out it takes every byte.
+    enum Step {
+        Take(usize),
+        WouldBlock,
+        Fail,
+    }
+
+    /// The sink's non-blocking socket, scripted: everything it accepts goes on `wire`.
+    struct ScriptedSocket {
+        wire: Arc<std::sync::Mutex<Vec<u8>>>,
+        script: std::collections::VecDeque<Step>,
+    }
+
+    impl std::io::Write for ScriptedSocket {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = match self.script.pop_front() {
+                Some(Step::Take(n)) => n.min(buf.len()),
+                Some(Step::WouldBlock) => return Err(std::io::ErrorKind::WouldBlock.into()),
+                Some(Step::Fail) => return Err(std::io::ErrorKind::BrokenPipe.into()),
+                None => buf.len(),
+            };
+            self.wire.lock().unwrap().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The flush's writer on the same `wire`; `stall` never completes (a peer that stopped reading).
+    struct FlushWire {
+        wire: Arc<std::sync::Mutex<Vec<u8>>>,
+        stall: bool,
+    }
+
+    impl tokio::io::AsyncWrite for FlushWire {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.stall {
+                return std::task::Poll::Pending;
             }
+            self.wire.lock().unwrap().extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A direct-output `MediaIo` whose AudioSocket sink writes to the scripted socket and flushes to `FlushWire`.
+    fn scripted_io(script: Vec<Step>, stall: bool) -> (MediaIo, Arc<std::sync::Mutex<Vec<u8>>>) {
+        let wire = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (closed, stats) = (CancellationToken::new(), Arc::new(MediaStats::default()));
+        let sink = SocketSink {
+            call_id: "t".into(),
+            socket: ScriptedSocket { wire: wire.clone(), script: script.into() },
+            wr: Arc::new(tokio::sync::Mutex::new(FlushWire { wire: wire.clone(), stall })),
+            flushing: Arc::new(AtomicBool::new(false)),
+            closed: closed.clone(),
+            stats: stats.clone(),
+            scratch: [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
+        };
+        let (_tx, rx) = mpsc::channel(1);
+        (MediaIo::new(rx, Output::Direct(Box::new(sink)), closed, stats, Duration::ZERO), wire)
+    }
+
+    fn indexed(i: u16) -> Frame {
+        let mut f = [0u8; FRAME_SIZE];
+        f[..2].copy_from_slice(&i.to_be_bytes());
+        f
+    }
+
+    #[tokio::test]
+    async fn a_partial_write_is_finished_before_any_later_frame() {
+        // Review Focus 4: frame 1 goes out only 100 bytes; its rest must follow at once and before anything else, frame 2
+        // (sent while the rest is on its way) is dropped, and frame 3 goes out whole after it. The call lives.
+        let (mut io, wire) = scripted_io(vec![Step::Take(643), Step::Take(100)], false);
+        let partial_before = metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed);
+        assert!(io.emit(Some(indexed(0))));
+        assert!(io.emit(Some(indexed(1))), "a partly written frame counts as sent: its rest is on its way");
+        assert!(!io.emit(Some(indexed(2))), "nothing is written while the rest of a frame is on its way");
+        let t = std::time::Instant::now();
+        while wire.lock().unwrap().len() < 2 * 643 {
+            assert!(t.elapsed() < Duration::from_secs(1), "the rest of frame 1 never went out");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        assert!(io.closed.is_cancelled(), "a stalled partial frame must close the media");
-        assert_eq!(io.stats.partial_writes.load(Relaxed), 1, "after the partial frame nothing more is written");
-        assert!(metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed) > partial_before);
-        let after = last_accepted.elapsed();
-        assert!(after <= Duration::from_millis(120), "closed {after:?} after the last (partial) frame: the flush waits 20 ms");
-        cancel.cancel();
+        tokio::task::yield_now().await; // let the flush task clear its flag after its write
+        let t = std::time::Instant::now();
+        while !io.emit(Some(indexed(3))) {
+            assert!(t.elapsed() < Duration::from_secs(1), "frames stayed held after the flush finished");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let seen = assert_whole_frames_in_order(&wire.lock().unwrap());
+        assert_eq!(seen, [0, 1, 3]);
+        assert_eq!(io.stats.partial_writes.load(Relaxed), 1);
+        assert!(metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed) > partial_before, "vaani_audiosocket_partial_writes_total");
+        assert!(!io.closed.is_cancelled(), "a slow but alive peer must not lose the call");
+    }
+
+    #[tokio::test]
+    async fn a_flush_that_stalls_closes_the_media_after_20_ms() {
+        // The peer stopped reading mid-frame: the rest never goes out, so the framed stream can't be trusted any more.
+        let (mut io, wire) = scripted_io(vec![Step::Take(100)], true);
+        assert!(io.emit(Some(indexed(0))));
+        let t = std::time::Instant::now();
+        while !io.closed.is_cancelled() {
+            assert!(t.elapsed() < Duration::from_millis(500), "a stalled flush must close the media");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let after = t.elapsed();
+        assert!(after >= Duration::from_millis(15) && after <= Duration::from_millis(150), "closed {after:?} after the partial write");
+        assert!(!io.emit(Some(indexed(1))), "nothing more is written");
+        assert_eq!(wire.lock().unwrap().len(), 100, "only the first 100 bytes ever went out");
+    }
+
+    #[tokio::test]
+    async fn a_full_socket_drops_the_frame_and_a_write_error_closes_the_media() {
+        let (mut io, wire) = scripted_io(vec![Step::WouldBlock, Step::Fail], false);
+        let dropped_before = metrics::MEDIA_QUEUE_DROPPED.load(Relaxed);
+        assert!(!io.emit(Some(indexed(0))));
+        assert!(!io.closed.is_cancelled(), "a full socket loses this 20 ms, not the call");
+        assert!(metrics::MEDIA_QUEUE_DROPPED.load(Relaxed) > dropped_before);
+        assert!(!io.emit(Some(indexed(1))));
+        assert!(io.closed.is_cancelled(), "a write error closes the media");
+        assert!(wire.lock().unwrap().is_empty());
     }
 
     #[test]
