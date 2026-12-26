@@ -1359,3 +1359,20 @@ async fn speak_utterance(r: &Rig, a: i16, n: usize) {
     speak(r, a, n).await;
     r.stt_tx.send(r#"{"type":"events","data":{"signal_type":"END_SPEECH"}}"#.into()).unwrap();
 }
+
+#[tokio::test]
+async fn a_tv_line_over_the_end_of_a_reply_is_not_answered_when_its_transcript_comes_after() {
+    // Sarvam's transcript lands ~0.7 s after the speech: a TV line that starts in the reply's last second arrives while
+    // the agent is already listening. It began over the agent, so it is judged like one.
+    let mut r = learned_rig(super::talker::GateMode::On).await; // ~0.5 s into a 3 s reply
+    tokio::time::sleep(Duration::from_millis(1900)).await;
+    speak_utterance(&r, 1500, 15).await; // starts ~0.6 s before the reply ends
+    assert!(wait_for_pause(&mut r, Duration::from_millis(150), Duration::from_secs(3)).await, "the reply has ended");
+    let asked = r.llm_reqs.lock().unwrap().len();
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"अगले दिन सुबह तक"}}"#.into()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.llm_reqs.lock().unwrap().len(), asked, "a TV line that began over the agent is not answered");
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert!(s.talker_ref_db.is_some_and(|d| d > -15.0), "nor learned as the caller's level: {:?}", s.talker_ref_db);
+}

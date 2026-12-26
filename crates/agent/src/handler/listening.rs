@@ -136,9 +136,11 @@ impl Agent {
 
     fn on_final_transcript(&mut self, text: String, request_id: String) {
         let speech_end = self.speech_end_at.take();
-        // Said over the agent (speaking, preparing, or paused by it): it may be someone else, so it never teaches the
-        // caller's level.
-        let over_agent = self.paused || matches!(self.state, State::Speaking | State::Thinking);
+        // Said over the agent (speaking, preparing, or paused by it), or begun before it went quiet (the transcript lands
+        // ~0.7 s after the speech, often once the reply has ended): it may be someone else, so it never teaches the
+        // caller's level, and the talker gate judges it as speech over the agent.
+        let began_over_agent = self.utterance_start().is_some_and(|s| s < self.agent_quiet_since);
+        let over_agent = self.paused || matches!(self.state, State::Speaking | State::Thinking) || began_over_agent;
         let level = self.cfg.talker_gate.and_then(|_| self.utterance_level(speech_end));
         let talker = self.talker_verdict(if over_agent { "transcript" } else { "listening" }, level);
         tracing::info!(call_id = %self.id, event = "stt.transcript", request_id = %request_id, text = %text,
