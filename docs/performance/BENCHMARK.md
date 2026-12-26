@@ -940,6 +940,108 @@ The `sip-a4` build at `04ad2ad` as a test engine on .88 (production untouched), 
 - On the second interruption of call 37924 the reply stayed paused 3.3 s before it was cut, waiting for the STT's
   transcript (unchanged logic, not shards).
 
+## A4: where the CPU goes, shards off against on (Dec 26, 16:15–16:33 IST, .88 + .82)
+
+The Dec 24 profile ("Where the CPU goes" above) taken again on `neon` at `bef09c6`, with `MEDIA_SHARDS=0` against
+`auto`, to see which parts of the CPU the shards removed. Build: release with frame pointers and line tables,
+`RUSTFLAGS="--cfg tokio_unstable -C force-frame-pointers=yes"`. Setup as Gate 2: engine as a second process on .88,
+loadgen on .82, 60 s calls, ramp 50/s on 8 workers and 100/s on 16, `TOKIO_ALT_TIMER=1` in every run, `LOG_LEVEL=warn`,
+OTLP off, `LOAD_SHED_CPU_PERCENT=0`, `NO_CALLER_AUDIO_SECONDS=0`, `STT_SPEECH_ONLY` and `SHARD_PROFILE` unset. Eight
+runs, interleaved; production had no live calls before each. Start check: `runtime.started alt_timer=true` with the
+right `workers=`, and 32 / 64 `shard.started` lines with `auto`.
+
+**Run in the daytime (Saturday afternoon), not at night**: absolute cores read ~7% above a night run (Dec 25), and the
+off and on runs share that, so the off-against-on difference stands. Measured after ramp + 20 s and inside the held
+load: `perf stat` 30 s (8 w) / 20 s (16 w), then on runs 1, 2, 5, 6 `perf record -g -F 299 -e cpu-clock` 60 s / 30 s.
+
+**Run check passed**: the `auto` profiles have `shard_loop` in 30% of their stacks; samples under a 20 ms
+`tokio::time::Interval` fell from 5,708 to 1,251 at 2,000 calls. With shards off they came from the writer task (2,300),
+the agent's per-call loop (2,206) and the read loop's dead-media check (1,202); with shards on, only the dead-media
+check (1,183) and the shards' own 32 ticks (68) are left.
+
+### Share of engine CPU (each sample charged to the frame nearest the leaf that matches a part, Dec 24's rules)
+
+| Part | 8 w · 2,000 · off | 8 w · 2,000 · on | 16 w · 3,500 · off | 16 w · 3,500 · on |
+|---|---:|---:|---:|---:|
+| kernel: network | 14.2% | 15.4% | 15.0% | 16.6% |
+| STT client | 13.9% | 15.7% | 13.2% | 15.6% |
+| tokio wake-ups and sync | 13.7% | 11.7% | 14.6% | 11.6% |
+| earshot VAD | 8.8% | 9.8% | 8.3% | 9.3% |
+| kernel: other | 7.6% | 8.4% | 7.5% | 8.0% |
+| AudioSocket media | 6.8% | 6.5% | 6.6% | 6.7% |
+| libc, allocation, other | 6.5% | 6.1% | 6.2% | 5.8% |
+| **tokio timers** | **6.1%** | **1.3%** | **6.1%** | **1.4%** |
+| stepping (`Stepper`, `shard_loop`) | 5.2% | 6.2% | 4.9% | 6.1% |
+| kernel: memory | 4.3% | 4.5% | 3.8% | 4.2% |
+| kernel: wake and park | 3.8% | 5.5% | 4.2% | 5.1% |
+| WebSocket / TLS / JSON | 3.2% | 3.6% | 3.2% | 3.5% |
+| ARI, call setup, DB | 2.3% | 1.9% | 2.7% | 2.6% |
+| tokio I/O driver | 1.9% | 1.7% | 1.9% | 1.7% |
+| agent logic | 0.7% | 0.6% | 0.7% | 0.6% |
+| recording / upload, TTS, LLM | 1.1% | 1.2% | 1.1% | 1.1% |
+| **Runtime overhead** (tokio wake-ups, timers, I/O driver, kernel wake and park) | **25.5%** | **20.2%** | **26.8%** | **19.8%** |
+| Engine cores (`perf stat`) | 6.46 | 5.84 | 12.77 | 10.72 |
+
+"Stepping" is the agent's per-tick code (`Stepper`), which both modes run, plus `shard_loop`; Dec 24 counted
+`Stepper` under "agent logic" (5.7% then; 0.7% + 5.2% here with shards off).
+
+### Per call, in thousandths of a core
+
+| Part | 2,000 off | 2,000 on | change | 3,500 off | 3,500 on | change |
+|---|---:|---:|---:|---:|---:|---:|
+| tokio timers | 0.197 | 0.038 | **−0.159** | 0.223 | 0.043 | **−0.180** |
+| tokio wake-ups and sync | 0.443 | 0.341 | **−0.102** | 0.533 | 0.355 | **−0.178** |
+| libc, allocation, other | 0.210 | 0.178 | −0.032 | 0.226 | 0.178 | −0.048 |
+| AudioSocket media | 0.220 | 0.190 | −0.030 | 0.241 | 0.205 | −0.036 |
+| ARI, call setup, DB | 0.074 | 0.055 | −0.019 | 0.098 | 0.080 | −0.018 |
+| tokio I/O driver | 0.061 | 0.050 | −0.011 | 0.069 | 0.052 | −0.017 |
+| kernel: network | 0.459 | 0.449 | −0.010 | 0.547 | 0.509 | −0.038 |
+| kernel: other | 0.246 | 0.245 | −0.001 | 0.274 | 0.245 | −0.029 |
+| earshot VAD | 0.284 | 0.286 | +0.002 | 0.303 | 0.285 | −0.018 |
+| STT client | 0.449 | 0.458 | +0.009 | 0.482 | 0.478 | −0.004 |
+| stepping | 0.168 | 0.181 | +0.013 | 0.179 | 0.187 | +0.008 |
+| kernel: wake and park | 0.123 | 0.160 | **+0.037** | 0.153 | 0.156 | +0.003 |
+| everything else | 0.298 | 0.287 | −0.011 | 0.320 | 0.290 | −0.030 |
+| **Runtime overhead** | 0.824 | 0.589 | **−0.235** | 0.978 | 0.607 | **−0.371** |
+| **All** | **3.232** | **2.918** | **−0.314 (−9.7%)** | **3.648** | **3.063** | **−0.585 (−16.0%)** |
+
+### All eight runs
+
+| Run | Load | `MEDIA_SHARDS` | Engine cores | Context switches/s | Dropped | Sends late > 33 ms (> 40 ms) | Gaps | RSS · threads | Loadgen box |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 8 w · 2,000 | 0 | 6.46 | 6,445 | 0 | 0.086% (0.024%) | 0 | 4.7 GB · 9 | 43% |
+| 2 | 8 w · 2,000 | auto | 5.84 | 21,355 | 0 | 0.035% (0.006%) | 0 | 4.6 GB · 9 | 38% |
+| 3 | 8 w · 2,000 | 0 | 6.51 | 7,598 | 0 | 0.236% (0.108%) | 45 | 3.1 GB · 9 | 40% |
+| 4 | 8 w · 2,000 | auto | 5.84 | 20,900 | 0 | 0.024% (0.004%) | 0 | 3.0 GB · 9 | 49% |
+| 5 | 16 w · 3,500 | 0 | 12.77 | 13,797 | 0 | 0.208% (0.053%) | 158 | 6.8 GB · 17 | 75% |
+| 6 | 16 w · 3,500 | auto | 10.72 | 21,197 | 0 | 0.077% (0.016%) | 435 | 6.7 GB · 17 | 71% |
+| 7 | 16 w · 3,500 | 0 | 12.74 | 13,744 | 177 | 0.075% (0.031%) | 0 | 5.7 GB · 17 | 76% |
+| 8 | 16 w · 3,500 | auto | 10.82 | 21,558 | 0 | 0.082% (0.023%) | 0 | 5.6 GB · 17 | 72% |
+
+- Cores and context switches from `perf stat`; late sends from `vaani_send_spacing_ms` over the whole measured window
+  (runs 1, 2, 5, 6 include `perf record`); gaps over 60 ms from loadgen over the window's last ~55 s. Agent audio 1.00
+  in every run.
+- Shards: wakes more than 10 ms late about 90–100 a minute at 2,000 calls (0.09–0.10% of wakes) and 440–470 a minute at
+  3,500 (0.22–0.24%), as on Dec 25; shard ticks 1.6 ms (2,000) and 1.5 ms (3,500) on average.
+- Run 6's 435 gaps came with `perf record` running; its repeat without it (run 8) had 0.
+
+### What moved
+
+- **Tokio timers are gone** (6.1% → 1.3–1.4%): the per-call writer and agent ticks are replaced by one tick per shard.
+  With the **wake-ups** they account for nearly all the saving: 0.26 of the 0.31 thousandths at 2,000 calls, 0.36 of
+  0.59 at 3,500. Runtime overhead fell from 25.5% to 20.2% (Dec 24, before A4: 28.5%).
+- **Real work stayed the same**: STT, VAD and kernel network per call within ±0.01 at 2,000 calls; their shares rose
+  only because the total fell. At 3,500 they fell slightly, with less contention.
+- **Context switches tripled** (6–8 k/s → 21 k/s at 2,000; one wake per shard every 20 ms) and **did show up** in
+  kernel wake and park: +0.037 thousandths per call at 2,000 calls (+30% of that part), next to nothing at 3,500. That
+  costs back about a seventh of what the timers and wake-ups saved at 2,000 calls.
+- Shard stepping itself costs about 0.01 per call more than the per-call loops' stepping.
+- Left over: the read loop's dead-media check still runs its own `Interval` per call with shards on (1.1% of samples),
+  although the shard runs the same check (`MediaIo::check_dead`). A candidate to drop in shard mode; not measured.
+
+Raw files on .88: `~/lt2/*a4p*` (`perf_*.data`, `stk_*.txt` perf script, `cls_*.txt` parts, `pstat_*.txt`,
+`m0_`/`m1_` metrics snapshots); scripts `~/classify_a4.py`, `~/a4table.py`; engine logs `~/lt3/en_a4p*.log`.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
