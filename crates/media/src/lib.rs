@@ -6,6 +6,7 @@ use vaani_metrics as metrics;
 
 pub mod audiosocket;
 pub mod call;
+pub mod conntrack;
 pub mod ports;
 
 use std::time::Duration;

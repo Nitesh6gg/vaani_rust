@@ -284,6 +284,7 @@ pub fn new_ticker() -> time::Interval {
 /// which also runs the dead check (`MediaIo::check_dead`).
 pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: CancellationToken, direct: bool) -> MediaIo {
     let _ = stream.set_nodelay(true);
+    super::conntrack::check_first(&call_id, &stream);
     let (in_tx, in_rx) = mpsc::channel::<Frame>(INBOUND_QUEUE);
     let closed = CancellationToken::new();
     let stats = Arc::new(MediaStats::default());

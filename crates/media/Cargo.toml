@@ -8,6 +8,7 @@ description = "The media plane: 640-byte frames, AudioSocket, per-call reader/wr
 workspace = true
 
 [dependencies]
+libc = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

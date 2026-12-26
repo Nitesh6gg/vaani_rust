@@ -11,7 +11,8 @@ A Cargo workspace. `crates/` holds the libraries, in one-way layers: `metrics`, 
 The crate roots alias their neighbours (`use vaani_media as media;`), so paths read `crate::media::Frame` everywhere.
 - `src/ari/` — events WebSocket + REST (`mod.rs`; its REST client has a 30 s TCP keepalive, its events WebSocket a 30 s ping), per-call lifecycle (`manager/`: `mod.rs` the
   event dispatcher and shutdown, `answer.rs` ringing → answered, `call.rs` bridge + agent + backstop, `teardown.rs`, `transfer.rs`; tests by topic in `manager/tests/`)
-- `crates/media/src/` — AudioSocket codec, per-call reader/writer tasks + pacer (`call.rs`), port pool
+- `crates/media/src/` — AudioSocket codec, per-call reader/writer tasks + pacer (`call.rs`), port pool, `conntrack.rs` (logs on the first
+  call whether the kernel's conntrack tracks the audio; RUNBOOK "Connection tracking for audio")
 - `crates/ai/src/` — `stt.rs`, `tts.rs`, `llm.rs`, `chunker.rs`
 - `crates/agent/src/` — `handler/` (the per-call state machine: `mod.rs` the tick and events, `listening.rs`, `speaking.rs`,
   `interrupt.rs`, `timers.rs`, `turn.rs`), `vad.rs` (Earshot), `workflow.rs`, `backchannel.rs`,

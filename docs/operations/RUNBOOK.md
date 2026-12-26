@@ -46,6 +46,7 @@ when any step before the answer fails. A staged call whose media channel never e
 | Providers slow? | By provider and model: `vaani_llm_ttft_ms`, `vaani_stt_endpoint_ms`, `vaani_tts_synthesis_ms` (the TTS alone); `vaani_tts_ttfa_ms{source}` (reply's first audio, TTS or recording), `vaani_llm_retries_total`, `vaani_llm_fallback_total` |
 | Recordings? | `vaani_recording_load_ms{cache}` (a `download` is MinIO + ffmpeg, and delays the call's start), `vaani_recording_missing_total` (the LLM named a recording that doesn't exist: fix the prompt) |
 | Leaked channels? | `vaani_orphan_channels_hung_up_total` (the sweep, every `ORPHAN_SWEEP_SECONDS`), log events `channel.orphan`, `call.media_orphan` |
+| Is the audio tracked by the kernel's conntrack? | On the first AudioSocket call after each start, one log line: `media.conntrack_tracked` (warning: add the rule in "Connection tracking for audio") or `media.conntrack_untracked` (fine). Direct SIP's UDP audio can't be checked this way |
 | Campaigns | `vaani_campaign_*`, `vaani_redis_errors_total`; log events `campaign.paused`, `campaign.redis_slow`, `campaign.recovered` |
 
 Every call line carries `call_id` and `event`; with OTLP on, the call's `trace_id` is on its lines. `call.summary` is the
@@ -208,6 +209,77 @@ Tick these on .88, in order; write what you measured in `docs/performance/BENCHM
   recording. One call cancelled while ringing leaves no run.
 - [ ] One small campaign with `TELEPHONY=sip`: its statuses (busy / no-answer / rejected / failed), pause lengths and
   CPU next to an ARI campaign's.
+
+## Connection tracking for audio (C3)
+
+When the kernel's connection tracking (conntrack) is in use, it looks up every audio packet in its table: **2.4% of the
+engine's CPU** in the Dec 26 profile (`docs/performance/BENCHMARK.md`). On .88 it is in use because Docker's rules need it.
+A `NOTRACK` rule on the engine's media ports stops that for the audio only; Docker and everything else stay tracked. The
+engine can't set this (it needs root and Docker owns the same firewall), so it is set once on the server, by an admin.
+
+**When:** production has no live calls (`vaani_calls_active` 0), with one test call right after. **Undo** is instant
+(step 6), with no restart.
+
+1. **The ports, from the engine's `.env`** (the defaults apply when a line is missing):
+
+   ```sh
+   ENV=/path/to/engine/.env      # the engine's own .env
+   get() { v=$(grep -E "^$1=" "$ENV" | tail -1 | cut -d= -f2- | tr -d "\"' "); echo "${v:-$2}"; }
+   BASE=$(get MEDIA_PORT_BASE 20000); COUNT=$(get MEDIA_PORT_COUNT 256)
+   AS="$BASE:$((BASE + COUNT - 1))"                                          # Asterisk audio (AudioSocket, TCP)
+   RTP="$(get RTP_PORT_MIN 20000):$(get RTP_PORT_MAX 32766)"                 # direct SIP audio (UDP), if TELEPHONY=sip
+   echo "AudioSocket TCP $AS   SIP RTP UDP $RTP"
+   ```
+
+2. **Read the firewall first** (as root): `iptables-save`, `nft list ruleset`, and `docker ps --format '{{.Ports}}'`.
+   - No Docker published port may fall inside `$AS` or `$RTP`. If one does, stop: the rules would cover it.
+   - Note whether `INPUT` drops by default and accepts only `--ctstate ESTABLISHED,RELATED`. Untracked packets have the
+     state `UNTRACKED`, so they would be dropped and calls would go silent. Step 4 handles that.
+
+3. **The rules** (the `raw` table, before conntrack sees the packet; both directions; the `OUTPUT --dport` rule matters
+   when Asterisk runs on the same machine):
+
+   ```sh
+   iptables -t raw -I PREROUTING -p tcp --dport "$AS" -j CT --notrack
+   iptables -t raw -I OUTPUT     -p tcp --sport "$AS" -j CT --notrack
+   iptables -t raw -I OUTPUT     -p tcp --dport "$AS" -j CT --notrack
+   # Only where the engine runs TELEPHONY=sip:
+   iptables -t raw -I PREROUTING -p udp --dport "$RTP" -j CT --notrack
+   iptables -t raw -I OUTPUT     -p udp --sport "$RTP" -j CT --notrack
+   ```
+
+4. **Only if step 2 found the "established only" pattern**, accept the media ports explicitly:
+   `iptables -I INPUT -p tcp --dport "$AS" -j ACCEPT` (and `-p udp --dport "$RTP"` for SIP). These are the ports the
+   engine already serves; no new exposure.
+
+5. **Check it:**
+   - Restart the engine and make one test call. Its first call logs `media.conntrack_untracked` (before the rule:
+     `media.conntrack_tracked`), and the caller hears the agent and is heard.
+   - With calls up, `cat /proc/sys/net/netfilter/nf_conntrack_count` is lower by about one per call than before the rule.
+
+6. **Undo:** the same commands with `-D` in place of `-I` (steps 3 and 4).
+
+7. **Keep it across reboots** without saving Docker's own rules (Docker recreates them at start; restoring a saved copy
+   can conflict): a small unit, `/etc/systemd/system/vaani-notrack.service`, with the port ranges written in:
+
+   ```ini
+   [Unit]
+   Description=No conntrack for Vaani's audio ports
+   After=network-pre.target docker.service
+   Before=vaani.service
+
+   [Service]
+   Type=oneshot
+   RemainAfterExit=yes
+   # One line per rule of step 3 (and 4), each written as "check, else insert": e.g.
+   ExecStart=/bin/sh -c 'iptables -t raw -C PREROUTING -p tcp --dport 20000:20255 -j CT --notrack || iptables -t raw -I PREROUTING -p tcp --dport 20000:20255 -j CT --notrack'
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   Then `systemctl daemon-reload && systemctl enable --now vaani-notrack`. After a reinstall, the engine's
+   `media.conntrack_tracked` warning on the first call says the rule is gone.
 
 ## Known limits (see `docs/architecture/TECH_DEBT.md`, `docs/architecture/SYSTEM_DESIGN.md`)
 
