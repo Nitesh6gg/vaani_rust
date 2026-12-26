@@ -86,10 +86,7 @@ impl Talker {
     /// The span's level: the 90th percentile of its frames' levels (None with fewer than 5 frames).
     pub fn level(&self, from: Instant, to: Instant) -> Option<f32> {
         let mut v: Vec<f32> = self.frames.iter().filter(|(t, _)| *t >= from && *t <= to).map(|(_, d)| *d).collect();
-        if v.len() < MIN_FRAMES {
-            return None;
-        }
-        Some(percentile(&mut v, SPAN_PCT))
+        span_level(&mut v)
     }
 
     /// A caller turn's level, from a turn spoken while the agent was silent; the last 20 are kept.
@@ -115,8 +112,7 @@ impl Talker {
 
     pub fn verdict(&self, level: f32, gate: &TalkerGate) -> Verdict {
         let Some(reference) = self.reference() else { return Verdict::NoReference };
-        let threshold = (reference - gate.offset_db).clamp(gate.floor_db, gate.ceiling_db);
-        let margin_db = level - threshold;
+        let margin_db = level - threshold(reference, gate);
         if margin_db < 0.0 { Verdict::Block { margin_db } } else { Verdict::Pass { margin_db } }
     }
 
@@ -124,6 +120,99 @@ impl Talker {
     fn capacity(&self) -> usize {
         self.frames.capacity()
     }
+}
+
+/// Below this level a candidate is background: `offset_db` under the caller's level, clamped.
+fn threshold(reference: f32, gate: &TalkerGate) -> f32 {
+    (reference - gate.offset_db).clamp(gate.floor_db, gate.ceiling_db)
+}
+
+/// A span's level from its frame levels (reordered): the 90th percentile, or None with fewer than 5 frames.
+fn span_level(v: &mut [f32]) -> Option<f32> {
+    (v.len() >= MIN_FRAMES).then(|| percentile(v, SPAN_PCT))
+}
+
+/// A stretch of a caller-only recording, labelled by hand for the lab: `caller`, or what else spoke (`tv`, `person`,
+/// `echo`, `noise`), and whether the agent was speaking over it.
+pub struct LabelledSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub label: String,
+    pub agent_speaking: bool,
+}
+
+/// One setting of the gate, replayed: of the spans over the agent, how many background ones it blocks and how many of
+/// the caller's it misses; `worst_margin_db` is the smallest safety margin over all of them (negative = a wrong verdict).
+#[derive(Debug, PartialEq)]
+pub struct SimRow {
+    pub offset_db: f32,
+    pub ref_pct: f32,
+    pub gain_db: f32,
+    pub blocked_background: usize,
+    pub background: usize,
+    pub missed_caller: usize,
+    pub caller: usize,
+    pub worst_margin_db: f32,
+}
+
+/// The gate's floor and ceiling the lab replays with (the defaults of `BARGE_IN_TALKER_FLOOR_DBFS` / `_CEILING_DBFS`).
+const SIM_FLOOR_DB: f32 = -38.0;
+const SIM_CEILING_DB: f32 = -22.0;
+
+/// The talker gate replayed on a labelled caller-only recording (16 kHz), with the engine's own level and threshold:
+/// the caller's level is learned from caller spans said while the agent was silent, and every span over the agent is
+/// judged. `gain_db` moves background spans up and caller spans down by that much (a closer TV, a softer caller).
+/// Rows go gain by gain, then percentile, then offset; none without a learned caller span.
+pub fn simulate(pcm: &[i16], spans: &[LabelledSpan], offsets: &[f32], pcts: &[f32], gains: &[f32]) -> Vec<SimRow> {
+    let frame_db: Vec<f32> = pcm.chunks_exact(320).map(crate::vad::dbfs).collect();
+    let level_of = |s: &LabelledSpan, shift: f32| {
+        let a = ((s.start_ms / 20) as usize).min(frame_db.len());
+        let b = ((s.end_ms / 20) as usize).clamp(a, frame_db.len());
+        let mut v: Vec<f32> = frame_db[a..b].iter().map(|d| d + shift).collect();
+        span_level(&mut v)
+    };
+    let shift = |s: &LabelledSpan, gain: f32| if s.label == "caller" { -gain } else { gain };
+    let mut rows = Vec::new();
+    for &gain in gains {
+        let mut talker = Talker::new();
+        for s in spans.iter().filter(|s| s.label == "caller" && !s.agent_speaking) {
+            if let Some(level) = level_of(s, shift(s, gain)) {
+                talker.learn(level);
+            }
+        }
+        for &pct in pcts {
+            let Some(reference) = talker.reference_pct(pct) else { return Vec::new() };
+            for &offset_db in offsets {
+                let gate = TalkerGate { mode: GateMode::On, offset_db, floor_db: SIM_FLOOR_DB, ceiling_db: SIM_CEILING_DB };
+                let th = threshold(reference, &gate);
+                let mut row = SimRow {
+                    offset_db,
+                    ref_pct: pct,
+                    gain_db: gain,
+                    blocked_background: 0,
+                    background: 0,
+                    missed_caller: 0,
+                    caller: 0,
+                    worst_margin_db: f32::INFINITY,
+                };
+                for s in spans.iter().filter(|s| s.agent_speaking) {
+                    let Some(level) = level_of(s, shift(s, gain)) else { continue };
+                    let margin = level - th;
+                    if s.label == "caller" {
+                        row.caller += 1;
+                        row.missed_caller += usize::from(margin < 0.0);
+                        row.worst_margin_db = row.worst_margin_db.min(margin);
+                    } else {
+                        row.background += 1;
+                        row.blocked_background += usize::from(margin < 0.0);
+                        row.worst_margin_db = row.worst_margin_db.min(-margin);
+                    }
+                }
+                rows.push(row);
+            }
+        }
+    }
+    rows
 }
 
 /// The `pct` percentile of `v`, interpolated between the two nearest values (a few learned turns still give distinct
@@ -252,6 +341,45 @@ mod tests {
             t.learn(-10.0);
         }
         assert_eq!(t.reference(), Some(-10.0));
+    }
+
+    /// `ms` of 16 kHz audio at a constant level.
+    fn audio(db: f32, ms: usize) -> Vec<i16> {
+        vec![amp(db); ms * 16]
+    }
+
+    fn span(start_ms: u64, end_ms: u64, label: &str, agent_speaking: bool) -> LabelledSpan {
+        LabelledSpan { start_ms, end_ms, label: label.into(), agent_speaking }
+    }
+
+    #[test]
+    fn simulate_counts_blocks_and_misses() {
+        // 0-1 s and 1-2 s: the caller while the agent listens (learned); 2-3 s: the caller over the agent;
+        // 3-4 s and 4-5 s: a TV over the agent.
+        let mut pcm = audio(-12.0, 3_000);
+        pcm.extend(audio(-28.0, 2_000));
+        let spans = [
+            span(0, 1_000, "caller", false),
+            span(1_000, 2_000, "caller", false),
+            span(2_000, 3_000, "caller", true),
+            span(3_000, 4_000, "tv", true),
+            span(4_000, 5_000, "tv", true),
+        ];
+        let rows = simulate(&pcm, &spans, &[12.0], &[50.0], &[0.0, 10.0]);
+        assert_eq!(rows.len(), 2);
+        let r0 = &rows[0];
+        assert_eq!((r0.gain_db, r0.blocked_background, r0.background, r0.missed_caller, r0.caller), (0.0, 2, 2, 0, 1));
+        assert!(r0.worst_margin_db > 3.0, "4 dB clear on the TV's side, 12 on the caller's: {}", r0.worst_margin_db);
+        // A TV 10 dB closer and a caller 10 dB softer: the TV at -18 passes, the caller still does.
+        let r10 = &rows[1];
+        assert_eq!((r10.gain_db, r10.blocked_background, r10.missed_caller), (10.0, 0, 0));
+        assert!(r10.worst_margin_db < 0.0, "a TV passing is a wrong verdict");
+    }
+
+    #[test]
+    fn simulate_without_a_learned_turn_has_no_rows() {
+        let pcm = audio(-28.0, 1_000);
+        assert!(simulate(&pcm, &[span(0, 1_000, "tv", true)], &[12.0], &[50.0], &[0.0]).is_empty());
     }
 
     #[test]
