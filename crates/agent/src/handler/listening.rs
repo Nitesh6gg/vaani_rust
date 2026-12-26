@@ -135,12 +135,15 @@ impl Agent {
     }
 
     fn on_final_transcript(&mut self, text: String, request_id: String) {
-        tracing::info!(call_id = %self.id, event = "stt.transcript", request_id = %request_id, text = %text, "transcript received");
         let speech_end = self.speech_end_at.take();
         // Said over the agent (speaking, preparing, or paused by it): it may be someone else, so it never teaches the
         // caller's level.
         let over_agent = self.paused || matches!(self.state, State::Speaking | State::Thinking);
         let level = self.cfg.talker_gate.and_then(|_| self.utterance_level(speech_end));
+        let talker = self.talker_verdict(if over_agent { "transcript" } else { "listening" }, level);
+        tracing::info!(call_id = %self.id, event = "stt.transcript", request_id = %request_id, text = %text,
+            talker_level_db = level, talker_ref_db = self.talker.reference(), talker_gate = talker.map(|v| v.label()),
+            "transcript received");
         let ignore = |a: &Self, why: &str| {
             tracing::info!(call_id = %a.id, event = "stt.transcript.ignored", why, text = %text, "transcript ignored");
         };

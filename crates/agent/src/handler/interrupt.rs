@@ -73,6 +73,15 @@ impl Agent {
         self.cut_reply();
     }
 
+    /// The talker gate's verdict on a span of `level`, counted under `at` (`vaani_talker_gate_total`). `None` when the
+    /// gate is off or the span was too short to have a level.
+    pub(super) fn talker_verdict(&self, at: &str, level: Option<f32>) -> Option<crate::talker::Verdict> {
+        let gate = self.cfg.talker_gate.as_ref()?;
+        let verdict = self.talker.verdict(level?, gate);
+        metrics::talker_gate(at, verdict.label());
+        Some(verdict)
+    }
+
     /// `pause_levels` rounded to 0.1 dB for the logs.
     pub(super) fn pause_dbs(&self) -> (f64, f64) {
         let r = |x: f32| (f64::from(x) * 10.0).round() / 10.0;

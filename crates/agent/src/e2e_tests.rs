@@ -1242,3 +1242,44 @@ async fn speech_over_the_agent_does_not_teach_the_callers_level() {
     let (s, _) = r.done.await.unwrap();
     assert_eq!(s.talker_ref_db, None, "speech over the agent may be someone else: it never teaches the level");
 }
+
+/// `vaani_talker_gate_total{at, verdict}` as rendered.
+fn talker_count(at: &str, verdict: &str) -> f64 {
+    let key = format!("vaani_talker_gate_total{{at=\"{at}\",verdict=\"{verdict}\"}} ");
+    crate::metrics::render().lines().find_map(|l| l.strip_prefix(&key)?.trim().parse().ok()).unwrap_or(0.0)
+}
+
+/// A talker rig (2 s replies) whose caller has said one turn at 9000 (≈ -11 dBFS) while the agent listened, and whose
+/// reply to it has started playing.
+async fn learned_rig(mode: super::talker::GateMode) -> Rig {
+    let mut r = talker_rig(mode, 100).await;
+    assert_eq!(collect_tone(&mut r, 100, Duration::from_secs(8)).await, 100, "the opening plays in full");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    speak(&r, 9000, 25).await;
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"मुझे मदद चाहिए"}}"#.into()).unwrap();
+    assert!(collect_tone(&mut r, 5, Duration::from_secs(5)).await >= 5, "the reply to it is playing");
+    r
+}
+
+#[tokio::test]
+async fn shadow_mode_logs_a_block_but_still_pauses() {
+    let before = talker_count("pause", "block");
+    let mut r = learned_rig(super::talker::GateMode::Shadow).await;
+    speak(&r, 1500, 15).await; // a TV, 16 dB below the caller
+    assert!(wait_for_pause(&mut r, Duration::from_millis(120), Duration::from_secs(2)).await, "shadow changes nothing: it pauses");
+    assert!(talker_count("pause", "block") > before, "vaani_talker_gate_total{{at=\"pause\",verdict=\"block\"}}");
+    r.cancel.cancel();
+    let _ = r.done.await.unwrap();
+}
+
+#[tokio::test]
+async fn without_a_reference_the_verdict_is_no_ref() {
+    let before = talker_count("pause", "no_ref");
+    let mut r = talker_rig(super::talker::GateMode::Shadow, 100).await;
+    assert!(collect_tone(&mut r, 5, Duration::from_secs(5)).await >= 5, "the opening is playing");
+    speak(&r, 1500, 15).await;
+    assert!(wait_for_pause(&mut r, Duration::from_millis(120), Duration::from_secs(2)).await);
+    assert!(talker_count("pause", "no_ref") > before, "no turn learned yet: no_ref");
+    r.cancel.cancel();
+    let _ = r.done.await.unwrap();
+}
