@@ -202,9 +202,10 @@ call?
 
 Both only count packets. The line adds `packets=` (received by the shards in the window) to the usual `cpu_cores`,
 `ctx_switches_per_s` and `late_pct`. Raise `ulimit -n` above N first (one socket per call), and keep the ports below
-the ephemeral range (32768–60999) and clear of the engine's media ports.
+the ephemeral range (32768–60999) and clear of the engine's media ports. On .88 use 10000 up: its firewall passes
+UDP from .82 there (the load-test range) and drops it on other ports, such as 26000.
 
 ```
-tickbench --mode send --calls 2000 --to 192.168.26.88:26000                                   # on .82
-TOKIO_WORKER_THREADS=8 tickbench --mode recv-shards --calls 2000 --listen 0.0.0.0:26000 --shards 32 --secs 30   # on .88
+tickbench --mode send --calls 2000 --to 192.168.26.88:10000                                   # on .82
+TOKIO_WORKER_THREADS=8 tickbench --mode recv-shards --calls 2000 --listen 0.0.0.0:10000 --shards 32 --secs 30   # on .88
 ```

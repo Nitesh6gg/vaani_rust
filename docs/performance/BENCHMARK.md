@@ -1043,6 +1043,34 @@ check (1,183) and the shards' own 32 ticks (68) are left.
 Raw files on .88: `~/lt2/*a4p*` (`perf_*.data`, `stk_*.txt` perf script, `cls_*.txt` parts, `pstat_*.txt`,
 `m0_`/`m1_` metrics snapshots); scripts `~/classify_a4.py`, `~/a4table.py`; engine logs `~/lt3/en_a4p*.log`.
 
+## Shard receive, stage 0 (Dec 26, 22:04–22:15 IST, .88 + .82)
+
+Gate 0 of `2026-12-26-shard-receive.md`: `tickbench` at `89e69bf`, the receive side alone over real UDP sockets (one
+per call, no engine). The sender (`--mode send`, one 172-byte packet per call every 20 ms) ran on .82; the receiver on
+.88 with `TOKIO_WORKER_THREADS` 8 and 16, `--shards` 4 × workers, 30 s per run after a 2 s warm-up, each pair twice,
+interleaved, production idle (`vaani_calls_active` 0 before every run; .88 at 0–4% while measuring). Ports 10000 up:
+.88's firewall drops UDP from .82 on 26000 (a 5 s check got 0 of 25,000 packets) and passes the load-test range.
+
+| Workers · calls | `recv-tasks` cores | `recv-shards` cores | Change | Context switches/s (tasks → shards) | `late_pct` | Packets (tasks · shards, of 50 × 30 × N) |
+|---|---:|---:|---:|---:|---:|---|
+| 8 · 2,000 | 0.90 · 0.88 | 0.32 · 0.31 | **−65%** | 11,087 · 11,041 → 422 · 421 | 0 · 0 | 3,000,000 · 3,000,442 / 3,001,063 · 3,001,003 |
+| 8 · 3,500 | 1.41 · 1.43 | 0.50 · 0.50 | **−65%** | 13,354 · 12,564 → 422 · 428 | 0 · 0 | 5,249,313 · 5,249,187 / 5,251,153 · 5,248,744 |
+| 16 · 2,000 | 0.93 · 0.91 | 0.33 · 0.34 | **−64%** | 10,444 · 10,095 → 593 · 606 | 0 · 0 | 3,000,000 · 3,000,049 / 3,000,251 · 3,000,188 |
+| 16 · 3,500 | 1.44 · 1.39 | 0.57 · 0.55 | **−60%** | 12,576 · 13,716 → 735 · 715 | 0 · 0 | 5,249,079 · 5,248,135 / 5,249,499 · 5,250,558 |
+
+**Gate 0 passes** (needed ≥ 5% fewer cores at both call counts, `late_pct` no worse, packets equal):
+
+- Reading the sockets on the shard's tick costs **60–65% less CPU** than a reader task per call: about 0.58 core less
+  at 2,000 calls and 0.86–0.92 at 3,500. Context switches fall from 10–14 thousand a second to 400–750.
+- No tick was late in any run, and both modes received every packet (within 0.04% of 50 × 30 × N; the difference is
+  the measurement window's edges).
+- Against the engine with shards on (Dec 26 profile: 5.84 cores at 2,000 calls, 10.72 at 3,500), the same saving would
+  be **about 10% and 8%** of the engine's CPU. That is an upper bound for the AudioSocket path: tickbench receives UDP
+  and does no parsing, and production's Asterisk path is TCP. Gate 1 measures the real engine.
+
+Raw: `~/lt2/srgate0.log` on .88 (the 16 run lines); the binary `~/vaani_a4/target/release/examples/tickbench` (.88)
+and `~/tickbench` (.82).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
