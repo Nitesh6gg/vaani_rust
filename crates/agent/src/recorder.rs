@@ -42,14 +42,34 @@ impl Drop for Recording {
 pub struct MixRecorder {
     rec: Recording,
     pub truncated: bool,
+    /// The caller's frames alone (`RECORD_CALLER_DIR`, for the lab): the mix can't give a clean caller level.
+    caller: Option<Box<MixRecorder>>,
 }
 
 impl MixRecorder {
+    /// Also keep a caller-only track, in step with the mix.
+    pub fn keep_caller(&mut self) {
+        self.caller = Some(Box::default());
+    }
+
+    /// The caller-only track as a WAV file (`None` unless `keep_caller`).
+    pub fn finish_caller(&mut self) -> Option<Recording> {
+        self.caller.take().map(|c| c.finish())
+    }
+
     /// Records the caller's frame plus what goes out this tick. Past the cap the
     /// rest of the call isn't kept. ponytail: the buffer grows on demand, so a
     /// typical call costs about its own length (32 KB/s) and nothing is reserved up front;
     /// chunked upload during the call (S3 multipart) if `vaani_recording_bytes` ever matters.
     pub fn frame(&mut self, inbound: &Frame, outbound: Option<&Frame>) {
+        if let Some(c) = self.caller.as_mut() {
+            c.push(inbound, None);
+        }
+        self.push(inbound, outbound);
+    }
+
+    /// `frame` for this track only.
+    fn push(&mut self, inbound: &Frame, outbound: Option<&Frame>) {
         let pcm = &mut self.rec.0;
         if pcm.len() + inbound.len() > MAX_BYTES {
             self.truncated = true;
@@ -74,10 +94,13 @@ impl MixRecorder {
     /// mixed back into its own slot, so the recording keeps its length and the two sides stay in step.
     /// A clump longer than what is recorded so far (the call's start-up) is simply added.
     pub fn late(&mut self, frames: &[Frame]) {
+        if let Some(c) = self.caller.as_mut() {
+            c.late(frames);
+        }
         let slots = self.rec.pcm_len() / FRAME_SIZE;
         if frames.len() > slots {
             for f in frames {
-                self.frame(f, None);
+                self.push(f, None);
             }
             return;
         }
@@ -142,6 +165,34 @@ mod tests {
             c.copy_from_slice(&v.to_le_bytes());
         }
         f
+    }
+
+    /// The samples of a WAV file (after its 44-byte header).
+    fn samples(wav: &[u8]) -> Vec<i16> {
+        wav[WAV_HEADER..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
+    }
+
+    #[test]
+    fn keeping_the_caller_saves_only_their_frames() {
+        let mut r = MixRecorder::default();
+        r.keep_caller();
+        r.frame(&tone(1000), Some(&tone(3000)));
+        r.frame(&tone(1000), None);
+        r.late(&[tone(500)]); // a late caller frame goes back into its own slot
+        let caller = r.finish_caller().expect("a caller track");
+        let mix = r.finish();
+        let c = samples(&caller.into_wav());
+        assert_eq!(c.len(), 2 * FRAME_SIZE / 2, "one track, same length as the mix");
+        assert!(c[..320].iter().all(|s| *s == 1000), "the caller only: no agent audio in it");
+        assert!(c[320..].iter().all(|s| *s == 1500), "the late frame mixed into the last slot");
+        assert!(samples(&mix.into_wav())[..320].iter().all(|s| *s == 4000), "the mix still holds both");
+    }
+
+    #[test]
+    fn without_keep_caller_there_is_no_caller_track() {
+        let mut r = MixRecorder::default();
+        r.frame(&tone(1000), None);
+        assert!(r.finish_caller().is_none());
     }
 
     #[test]

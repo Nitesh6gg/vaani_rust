@@ -135,6 +135,7 @@ impl Prepared {
             barge_in_min_speech: cfg.barge_in_min_speech,
             barge_in_guard: cfg.barge_in_guard,
             talker_gate: cfg.talker_gate,
+            record_caller: !cfg.record_caller_dir.is_empty(),
             post_cut_silence: cfg.post_cut_silence,
             stt_flush_after: cfg.stt_flush_after,
             stt_gate: cfg.stt_speech_only.then_some(GateConfig {
@@ -165,6 +166,19 @@ pub struct CallEnd {
     pub summary: calllog::Summary,
     pub finisher: extract::Finisher,
     pub duration: Duration,
+}
+
+/// Writes the caller-only recording to `<dir>/<id>-caller.wav` (`RECORD_CALLER_DIR`, the lab's input); after the call,
+/// never in the media path. An empty recording is skipped; a failed write is a warning, nothing more.
+pub async fn save_caller_recording(dir: &str, id: &str, wav: Vec<u8>) {
+    if dir.is_empty() || wav.is_empty() {
+        return;
+    }
+    let path = std::path::Path::new(dir).join(format!("{id}-caller.wav"));
+    if let Err(e) = tokio::fs::write(&path, &wav).await {
+        tracing::warn!(call_id = %id, event = "recording.caller_save_failed", path = %path.display(), error = %e,
+            "could not save the caller-only recording");
+    }
 }
 
 /// The call's one summary line: what to chart and alert on (duration, turns,
@@ -230,6 +244,9 @@ impl PostCall {
     }
 
     async fn record_now(&self, id: &str, mut end: CallEnd) {
+        if let Some(caller) = end.summary.caller_recording.take() {
+            save_caller_recording(&self.cfg.record_caller_dir, id, caller.into_wav()).await;
+        }
         // Dograh's end-of-call extraction, now that the call is torn down.
         end.finisher.finish(&mut end.summary).await;
         let run_id = match end.run.await {
@@ -261,5 +278,23 @@ impl PostCall {
         }
         // Dograh's cost job, likewise never triggered for Vaani's calls.
         self.store.record_cost(id, &end.meta, run_id, &end.summary, end.duration).await;
+    }
+}
+
+#[cfg(test)]
+mod caller_recording_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_caller_recording_is_saved_under_the_call_id() {
+        let dir = std::env::temp_dir().join(format!("vaani-caller-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let d = dir.to_str().unwrap();
+        save_caller_recording(d, "call-1", vec![1, 2, 3]).await;
+        assert_eq!(tokio::fs::read(dir.join("call-1-caller.wav")).await.unwrap(), [1, 2, 3]);
+        save_caller_recording(d, "call-2", vec![]).await;
+        assert!(!dir.join("call-2-caller.wav").exists(), "an empty recording is skipped");
+        save_caller_recording("", "call-3", vec![1]).await; // off: nothing written anywhere
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

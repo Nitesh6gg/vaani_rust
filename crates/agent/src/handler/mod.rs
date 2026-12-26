@@ -129,6 +129,8 @@ pub struct AgentConfig {
     pub stt_gate: Option<GateConfig>,
     /// `Some`: judge speech over the agent and its transcript against this caller's own level (`talker`).
     pub talker_gate: Option<crate::talker::TalkerGate>,
+    /// Keep a caller-only recording too (`RECORD_CALLER_DIR`).
+    pub record_caller: bool,
     pub ack_filter: bool,
     pub ack_end_margin: Duration,
     /// 0 disables caller-silence handling.
@@ -456,7 +458,10 @@ impl Stepper {
     pub fn new(cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> Self {
         let (ev_tx, events) = mpsc::unbounded_channel();
         let AgentIo { media, stt, stt_events } = io;
-        let a = Agent::new(cfg, ev_tx, stt, cancel.clone());
+        let mut a = Agent::new(cfg, ev_tx, stt, cancel.clone());
+        if a.cfg.record_caller {
+            a.recorder.keep_caller();
+        }
         if a.cfg.max_duration > Duration::ZERO {
             let (tx, d, c) = (a.ev_tx.clone(), a.cfg.max_duration, cancel.clone());
             tokio::spawn(async move {
@@ -590,6 +595,7 @@ impl Stepper {
         let mut summary = a.log.into_summary();
         summary.recording_truncated = truncated;
         summary.talker_ref_db = a.talker.reference();
+        summary.caller_recording = a.recorder.finish_caller();
         summary.recording = a.recorder.finish();
         (summary, finisher)
     }

@@ -133,6 +133,9 @@ pub struct Config {
     /// BARGE_IN_TALKER_GATE: `None` (off, the default) or the talker gate, which judges speech over the agent and its
     /// transcript against this caller's own level (`agent::talker`).
     pub talker_gate: Option<TalkerGate>,
+    /// RECORD_CALLER_DIR: also save each call's caller-only audio there as `<call_id>-caller.wav` (for the lab; empty =
+    /// off, the default).
+    pub record_caller_dir: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +293,7 @@ impl Config {
             sip_peer_invite_rate: get_num("SIP_PEER_INVITE_RATE", 20)?,
             media_shards: parse_media_shards(&get("MEDIA_SHARDS", "0"), worker_threads(), cpus())?,
             shard_profile: get("SHARD_PROFILE", "0") == "1",
+            record_caller_dir: get("RECORD_CALLER_DIR", ""),
             talker_gate: parse_talker_gate(
                 &get("BARGE_IN_TALKER_GATE", "off"),
                 get_num("BARGE_IN_TALKER_DB", 12.0)?,
@@ -521,6 +525,7 @@ impl Config {
             media_shards: 0,
             shard_profile: false,
             talker_gate: None,
+            record_caller_dir: String::new(),
         }
     }
 }
