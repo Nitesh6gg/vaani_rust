@@ -919,6 +919,27 @@ As the 5,000-call runs above, at 4,000 calls, where the fake-caller box stays be
 - 24 workers beat 16 on late sends (0.04–0.05% against 0.09%) for 0.3 more cores.
 - The load box was at 75–82%, under saturation this time, though its own load may still add some of the gaps.
 
+## Real SIP calls with shards (Dec 25, 20:18–20:24 IST, via voice_agent_230)
+
+The `sip-a4` build at `04ad2ad` as a test engine on .88 (production untouched), the settings of the Dec 23 calls
+(`VAD_MIN_DBFS=-45`, org 7, workflow 27, `OUTBOUND_TEST_CALL` to the owner's mobile through voice_agent_230), plus
+`TOKIO_WORKER_THREADS=8`, `TOKIO_ALT_TIMER=1`, `MEDIA_SHARDS=auto` (32 shards).
+
+| Run | Call | Length | Turns (caller · agent) | Barge-ins | Ending | Agent sends 15–25 ms apart | Caller RTP |
+|---:|---|---:|---|---|---|---|---|
+| 37924 | quiet room, two deliberate interruptions | 49 s | 4 · 4 | 2 confirmed, 0 false | the agent finished the survey and hung up (`user_qualified`) | **2,470 of 2,470** | 2,478 packets, 0 gaps |
+| 37925 | a TV on in the background | 40 s | 6 · 6 | 4 confirmed, 1 false (resumed) | the owner hung up (`user_hangup`) | **2,018 of 2,018** | 966 packets (silence suppression), 0 gaps |
+
+- **Shards on a real call: every agent frame went out on time** (none early or late), no slow shard ticks, no dropped
+  frames, no panics; recordings uploaded and runs completed in Dograh. The owner heard clear audio, and the deliberate
+  interruptions worked.
+- **The TV interrupted the agent four times**, a barge-in matter, not a shard one: the STT transcribed TV dialogue as the
+  caller ("जब की शादी की रस्म शुरू होने से पहले…", "अगले दिन सुबह तक") and the agent answered it. The TV's speech measured
+  −28 to −41 dBFS against the owner's −10 to −13 dBFS in call 37924: 15–30 dB quieter, but above the −45 dBFS floor.
+  Next (owner's word): a loudness rule relative to the caller's own speech level, tried in the VAD lab first.
+- On the second interruption of call 37924 the reply stayed paused 3.3 s before it was cut, waiting for the STT's
+  transcript (unchanged logic, not shards).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
