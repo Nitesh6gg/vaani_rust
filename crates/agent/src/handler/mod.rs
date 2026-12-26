@@ -474,20 +474,20 @@ impl Stepper {
     /// from Asterisk. The older ones are heard (STT, VAD, recording) and the newest is returned for the tick (silence when
     /// none came): taking one per tick could never catch up, and the queue's overflow was the caller's words.
     pub fn take_frames(&mut self) -> Frame {
-        let mut pcm = self.media.inbound.try_recv().unwrap_or(SILENCE);
-        let mut late = 0;
-        while let Ok(next) = self.media.inbound.try_recv() {
-            self.a.hear_late(&pcm);
-            self.backlog.push(pcm);
-            pcm = next;
-            late += 1;
+        let Self { a, media, backlog, .. } = self;
+        let mut newest: Option<Frame> = None;
+        let n = media.read_frames(&mut |f| {
+            if let Some(older) = newest.replace(f) {
+                a.hear_late(&older);
+                backlog.push(older);
+            }
+        });
+        if n > 1 {
+            metrics::MEDIA_INBOUND_LATE.fetch_add(n as u64 - 1, Relaxed);
+            a.recorder.late(backlog);
+            backlog.clear();
         }
-        if late > 0 {
-            metrics::MEDIA_INBOUND_LATE.fetch_add(late, Relaxed);
-            self.a.recorder.late(&self.backlog);
-            self.backlog.clear();
-        }
-        pcm
+        newest.unwrap_or(SILENCE)
     }
 
     /// Acts on every STT event, then every helper-task event, waiting now.

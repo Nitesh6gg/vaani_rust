@@ -33,9 +33,7 @@ const OUR_RTP: u16 = 20000;
 /// The R&D's per-call work: the newest caller frame back to the caller.
 fn echo_newest(io: &mut MediaIo) {
     let mut newest = None;
-    while let Ok(f) = io.inbound.try_recv() {
-        newest = Some(f);
-    }
+    io.read_frames(&mut |f| newest = Some(f));
     io.emit(newest);
 }
 

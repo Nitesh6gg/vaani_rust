@@ -176,10 +176,40 @@ pub enum Output {
     Direct(Box<dyn FrameSink>),
 }
 
+/// Whether a direct source's connection is still up after a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceState {
+    Open,
+    /// The connection has ended (far-end hangup, EOF, or an error past its limit): not read again.
+    Closed,
+}
+
+/// Caller audio read straight from the call's socket on its shard's tick, without blocking (shard receive).
+pub trait FrameSource: Send {
+    /// Reads everything waiting without blocking; each caller frame to `out`, in order; updates the call's MediaStats.
+    fn read(&mut self, out: &mut dyn FnMut(Frame)) -> SourceState;
+}
+
+/// Where the caller's audio comes from.
+pub enum Input {
+    /// From the call's reader task, which wakes on every packet and queues its frame (capacity `INBOUND_QUEUE`).
+    Queue(mpsc::Receiver<Frame>),
+    /// From the socket itself, read on the caller's (a shard's) tick: no reader task.
+    Direct(Box<dyn FrameSource>),
+}
+
+/// How a call's media runs: today's two tasks, a shard writing (A4), or a shard reading and writing (shard receive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaMode {
+    Tasks,
+    Direct,
+    Receive,
+}
+
 pub struct MediaIo {
-    /// Caller audio, 20ms frames. Empty between arrivals: the consumer
-    /// substitutes silence on its own tick, and takes every frame waiting when several are.
-    pub inbound: mpsc::Receiver<Frame>,
+    /// Caller audio, 20 ms frames: `read_frames`. Empty between arrivals: the consumer substitutes silence on its own
+    /// tick, and takes every frame waiting when several are.
+    pub input: Input,
     /// Agent audio to play: `emit`.
     pub output: Output,
     /// Cancelled when the connection ends: far-end hangup, error, or dead media.
@@ -189,17 +219,55 @@ pub struct MediaIo {
     pub dead_after: Duration,
     /// When the direct output last sent, for the pacer drift.
     last_sent: Option<std::time::Instant>,
+    /// A direct source said `Closed`: it isn't read again.
+    source_closed: bool,
 }
 
 impl MediaIo {
-    pub fn new(
-        inbound: mpsc::Receiver<Frame>,
-        output: Output,
-        closed: CancellationToken,
-        stats: Arc<MediaStats>,
-        dead_after: Duration,
-    ) -> Self {
-        Self { inbound, output, closed, stats, dead_after, last_sent: None }
+    pub fn new(input: Input, output: Output, closed: CancellationToken, stats: Arc<MediaStats>, dead_after: Duration) -> Self {
+        Self { input, output, closed, stats, dead_after, last_sent: None, source_closed: false }
+    }
+
+    /// Every caller frame waiting, oldest first, at most `INBOUND_QUEUE`; returns how many it gave `out`.
+    /// - Queue: what the reader task queued.
+    /// - Direct: one read of the source. Frames past `INBOUND_QUEUE` in one read are dropped and counted (as a full queue
+    ///   drops them); on `Closed` the media ends (`stats.media_ended()`, `closed` cancelled) and the source isn't read again.
+    pub fn read_frames(&mut self, out: &mut impl FnMut(Frame)) -> usize {
+        let mut n = 0;
+        match &mut self.input {
+            Input::Queue(rx) => {
+                while n < INBOUND_QUEUE
+                    && let Ok(f) = rx.try_recv()
+                {
+                    out(f);
+                    n += 1;
+                }
+            }
+            Input::Direct(source) => {
+                if self.source_closed {
+                    return 0;
+                }
+                let mut dropped = 0u64;
+                let state = source.read(&mut |f| {
+                    if n < INBOUND_QUEUE {
+                        out(f);
+                        n += 1;
+                    } else {
+                        dropped += 1;
+                    }
+                });
+                if dropped > 0 {
+                    metrics::MEDIA_INBOUND_DROPPED.fetch_add(dropped, Relaxed);
+                    self.stats.inbound_dropped.fetch_add(dropped, Relaxed);
+                }
+                if state == SourceState::Closed {
+                    self.source_closed = true;
+                    self.stats.media_ended();
+                    self.closed.cancel();
+                }
+            }
+        }
+        n
     }
 
     /// Plays one tick of agent audio; true when a real frame was accepted.
@@ -297,7 +365,7 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
                     "could not clone the AudioSocket connection for direct output; ending call media");
                 stats.media_ended();
                 closed.cancel();
-                return MediaIo::new(in_rx, Output::Queue(mpsc::channel(1).0), closed, stats, dead_after);
+                return MediaIo::new(Input::Queue(in_rx), Output::Queue(mpsc::channel(1).0), closed, stats, dead_after);
             }
         };
         let (rd, wr) = stream.into_split();
@@ -312,7 +380,7 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
             scratch: [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
             stats: stats.clone(),
         };
-        return MediaIo::new(in_rx, Output::Direct(Box::new(sink)), closed, stats, dead_after);
+        return MediaIo::new(Input::Queue(in_rx), Output::Direct(Box::new(sink)), closed, stats, dead_after);
     }
 
     let (rd, mut wr) = stream.into_split();
@@ -374,7 +442,7 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
         let _ = wr.shutdown().await;
     });
 
-    MediaIo::new(in_rx, Output::Queue(out_tx), closed, stats, dead_after)
+    MediaIo::new(Input::Queue(in_rx), Output::Queue(out_tx), closed, stats, dead_after)
 }
 
 /// How long the rest of a partly written frame may take to go out before the media is closed.
@@ -537,7 +605,92 @@ async fn read_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{collections::VecDeque, sync::atomic::AtomicUsize};
     use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    /// A source that hands out one scripted batch per `read` and counts its reads.
+    struct FakeSource {
+        batches: VecDeque<(Vec<Frame>, SourceState)>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl FrameSource for FakeSource {
+        fn read(&mut self, out: &mut dyn FnMut(Frame)) -> SourceState {
+            self.reads.fetch_add(1, Relaxed);
+            let (frames, state) = self.batches.pop_front().unwrap_or((Vec::new(), SourceState::Open));
+            frames.into_iter().for_each(&mut *out);
+            state
+        }
+    }
+
+    /// A frame whose first two bytes are `n` (little-endian), to check order.
+    fn numbered(n: u16) -> Frame {
+        let mut f = SILENCE;
+        f[..2].copy_from_slice(&n.to_le_bytes());
+        f
+    }
+
+    fn number(f: &Frame) -> u16 {
+        u16::from_le_bytes([f[0], f[1]])
+    }
+
+    /// A queue-mode call's caller-audio queue.
+    fn queue(io: &mut MediaIo) -> &mut mpsc::Receiver<Frame> {
+        match &mut io.input {
+            Input::Queue(rx) => rx,
+            Input::Direct(_) => panic!("expected a queue-mode call"),
+        }
+    }
+
+    fn source_io(batches: Vec<(Vec<Frame>, SourceState)>) -> (MediaIo, Arc<AtomicUsize>) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let source = FakeSource { batches: batches.into(), reads: reads.clone() };
+        let io = MediaIo::new(
+            Input::Direct(Box::new(source)),
+            Output::Queue(mpsc::channel(1).0),
+            CancellationToken::new(),
+            Arc::default(),
+            Duration::ZERO,
+        );
+        (io, reads)
+    }
+
+    #[test]
+    fn read_frames_from_a_queue_takes_every_waiting_frame_in_order() {
+        let (tx, rx) = mpsc::channel(INBOUND_QUEUE);
+        let mut io =
+            MediaIo::new(Input::Queue(rx), Output::Queue(mpsc::channel(1).0), CancellationToken::new(), Arc::default(), Duration::ZERO);
+        (1..=3).for_each(|n| tx.try_send(numbered(n)).unwrap());
+        let mut got = Vec::new();
+        assert_eq!(io.read_frames(&mut |f| got.push(number(&f))), 3);
+        assert_eq!(got, [1, 2, 3]);
+        assert_eq!(io.read_frames(&mut |_| panic!("nothing is waiting")), 0);
+    }
+
+    #[test]
+    fn a_direct_burst_over_50_frames_keeps_50_and_counts_the_rest() {
+        let (mut io, _) = source_io(vec![((1..=60).map(numbered).collect(), SourceState::Open)]);
+        let before = metrics::MEDIA_INBOUND_DROPPED.load(Relaxed);
+        let mut got = Vec::new();
+        assert_eq!(io.read_frames(&mut |f| got.push(number(&f))), INBOUND_QUEUE);
+        assert_eq!(got, (1..=50).collect::<Vec<u16>>(), "the first 50, in order");
+        assert_eq!(io.stats.inbound_dropped.load(Relaxed), 10);
+        // Other tests may drop frames at the same time (a global counter): at least these 10.
+        assert!(metrics::MEDIA_INBOUND_DROPPED.load(Relaxed) >= before + 10);
+        assert!(!io.closed.is_cancelled());
+    }
+
+    #[test]
+    fn a_closed_source_ends_the_media_once() {
+        let (mut io, reads) = source_io(vec![(vec![numbered(7)], SourceState::Closed)]);
+        let mut got = Vec::new();
+        assert_eq!(io.read_frames(&mut |f| got.push(number(&f))), 1, "the frame before the end is heard");
+        assert_eq!(got, [7]);
+        assert!(io.closed.is_cancelled());
+        assert_ne!(io.stats.ended_ms.load(Relaxed), NEVER, "the end gap stops growing");
+        assert_eq!(io.read_frames(&mut |_| panic!("a closed source gives nothing")), 0);
+        assert_eq!(reads.load(Relaxed), 1, "a closed source is not read again");
+    }
 
     #[test]
     fn caller_audio_shapes() {
@@ -591,7 +744,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut io = spawn("t".into(), srv, Duration::from_secs(5), cancel.clone(), false);
 
-        let f = io.inbound.recv().await.unwrap();
+        let f = queue(&mut io).recv().await.unwrap();
         assert_eq!(f[0], 42);
 
         let got = client.await.unwrap();
@@ -711,7 +864,7 @@ mod tests {
         let sent = Arc::new(std::sync::Mutex::new(vec![]));
         let (_tx, rx) = mpsc::channel(1);
         let sink = CountingSink { sent: sent.clone(), reply };
-        let io = MediaIo::new(rx, Output::Direct(Box::new(sink)), CancellationToken::new(), Arc::default(), Duration::ZERO);
+        let io = MediaIo::new(Input::Queue(rx), Output::Direct(Box::new(sink)), CancellationToken::new(), Arc::default(), Duration::ZERO);
         (io, sent)
     }
 
@@ -841,7 +994,7 @@ mod tests {
             scratch: [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
         };
         let (_tx, rx) = mpsc::channel(1);
-        (MediaIo::new(rx, Output::Direct(Box::new(sink)), closed, stats, Duration::ZERO), wire)
+        (MediaIo::new(Input::Queue(rx), Output::Direct(Box::new(sink)), closed, stats, Duration::ZERO), wire)
     }
 
     fn indexed(i: u16) -> Frame {
@@ -968,7 +1121,7 @@ mod tests {
     fn queue_output_drops_when_full_and_counts_it() {
         let (_in_tx, in_rx) = mpsc::channel(1);
         let (out_tx, _out_rx) = mpsc::channel(QUEUE);
-        let mut io = MediaIo::new(in_rx, Output::Queue(out_tx), CancellationToken::new(), Arc::default(), Duration::ZERO);
+        let mut io = MediaIo::new(Input::Queue(in_rx), Output::Queue(out_tx), CancellationToken::new(), Arc::default(), Duration::ZERO);
         assert!(!io.emit(None), "no frame: nothing queued (the writer sends silence)");
         for _ in 0..QUEUE {
             assert!(io.emit(Some([1u8; FRAME_SIZE])));
@@ -982,14 +1135,21 @@ mod tests {
     fn check_dead_is_only_for_direct_output_with_a_timeout() {
         let (_in_tx, in_rx) = mpsc::channel(1);
         let (out_tx, _out_rx) = mpsc::channel(QUEUE);
-        let mut q = MediaIo::new(in_rx, Output::Queue(out_tx), CancellationToken::new(), Arc::default(), Duration::from_millis(1));
+        let mut q =
+            MediaIo::new(Input::Queue(in_rx), Output::Queue(out_tx), CancellationToken::new(), Arc::default(), Duration::from_millis(1));
         std::thread::sleep(Duration::from_millis(5));
         assert!(!q.check_dead("t"), "the queue's writer task checks it");
         let (mut d, _) = direct_io(SinkResult::Sent);
         assert!(!d.check_dead("t"), "dead_after 0: never");
         let (_in_tx, in_rx) = mpsc::channel(1);
         let sink = CountingSink { sent: Arc::default(), reply: SinkResult::Sent };
-        let mut d = MediaIo::new(in_rx, Output::Direct(Box::new(sink)), CancellationToken::new(), Arc::default(), Duration::from_millis(1));
+        let mut d = MediaIo::new(
+            Input::Queue(in_rx),
+            Output::Direct(Box::new(sink)),
+            CancellationToken::new(),
+            Arc::default(),
+            Duration::from_millis(1),
+        );
         std::thread::sleep(Duration::from_millis(5));
         assert!(d.check_dead("t") && d.closed.is_cancelled());
         assert!(!d.check_dead("t"), "declared once");

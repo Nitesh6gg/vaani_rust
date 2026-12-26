@@ -3,7 +3,7 @@
 //! RTP bytes are read only in `Depacketizer::push` and written only in `Packetizer::packet` (where SRTP would go).
 
 use super::g711::{self, Downsampler, Upsampler};
-use crate::media::call::{FrameSink, INBOUND_QUEUE, MediaIo, MediaStats, Output, SinkResult, new_ticker};
+use crate::media::call::{FrameSink, INBOUND_QUEUE, Input, MediaIo, MediaStats, Output, SinkResult, new_ticker};
 use crate::media::{FRAME_INTERVAL, Frame, SILENCE};
 use crate::metrics;
 use std::net::SocketAddr;
@@ -172,7 +172,7 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
                 tracing::error!(call_id = %call_id, event = "media.socket_failed", error = %e,
                     "could not clone the RTP socket for direct output; ending call media");
                 closed.cancel();
-                return MediaIo::new(in_rx, Output::Queue(mpsc::channel(1).0), closed, stats, Duration::ZERO);
+                return MediaIo::new(Input::Queue(in_rx), Output::Queue(mpsc::channel(1).0), closed, stats, Duration::ZERO);
             }
         }
     } else {
@@ -184,7 +184,7 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
 
     if let Some(socket) = sender {
         let sink = RtpSink { socket, remote, packetizer: Packetizer::new(codec, rand::random()), buf: [0u8; PACKET] };
-        return MediaIo::new(in_rx, Output::Direct(Box::new(sink)), closed, stats, Duration::ZERO);
+        return MediaIo::new(Input::Queue(in_rx), Output::Direct(Box::new(sink)), closed, stats, Duration::ZERO);
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<Frame>(QUEUE);
@@ -226,7 +226,7 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
         }
     });
 
-    MediaIo::new(in_rx, Output::Queue(out_tx), closed, stats, Duration::ZERO)
+    MediaIo::new(Input::Queue(in_rx), Output::Queue(out_tx), closed, stats, Duration::ZERO)
 }
 
 /// The socket for the reader, and a clone of it for sending from a shard's tick. The clone is a plain non-blocking socket:
@@ -365,6 +365,14 @@ async fn read_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A queue-mode call's caller-audio queue.
+    fn queue(io: &mut MediaIo) -> &mut mpsc::Receiver<Frame> {
+        match &mut io.input {
+            Input::Queue(rx) => rx,
+            Input::Direct(_) => panic!("expected a queue-mode call"),
+        }
+    }
     use crate::sip::g711;
     use std::sync::atomic::Ordering::Relaxed;
     use tokio::net::UdpSocket;
@@ -502,7 +510,7 @@ mod tests {
         }
         let mut got = 0;
         poll_until("caller frames", || {
-            while io.inbound.try_recv().is_ok() {
+            while queue(&mut io).try_recv().is_ok() {
                 got += 1;
             }
             got >= 45
@@ -555,15 +563,15 @@ mod tests {
         let (peer, stray) = pair().await;
         let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), false);
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), io.inbound.recv()).await.expect("the peer's audio is heard");
+        tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the peer's audio is heard");
         let before = metrics::RTP_DROPPED[metrics::RTP_DROPPED_SOURCE].load(Relaxed);
         for seq in 2..12 {
             stray.send_to(&rtp(0, seq, &[0xff; 160]), our_addr).await.unwrap();
         }
         // The peer's next packet comes after all ten: once it is heard, the strays have all been read.
         peer.send_to(&rtp(0, 2, &[0xff; 160]), our_addr).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), io.inbound.recv()).await.expect("the peer's second packet");
-        assert!(io.inbound.try_recv().is_err(), "a stray packet was played");
+        tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the peer's second packet");
+        assert!(queue(&mut io).try_recv().is_err(), "a stray packet was played");
         assert_eq!(io.stats.rtp_dropped_source.load(Relaxed), 10);
         assert!(
             metrics::RTP_DROPPED[metrics::RTP_DROPPED_SOURCE].load(Relaxed) >= before + 10,
@@ -579,7 +587,7 @@ mod tests {
         let (peer, stray) = pair().await;
         let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), false);
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), io.inbound.recv()).await.expect("the peer's audio is heard");
+        tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the peer's audio is heard");
         // The peer goes quiet; something else keeps sending well-formed audio to our port.
         for seq in 2..20 {
             stray.send_to(&rtp(0, seq, &[0xff; 160]), our_addr).await.unwrap();
@@ -598,7 +606,7 @@ mod tests {
         let our_addr = ours.local_addr().unwrap();
         let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), true);
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), io.inbound.recv()).await.expect("the caller is heard in direct mode too");
+        tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the caller is heard in direct mode too");
         let mut buf = [0u8; 2048];
         assert!(peer.try_recv_from(&mut buf).is_err(), "no writer task: nothing is sent until the shard emits");
         let mut got = Vec::new();
@@ -627,7 +635,7 @@ mod tests {
         let r = tokio::time::timeout(Duration::from_secs(1), sdp_said.recv_from(&mut buf)).await;
         assert!(matches!(r, Ok(Ok((172, _)))), "before the latch: the SDP's address");
         actual.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), io.inbound.recv()).await.expect("heard, so latched");
+        tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("heard, so latched");
         for _ in 0..3 {
             io.emit(None);
             let r = tokio::time::timeout(Duration::from_secs(1), actual.recv_from(&mut buf)).await;
