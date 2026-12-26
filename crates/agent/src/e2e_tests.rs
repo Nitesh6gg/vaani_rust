@@ -1258,6 +1258,9 @@ async fn learned_rig(mode: super::talker::GateMode) -> Rig {
     assert_eq!(collect_tone(&mut r, 150, Duration::from_secs(10)).await, 150, "the opening plays in full");
     tokio::time::sleep(Duration::from_millis(200)).await;
     speak(&r, 9000, 25).await;
+    // The transcript comes after the speech, as on a real line (Sarvam: ~0.7 s): sent at once, a slow runner can still be
+    // hearing the turn's last frames when the reply starts, pause it on them and resume it 2 s later from its start.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     r.stt_tx.send(r#"{"type":"data","data":{"transcript":"मुझे मदद चाहिए"}}"#.into()).unwrap();
     assert!(collect_tone(&mut r, 5, Duration::from_secs(5)).await >= 5, "the reply to it is playing");
     // Clear of the caller's turn: an utterance is measured from 300 ms before its speech start.
