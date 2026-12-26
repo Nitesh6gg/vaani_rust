@@ -1037,7 +1037,8 @@ check (1,183) and the shards' own 32 ticks (68) are left.
   costs back about a seventh of what the timers and wake-ups saved at 2,000 calls.
 - Shard stepping itself costs about 0.01 per call more than the per-call loops' stepping.
 - Left over: the read loop's dead-media check still runs its own `Interval` per call with shards on (1.1% of samples),
-  although the shard runs the same check (`MediaIo::check_dead`). A candidate to drop in shard mode; not measured.
+  although the shard runs the same check (`MediaIo::check_dead`). **Dropped in shard mode since** (the reader starts with
+  no dead check when the media is direct; old mode keeps it); not re-measured.
 
 Raw files on .88: `~/lt2/*a4p*` (`perf_*.data`, `stk_*.txt` perf script, `cls_*.txt` parts, `pstat_*.txt`,
 `m0_`/`m1_` metrics snapshots); scripts `~/classify_a4.py`, `~/a4table.py`; engine logs `~/lt3/en_a4p*.log`.

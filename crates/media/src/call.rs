@@ -300,7 +300,8 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
             }
         };
         let (rd, wr) = stream.into_split();
-        tokio::spawn(read_loop(call_id.clone(), rd, in_tx, dead_after, cancel, closed.clone(), stats.clone()));
+        // No dead check in the reader: the shard's tick runs `MediaIo::check_dead` every 20 ms, and the sink never blocks.
+        tokio::spawn(read_loop(call_id.clone(), rd, in_tx, Duration::ZERO, cancel, closed.clone(), stats.clone()));
         let sink = SocketSink {
             call_id,
             socket,
@@ -481,7 +482,7 @@ async fn read_loop(
     tokio::pin!(closed_fut);
     // No per-frame deadline: the writer's tick declares dead media within 20 ms of `dead_after`. This slow check (every
     // quarter of `dead_after`, not re-armed per frame) covers a writer blocked on a peer that stopped reading, which can't
-    // reach its tick.
+    // reach its tick. Direct output passes 0: the shard checks, and its sink never blocks.
     let watching = !dead_after.is_zero();
     let mut check = time::interval(if watching { dead_after / 4 } else { Duration::from_secs(3600) });
     check.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -627,6 +628,23 @@ mod tests {
         }
         assert!(io.closed.is_cancelled(), "a silent peer must be declared dead soon after dead_after");
         assert!(crate::metrics::MEDIA_WATCHDOG_TIMEOUTS.load(Relaxed) > before);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn direct_media_leaves_the_dead_check_to_the_shard() {
+        // With direct output the shard's tick runs `check_dead` every 20 ms, so the reader keeps no timer of its own (it
+        // cost ~1% of the CPU in the Dec 26 profile). Nothing steps this call: a silent peer must not be closed by the
+        // reader, and the shard's check closes it.
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
+        let (srv, _) = lis.accept().await.unwrap();
+        let cancel = CancellationToken::new();
+        let mut io = spawn("t".into(), srv, Duration::from_millis(60), cancel.clone(), true);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!io.closed.is_cancelled(), "the reader declared the media dead itself: it still runs its own dead-media timer");
+        assert!(io.check_dead("t"), "the shard's check declares the silent peer dead");
+        assert!(io.closed.is_cancelled());
         cancel.cancel();
     }
 
