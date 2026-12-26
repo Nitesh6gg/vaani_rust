@@ -9,6 +9,7 @@ use crate::campaign::runner::Probe;
 use crate::config::Config;
 use crate::dograh::Store;
 use crate::dograh::run::RunCall;
+use crate::media::call::MediaMode;
 use crate::media::ports::PortAllocator;
 use crate::metrics;
 use anyhow::{Context, Result};
@@ -198,7 +199,14 @@ impl Shared {
             }
         };
 
-        let media = media::spawn(id.clone(), socket, remote, codec, cancel.child_token(), self.runner.direct_media());
+        let media = media::spawn(
+            id.clone(),
+            socket,
+            remote,
+            codec,
+            cancel.child_token(),
+            if self.runner.direct_media() { MediaMode::Direct } else { MediaMode::Tasks },
+        );
         tracing::info!(call_id = %id, component = "media", event = "media.started", remote = %remote, codec = ?codec, "RTP media running");
         let stats = media.stats.clone();
         if self.cfg.media_dead_timeout > Duration::ZERO {

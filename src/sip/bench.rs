@@ -15,7 +15,7 @@ use crate::agent::{
     shards::{Shards, Steppable},
 };
 use crate::config::{Config, Telephony};
-use crate::media::call::{MediaIo, new_ticker};
+use crate::media::call::{MediaIo, MediaMode, new_ticker};
 use crate::metrics;
 use rsipstack::sip::StatusCodeKind;
 use std::sync::Arc;
@@ -166,7 +166,14 @@ async fn bench_sip_calls() {
             };
             let (remote, codec) = parse_sdp(&answer).unwrap();
             let call_cancel = cancel.child_token();
-            let mut io = super::media::spawn(id.clone(), socket, remote, codec, call_cancel.clone(), shards.is_some());
+            let mut io = super::media::spawn(
+                id.clone(),
+                socket,
+                remote,
+                codec,
+                call_cancel.clone(),
+                if shards.is_some() { MediaMode::Direct } else { MediaMode::Tasks },
+            );
             active.fetch_add(1, Relaxed);
             if let Some(shards) = shards {
                 shards.run_call(Box::new(EchoCall { id, io, cancel: call_cancel.clone() }), call_cancel).await;
