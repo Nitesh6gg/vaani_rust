@@ -185,3 +185,26 @@ the whole run (driver: `~/lt/run.sh` on .88). Production showed `vaani_calls_act
   ports: 13 / 37 / 89 setups failed with "bind media port: Address already in use", plus 49 gaps at 4 workers. With
   `MEDIA_PORT_BASE=10000` every setup succeeded and the gaps were gone. Production's media ports (20000–23999) are below
   the ephemeral range. Keep any `MEDIA_PORT_BASE` range out of it.
+
+## tickbench receive modes (shard receive, stage 0)
+
+`crates/media/examples/tickbench.rs` also measures the receive side alone, over real UDP sockets (one per call, on
+consecutive ports), without the engine: is a shard reading its calls' sockets on its tick cheaper than a reader task per
+call?
+
+- `--mode send --calls N --to <ip>:<first_port>`: the sender, one 172-byte packet per call every 20 ms from one task;
+  runs until killed. Run it in another process, on another box for real numbers (on .88, from .82), so its CPU isn't
+  in the receiver's.
+- `--mode recv-tasks --calls N --listen <ip>:<first_port> --shards K --secs S`: a reader task per socket pushes each
+  packet into a cap-50 channel; K shards drain them on their 20 ms tick (today's receive path with `MEDIA_SHARDS` on).
+- `--mode recv-shards ...` (same flags): K shards read their calls' non-blocking std sockets (out of tokio's epoll)
+  until `WouldBlock` on each tick.
+
+Both only count packets. The line adds `packets=` (received by the shards in the window) to the usual `cpu_cores`,
+`ctx_switches_per_s` and `late_pct`. Raise `ulimit -n` above N first (one socket per call), and keep the ports below
+the ephemeral range (32768–60999) and clear of the engine's media ports.
+
+```
+tickbench --mode send --calls 2000 --to 192.168.26.88:26000                                   # on .82
+TOKIO_WORKER_THREADS=8 tickbench --mode recv-shards --calls 2000 --listen 0.0.0.0:26000 --shards 32 --secs 30   # on .88
+```
