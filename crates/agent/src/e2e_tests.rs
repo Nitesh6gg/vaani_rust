@@ -103,6 +103,7 @@ async fn rig_full(
         barge_in_enabled: true,
         barge_in_min_speech: Duration::ZERO,
         barge_in_guard: Duration::ZERO,
+        talker_gate: None,
         post_cut_silence: Duration::from_millis(100),
         stt_flush_after: Duration::ZERO,
         stt_gate: None,
@@ -436,6 +437,7 @@ async fn bench_concurrent_agents() {
             barge_in_enabled: true,
             barge_in_min_speech: Duration::from_millis(200),
             barge_in_guard: Duration::from_millis(300),
+            talker_gate: None,
             post_cut_silence: Duration::from_millis(1200),
             stt_flush_after: Duration::ZERO,
             stt_gate: None,
@@ -1178,4 +1180,65 @@ async fn a_transcript_between_ticks_is_acted_on_in_shard_mode() {
     }
     r.cancel.cancel();
     let _ = r.done.await.unwrap();
+}
+
+/// A rig with the talker gate in `mode` and a VAD that also hears quiet speech (hops louder than 500, about -36 dBFS),
+/// so a TV-level voice can pause the reply as it would on a real line.
+async fn talker_rig(mode: super::talker::GateMode, tts_frames: usize) -> Rig {
+    let wf =
+        Workflow { start: 0, nodes: vec![Node { name: "start".into(), prompt: "p".into(), allow_interrupt: true, ..Default::default() }] };
+    rig_tuned(
+        wf,
+        tts_frames,
+        |_| sse("Hello caller."),
+        move |c| {
+            c.talker_gate = Some(super::talker::TalkerGate { mode, offset_db: 12.0, floor_db: -38.0, ceiling_db: -22.0 });
+            c.vad = Box::new(VoteDetector::new(Box::new(|h| h.iter().all(|s| s.abs() > 500))));
+        },
+    )
+    .await
+}
+
+/// A frame of a constant amplitude (9000 ≈ -11 dBFS, the caller; 1500 ≈ -27 dBFS, a TV).
+fn level_frame(a: i16) -> Frame {
+    let mut f = SILENCE;
+    for c in f.chunks_exact_mut(2) {
+        c.copy_from_slice(&a.to_le_bytes());
+    }
+    f
+}
+
+/// `n` frames of amplitude `a`, one every 20 ms.
+async fn speak(r: &Rig, a: i16, n: usize) {
+    for _ in 0..n {
+        r.inbound.send(level_frame(a)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_said_while_the_agent_listens_teaches_the_callers_level() {
+    let mut r = talker_rig(super::talker::GateMode::Shadow, 10).await;
+    assert_eq!(collect_tone(&mut r, 10, Duration::from_secs(5)).await, 10, "the opening plays");
+    tokio::time::sleep(Duration::from_millis(200)).await; // the agent is listening
+    speak(&r, 9000, 25).await;
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"मुझे मदद चाहिए"}}"#.into()).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    let learned = s.talker_ref_db.expect("a turn said while the agent listened is learned");
+    assert!((learned - -11.2).abs() < 2.0, "{learned}");
+}
+
+#[tokio::test]
+async fn speech_over_the_agent_does_not_teach_the_callers_level() {
+    let mut r = talker_rig(super::talker::GateMode::Shadow, 100).await; // 2 s of reply
+    assert!(collect_tone(&mut r, 5, Duration::from_secs(5)).await >= 5, "the reply is playing");
+    speak(&r, 9000, 25).await; // over the agent: pauses it
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"रुकिए एक मिनट"}}"#.into()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert_eq!(s.talker_ref_db, None, "speech over the agent may be someone else: it never teaches the level");
 }

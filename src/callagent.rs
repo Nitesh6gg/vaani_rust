@@ -134,6 +134,7 @@ impl Prepared {
             barge_in_enabled: cfg.barge_in_enabled,
             barge_in_min_speech: cfg.barge_in_min_speech,
             barge_in_guard: cfg.barge_in_guard,
+            talker_gate: cfg.talker_gate,
             post_cut_silence: cfg.post_cut_silence,
             stt_flush_after: cfg.stt_flush_after,
             stt_gate: cfg.stt_speech_only.then_some(GateConfig {
@@ -175,6 +176,7 @@ pub fn log_summary(id: &str, duration: Duration, s: &calllog::Summary, stats: &M
     tracing::info!(call_id = %id, component = "agent", event = "call.summary", duration_s = duration.as_secs_f64().round() as u64,
         disposition = s.end_reason.unwrap_or(calllog::USER_HANGUP), user_turns = s.user_turns, agent_replies = s.agent_replies,
         bargeins = s.barge_ins, pauses = s.pauses, false_interruptions = s.false_interruptions,
+        talker_ref_db = s.talker_ref_db,
         held_speech = s.held_speech, held_delivered = s.held_delivered, nodes = ?s.nodes_visited,
         recording_bytes = s.recording.pcm_len(), stt_audio_s = (s.stt_seconds * 10.0).round() / 10.0,
         reply_latency_p50_ms = p50, reply_latency_p95_ms = p95,

@@ -85,6 +85,20 @@ impl Agent {
         if !self.caller_heard && crate::media::rms(pcm) >= AUDIBLE_RMS {
             self.caller_heard = true;
         }
+        if self.cfg.talker_gate.is_some() {
+            self.talker.frame(Instant::now(), pcm);
+        }
+    }
+
+    /// The level of the utterance a transcript belongs to: from 300 ms before the STT heard speech start (its signal
+    /// comes late) to its speech end, or the last second when the STT sent no start.
+    pub(super) fn utterance_level(&self, speech_end: Option<Instant>) -> Option<f32> {
+        let now = Instant::now();
+        let from = match self.utterance_start() {
+            Some(s) => s.checked_sub(UTTERANCE_LEAD).unwrap_or(s),
+            None => now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+        };
+        self.talker.level(from, speech_end.unwrap_or(now))
     }
 
     pub(super) fn on_stt(&mut self, ev: SttEvent) {
@@ -123,6 +137,10 @@ impl Agent {
     fn on_final_transcript(&mut self, text: String, request_id: String) {
         tracing::info!(call_id = %self.id, event = "stt.transcript", request_id = %request_id, text = %text, "transcript received");
         let speech_end = self.speech_end_at.take();
+        // Said over the agent (speaking, preparing, or paused by it): it may be someone else, so it never teaches the
+        // caller's level.
+        let over_agent = self.paused || matches!(self.state, State::Speaking | State::Thinking);
+        let level = self.cfg.talker_gate.and_then(|_| self.utterance_level(speech_end));
         let ignore = |a: &Self, why: &str| {
             tracing::info!(call_id = %a.id, event = "stt.transcript.ignored", why, text = %text, "transcript ignored");
         };
@@ -179,6 +197,13 @@ impl Agent {
             State::Speaking => return ignore(self, "agent_speaking"),
             State::Thinking => return ignore(self, "agent_thinking"),
             _ => {}
+        }
+        if let Some(level) = level
+            && !over_agent
+        {
+            self.talker.learn(level);
+            tracing::info!(call_id = %self.id, event = "talker.learned", level_db = level, reference_db = self.talker.reference(),
+                "caller speech level learned");
         }
         let started = self.utterance_start();
         self.accept_user_turn(text, started, speech_end);

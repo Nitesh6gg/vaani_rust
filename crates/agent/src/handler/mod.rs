@@ -83,6 +83,8 @@ const HELLOS_CANNOT_HEAR: usize = 3;
 const AUDIBLE_RMS: f64 = 3.3;
 /// An STT speech start older than this belongs to an earlier utterance.
 const MAX_UTTERANCE_AGE: Duration = Duration::from_secs(60);
+/// Sarvam signals speech start a little after it begins: an utterance's level is measured from this much earlier.
+const UTTERANCE_LEAD: Duration = Duration::from_millis(300);
 
 /// Dograh's caller-silence instructions, added as user messages exactly as it does.
 const IDLE_FIRST: &str =
@@ -121,6 +123,8 @@ pub struct AgentConfig {
     pub stt_flush_after: Duration,
     /// `Some`: send the STT only the caller's speech (see `sttgate`).
     pub stt_gate: Option<GateConfig>,
+    /// `Some`: judge speech over the agent and its transcript against this caller's own level (`talker`).
+    pub talker_gate: Option<crate::talker::TalkerGate>,
     pub ack_filter: bool,
     pub ack_end_margin: Duration,
     /// 0 disables caller-silence handling.
@@ -347,6 +351,8 @@ struct Agent {
     replaying: bool,
     replay_idx: usize,
     held: Vec<Held>,
+    /// This caller's frame levels and learned speech level (fed only when the talker gate is set).
+    talker: crate::talker::Talker,
 
     // caller timing
     caller_speaking: bool,
@@ -577,6 +583,7 @@ impl Stepper {
         }
         let mut summary = a.log.into_summary();
         summary.recording_truncated = truncated;
+        summary.talker_ref_db = a.talker.reference();
         summary.recording = a.recorder.finish();
         (summary, finisher)
     }
@@ -649,6 +656,7 @@ impl Agent {
             replaying: false,
             replay_idx: 0,
             held: vec![],
+            talker: crate::talker::Talker::new(),
             caller_speaking: false,
             utt_start: None,
             speech_end_at: None,
