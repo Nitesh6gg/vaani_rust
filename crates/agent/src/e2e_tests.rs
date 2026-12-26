@@ -45,13 +45,26 @@ async fn rig(tts_frames: usize, allow_interrupt: bool, llm_text: &'static str) -
     rig_mode(tts_frames, allow_interrupt, llm_text, false).await
 }
 
+/// How a rig's call runs: its own task, through a media shard (`Shards::new(1)`), or through a shard that reads and writes
+/// a real AudioSocket connection (shard receive; the rig's `inbound`/`outbound` are bridged to the far end).
+#[derive(Clone, Copy, PartialEq)]
+enum RigMedia {
+    Run,
+    Shards,
+    Receive,
+}
+
 /// `rig`, with the agent run through a media shard (`Shards::new(1)`) when `via_shards`.
 async fn rig_mode(tts_frames: usize, allow_interrupt: bool, llm_text: &'static str, via_shards: bool) -> Rig {
+    rig_media(tts_frames, allow_interrupt, llm_text, if via_shards { RigMedia::Shards } else { RigMedia::Run }).await
+}
+
+async fn rig_media(tts_frames: usize, allow_interrupt: bool, llm_text: &'static str, via: RigMedia) -> Rig {
     let wf = Workflow {
         start: 0,
         nodes: vec![Node { name: "start".into(), prompt: "You are an agent.".into(), allow_interrupt, ..Default::default() }],
     };
-    rig_full(wf, tts_frames, move |_| sse(llm_text), |_| {}, via_shards).await
+    rig_full(wf, tts_frames, move |_| sse(llm_text), |_| {}, via).await
 }
 
 async fn rig_wf(wf: Workflow, tts_frames: usize, llm_reply: impl Fn(&serde_json::Value) -> String + Send + Sync + 'static) -> Rig {
@@ -64,7 +77,7 @@ async fn rig_tuned(
     llm_reply: impl Fn(&serde_json::Value) -> String + Send + Sync + 'static,
     tune: impl FnOnce(&mut AgentConfig),
 ) -> Rig {
-    rig_full(wf, tts_frames, llm_reply, tune, false).await
+    rig_full(wf, tts_frames, llm_reply, tune, RigMedia::Run).await
 }
 
 async fn rig_full(
@@ -72,7 +85,7 @@ async fn rig_full(
     tts_frames: usize,
     llm_reply: impl Fn(&serde_json::Value) -> String + Send + Sync + 'static,
     tune: impl FnOnce(&mut AgentConfig),
-    via_shards: bool,
+    via: RigMedia,
 ) -> Rig {
     let (tts_url, tts) = mock_tts(tts_frames).await;
     let (stt_url, stt_tx, stt_audio, stt_flushes) = mock_stt().await;
@@ -89,8 +102,11 @@ async fn rig_full(
 
     let (in_tx, in_rx) = mpsc::channel(crate::media::call::INBOUND_QUEUE);
     let (out_tx, out_rx) = mpsc::channel(5);
-    let media =
-        MediaIo::new(Input::Queue(in_rx), Output::Queue(out_tx), CancellationToken::new(), Arc::new(MediaStats::default()), Duration::ZERO);
+    let media = if via == RigMedia::Receive {
+        receive_media(in_rx, out_tx).await
+    } else {
+        MediaIo::new(Input::Queue(in_rx), Output::Queue(out_tx), CancellationToken::new(), Arc::new(MediaStats::default()), Duration::ZERO)
+    };
     let hangups = Arc::new(AtomicUsize::new(0));
     let h = hangups.clone();
 
@@ -123,7 +139,7 @@ async fn rig_full(
     };
     tune(&mut cfg);
     let io = AgentIo { media, stt, stt_events };
-    let done = if via_shards {
+    let done = if via != RigMedia::Run {
         let c = cancel.clone();
         tokio::spawn(async move { super::shards::Shards::new(1).run(cfg, io, c).await })
     } else {
@@ -553,7 +569,7 @@ async fn a_recorded_greeting_plays_without_tts_and_is_remembered_as_its_transcri
 
 async fn recorded_greeting_case(via_shards: bool) {
     let wf = Workflow { start: 0, nodes: vec![Node { greeting_clip: Some(clip("hello", 6, "Namaste!")), ..start_node() }] };
-    let mut r = rig_full(wf, 10, |_| sse("ok."), |_| {}, via_shards).await;
+    let mut r = rig_full(wf, 10, |_| sse("ok."), |_| {}, if via_shards { RigMedia::Shards } else { RigMedia::Run }).await;
     let order = heard(&mut r, 6, 0, Duration::from_secs(5)).await;
     assert_eq!(order, "c", "only the recording plays");
     assert!(r.tts.texts.lock().unwrap().is_empty(), "nothing was synthesized");
@@ -1138,8 +1154,8 @@ async fn a_panicking_agent_returns_the_agent_error_ending_and_cancels_the_call()
 }
 
 /// One scripted call (opening, one caller turn, its reply, hang-up) in the given mode; its summary.
-async fn scripted_call(via_shards: bool) -> super::calllog::Summary {
-    let mut r = rig_mode(10, true, "Hello caller.", via_shards).await;
+async fn scripted_call(via: RigMedia) -> super::calllog::Summary {
+    let mut r = rig_media(10, true, "Hello caller.", via).await;
     assert_eq!(collect_tone(&mut r, 10, Duration::from_secs(5)).await, 10, "the opening plays");
     tokio::time::sleep(Duration::from_millis(100)).await;
     r.stt_tx.send(r#"{"type":"data","data":{"transcript":"mujhe madad chahiye"}}"#.into()).unwrap();
@@ -1154,7 +1170,7 @@ async fn scripted_call(via_shards: bool) -> super::calllog::Summary {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shard_mode_summary_matches_run_mode() {
     // Both at once, so the script's own timing is the same for both.
-    let (run, shard) = tokio::join!(scripted_call(false), scripted_call(true));
+    let (run, shard) = tokio::join!(scripted_call(RigMedia::Run), scripted_call(RigMedia::Shards));
     assert_eq!(run.end_reason, shard.end_reason);
     assert_eq!((run.user_turns, run.agent_replies, run.barge_ins), (shard.user_turns, shard.agent_replies, shard.barge_ins));
     assert_eq!(run.nodes_visited, shard.nodes_visited);
@@ -1182,6 +1198,84 @@ async fn a_transcript_between_ticks_is_acted_on_in_shard_mode() {
     while r.llm_reqs.lock().unwrap().len() == asked {
         assert!(t.elapsed() < Duration::from_millis(500), "the transcript was not acted on within 500 ms");
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    r.cancel.cancel();
+    let _ = r.done.await.unwrap();
+}
+
+/// A Receive-mode call's media over a real loopback AudioSocket connection, with the rig's `inbound` written to the far end
+/// as frames and the far end's audio frames read into `outbound`.
+async fn receive_media(mut inbound: mpsc::Receiver<Frame>, outbound: mpsc::Sender<Frame>) -> MediaIo {
+    use crate::media::audiosocket;
+    let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far = tokio::net::TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
+    let (ours, _) = lis.accept().await.unwrap();
+    let media =
+        crate::media::call::spawn("t".into(), ours, Duration::ZERO, CancellationToken::new(), crate::media::call::MediaMode::Receive);
+    let (mut rd, mut wr) = far.into_split();
+    tokio::spawn(async move {
+        let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];
+        while let Some(f) = inbound.recv().await {
+            if audiosocket::write_frame(&mut wr, &mut scratch, audiosocket::KIND_SLIN16, &f).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok(frame) = audiosocket::read_frame(&mut rd).await {
+            if let audiosocket::Inbound::Audio(f) = frame
+                && outbound.send(f).await.is_err()
+            {
+                return;
+            }
+        }
+    });
+    media
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receive_mode_summary_matches_run_mode() {
+    // The A4 equality test with the call's media a real AudioSocket connection the shard reads (shard receive).
+    let (run, recv) = tokio::join!(scripted_call(RigMedia::Run), scripted_call(RigMedia::Receive));
+    assert_eq!(run.end_reason, recv.end_reason);
+    assert_eq!((run.user_turns, run.agent_replies, run.barge_ins), (recv.user_turns, recv.agent_replies, recv.barge_ins));
+    assert_eq!(run.nodes_visited, recv.nodes_visited);
+    let kinds = |s: &super::calllog::Summary| s.events.iter().map(|e| e.kind.clone()).collect::<Vec<_>>();
+    assert_eq!(kinds(&run), kinds(&recv), "the same events in the same order");
+    let offsets = |s: &super::calllog::Summary| {
+        let t0 = s.events.iter().map(super::calllog::event_sort_time).min().unwrap_or(0);
+        s.events.iter().map(|e| super::calllog::event_sort_time(e) - t0).collect::<Vec<_>>()
+    };
+    for (i, (a, b)) in offsets(&run).iter().zip(offsets(&recv)).enumerate() {
+        assert!((a - b).abs() <= 40, "event {i} ({}) at {a} ms in run mode, {b} ms with shard receive", run.events[i].kind);
+    }
+}
+
+#[tokio::test]
+async fn a_frame_written_between_ticks_is_heard_at_the_next_tick() {
+    // With the STT gate on, the STT is sent nothing while the line is quiet: loud frames written to the connection between
+    // two ticks reach it as soon as the next tick reads them. (Three frames: the STT client sends audio three frames at a
+    // time.)
+    let wf = Workflow { start: 0, nodes: vec![Node { greeting: "Hi.".into(), ..start_node() }] };
+    let mut r = rig_full(
+        wf,
+        2,
+        |_| sse("ok."),
+        |c| c.stt_gate = Some(GateConfig { preroll: Duration::from_millis(200), hangover: Duration::from_millis(200), rms_floor: 0.0 }),
+        RigMedia::Receive,
+    )
+    .await;
+    let _ = heard(&mut r, 0, 2, Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = r.stt_audio.load(SeqCst);
+    for _ in 0..3 {
+        r.inbound.send(loud()).await.unwrap();
+    }
+    let t = std::time::Instant::now();
+    while r.stt_audio.load(SeqCst) < before + 3 {
+        // Two ticks plus the STT's WebSocket hop, with room for a loaded test runner; never reading them would never pass.
+        assert!(t.elapsed() < Duration::from_millis(100), "the frames were not heard at the next tick");
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     r.cancel.cancel();
     let _ = r.done.await.unwrap();

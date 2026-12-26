@@ -9,7 +9,6 @@ use crate::campaign::runner::Probe;
 use crate::config::Config;
 use crate::dograh::Store;
 use crate::dograh::run::RunCall;
-use crate::media::call::MediaMode;
 use crate::media::ports::PortAllocator;
 use crate::metrics;
 use anyhow::{Context, Result};
@@ -68,7 +67,7 @@ impl Shared {
     pub(super) fn new(stack: Arc<SipStack>, cfg: Arc<Config>, store: Store, post: Arc<PostCall>) -> Arc<Self> {
         let ports = PortAllocator::new(0, (cfg.rtp_port_max.saturating_sub(cfg.rtp_port_min) / 2).max(1));
         let cfg_prepare = cfg.prepare_concurrency.max(1);
-        let (cfg_shards, cfg_profile) = (cfg.media_shards, cfg.shard_profile);
+        let (cfg_shards, cfg_profile, cfg_receive) = (cfg.media_shards, cfg.shard_profile, cfg.shard_receive);
         Arc::new(Self {
             stack,
             cfg,
@@ -79,7 +78,7 @@ impl Shared {
             stopping: CancellationToken::new(),
             overloaded: OnceLock::new(),
             prepare_sem: Semaphore::new(cfg_prepare),
-            runner: Runner::new(cfg_shards, cfg_profile),
+            runner: Runner::new(cfg_shards, cfg_profile, cfg_receive),
         })
     }
 
@@ -199,14 +198,7 @@ impl Shared {
             }
         };
 
-        let media = media::spawn(
-            id.clone(),
-            socket,
-            remote,
-            codec,
-            cancel.child_token(),
-            if self.runner.direct_media() { MediaMode::Direct } else { MediaMode::Tasks },
-        );
+        let media = media::spawn(id.clone(), socket, remote, codec, cancel.child_token(), self.runner.media_mode());
         tracing::info!(call_id = %id, component = "media", event = "media.started", remote = %remote, codec = ?codec, "RTP media running");
         let stats = media.stats.clone();
         if self.cfg.media_dead_timeout > Duration::ZERO {

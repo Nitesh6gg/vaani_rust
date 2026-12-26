@@ -12,7 +12,7 @@ use crate::{
     calllog::{self, Summary},
     extract::Finisher,
     handler::{AgentConfig, AgentIo, Stepper, agent_panicked},
-    media::FRAME_INTERVAL,
+    media::{FRAME_INTERVAL, call::MediaMode},
     metrics,
 };
 use std::{
@@ -34,29 +34,35 @@ pub enum Runner {
     /// `MEDIA_SHARDS=0`: each call's agent is a task with its own tick (`handler::run_guarded`), its media a reader and a
     /// writer task.
     Direct,
-    /// Each call is stepped by a shard, its media written from the shard's tick (no writer task).
-    Shards(Arc<Shards>),
+    /// Each call is stepped by a shard, its media written from the shard's tick (no writer task); with `receive`
+    /// (`SHARD_RECEIVE=1`) also read on it (no media task at all).
+    Shards(Arc<Shards>, bool),
 }
 
 impl Runner {
     /// 0 = `Direct`; otherwise that many shards (needs a tokio runtime: it starts them). `profile` (`SHARD_PROFILE=1`) times
-    /// the parts of every call step, for the slow-tick counters.
-    pub fn new(n: usize, profile: bool) -> Runner {
+    /// the parts of every call step, for the slow-tick counters. `receive` (`SHARD_RECEIVE=1`) has the shards read their
+    /// calls' sockets too; it needs shards and is ignored without them.
+    pub fn new(n: usize, profile: bool, receive: bool) -> Runner {
         if profile {
             profile::ON.store(true, Relaxed);
         }
-        if n == 0 { Runner::Direct } else { Runner::Shards(Shards::new(n)) }
+        if n == 0 { Runner::Direct } else { Runner::Shards(Shards::new(n), receive) }
     }
 
-    /// Whether calls' media should be spawned with direct output (a shard writes it).
-    pub fn direct_media(&self) -> bool {
-        matches!(self, Runner::Shards(_))
+    /// How calls' media should be spawned: two tasks (no shards), a shard writing it, or a shard reading and writing it.
+    pub fn media_mode(&self) -> MediaMode {
+        match self {
+            Runner::Direct => MediaMode::Tasks,
+            Runner::Shards(_, false) => MediaMode::Direct,
+            Runner::Shards(_, true) => MediaMode::Receive,
+        }
     }
 
     pub async fn run(&self, cfg: AgentConfig, io: AgentIo, cancel: CancellationToken) -> (Summary, Finisher) {
         match self {
             Runner::Direct => crate::handler::run_guarded(cfg, io, cancel).await,
-            Runner::Shards(s) => s.run(cfg, io, cancel).await,
+            Runner::Shards(s, _) => s.run(cfg, io, cancel).await,
         }
     }
 }
@@ -498,11 +504,15 @@ mod tests {
         id: String,
         io: crate::media::call::MediaIo,
         cancel: CancellationToken,
+        heard: Arc<AtomicUsize>,
     }
 
     impl Steppable for MediaCall {
         fn tick(&mut self) {
-            self.io.read_frames(&mut |_| ());
+            let heard = &self.heard;
+            self.io.read_frames(&mut |_| {
+                heard.fetch_add(1, SeqCst);
+            });
             self.io.emit(None);
         }
         fn done(&self) -> bool {
@@ -531,7 +541,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let io = spawn("r".into(), ours, Duration::ZERO, cancel.clone(), MediaMode::Receive);
         let shards = Shards::new(1);
-        let call = MediaCall { id: "r".into(), io, cancel: cancel.clone() };
+        let call = MediaCall { id: "r".into(), io, cancel: cancel.clone(), heard: Arc::default() };
         let (s, c) = (shards.clone(), cancel.clone());
         let done = tokio::spawn(async move { s.run_call(Box::new(call), c).await });
         let mut buf = [0u8; 4096];
@@ -549,5 +559,66 @@ mod tests {
         })
         .await;
         assert!(eof.is_ok(), "the far end sees the connection closed");
+    }
+
+    #[tokio::test]
+    async fn media_mode_follows_shards_and_receive() {
+        use crate::media::call::MediaMode;
+        assert_eq!(Runner::new(0, false, false).media_mode(), MediaMode::Tasks);
+        assert_eq!(Runner::new(0, false, true).media_mode(), MediaMode::Tasks, "receive needs shards: ignored without them");
+        assert_eq!(Runner::new(2, false, false).media_mode(), MediaMode::Direct);
+        assert_eq!(Runner::new(2, false, true).media_mode(), MediaMode::Receive);
+    }
+
+    /// A direct source that hands out one frame per read, or (`failing`) only counts its reads, as a socket that keeps
+    /// erroring does.
+    struct StubSource {
+        reads: Arc<AtomicUsize>,
+        failing: bool,
+    }
+
+    impl crate::media::call::FrameSource for StubSource {
+        fn read(&mut self, out: &mut dyn FnMut(crate::media::Frame)) -> crate::media::call::SourceState {
+            self.reads.fetch_add(1, SeqCst);
+            if !self.failing {
+                out(crate::media::SILENCE);
+            }
+            crate::media::call::SourceState::Open
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_socket_does_not_stall_its_neighbour() {
+        use crate::media::call::{Input, MediaIo, MediaStats, Output};
+        let shards = Shards::new(1);
+        let mut calls = Vec::new();
+        for (id, failing) in [("a", true), ("b", false)] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let source = StubSource { reads: reads.clone(), failing };
+            let (out, _rx) = tokio::sync::mpsc::channel(1);
+            let io = MediaIo::new(
+                Input::Direct(Box::new(source)),
+                Output::Queue(out),
+                CancellationToken::new(),
+                Arc::new(MediaStats::default()),
+                Duration::ZERO,
+            );
+            let (cancel, heard) = (CancellationToken::new(), Arc::new(AtomicUsize::new(0)));
+            let call = MediaCall { id: id.into(), io, cancel: cancel.clone(), heard: heard.clone() };
+            let (s, c) = (shards.clone(), cancel.clone());
+            let done = tokio::spawn(async move { s.run_call(Box::new(call), c).await });
+            calls.push((reads, heard, cancel, done));
+        }
+        poll_until("both on the shard", Duration::from_secs(1), || calls.iter().all(|c| c.0.load(SeqCst) > 0)).await;
+        let (a0, b0, heard0) = (calls[0].0.load(SeqCst), calls[1].0.load(SeqCst), calls[1].1.load(SeqCst));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (a_reads, b_reads) = (calls[0].0.load(SeqCst) - a0, calls[1].0.load(SeqCst) - b0);
+        let b_heard = calls[1].1.load(SeqCst) - heard0;
+        assert!(a_reads >= 10, "the failing call is still read every tick ({a_reads} in 300 ms)");
+        assert!(b_reads >= 10 && b_heard == b_reads, "the healthy call is heard every tick ({b_heard} of {b_reads} reads)");
+        for (_, _, cancel, done) in calls {
+            cancel.cancel();
+            done.await.unwrap();
+        }
     }
 }

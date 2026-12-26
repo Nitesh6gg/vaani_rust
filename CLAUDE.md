@@ -17,7 +17,7 @@ The crate roots alias their neighbours (`use vaani_media as media;`), so paths r
 - `crates/agent/src/` — `handler/` (the per-call state machine: `mod.rs` the tick and events, `listening.rs`, `speaking.rs`,
   `interrupt.rs`, `timers.rs`, `turn.rs`), `vad.rs` (Earshot), `workflow.rs`, `backchannel.rs`,
   `calllog.rs` (Dograh's call-history events + summary), `recorder.rs` (mono mix + WAV), `recordings.rs` (`●`/`▸` reply router),
-  `shards.rs` (media shards, `MEDIA_SHARDS`: N tasks with one 20 ms clock each stepping their calls; `Runner` picks shards or a task per call)
+  `shards.rs` (media shards, `MEDIA_SHARDS`: N tasks with one 20 ms clock each stepping their calls; `Runner` picks shards or a task per call, and the `MediaMode`: with `SHARD_RECEIVE=1` the shard also reads each call's socket)
 - `src/dograh/` — Postgres reads: `store.rs`, `workflow.rs`, `services.rs`, `tools.rs`, `template.rs`;
   writes: `run.rs` (`workflow_runs`); MinIO: `storage.rs` (SigV4), `recordings.rs` (clips via ffmpeg)
 - `src/campaign/` — outbound campaigns (`docs/architecture/OUTBOUND.md`): `runner.rs` the dialer, `limiter.rs` Redis counters, `testcall.rs`;
@@ -42,7 +42,9 @@ The crate roots alias their neighbours (`use vaani_media as media;`), so paths r
 4. **Two tasks per call** (reader, writer) joined to the agent by bounded channels (agent audio out: cap 5; caller audio in:
    cap 50, and the agent's tick takes EVERY frame waiting, `Agent::hear_late`, never one per tick) — or, with `MEDIA_SHARDS>0`,
    **one reader task per call, and its media stepped by a shard** (one 20 ms interval per shard, `crates/agent/src/shards.rs`;
-   the frame goes out from the shard's tick through a non-blocking `FrameSink`, no writer task); never a task per frame.
+   the frame goes out from the shard's tick through a non-blocking `FrameSink`, no writer task) — or, with `MEDIA_SHARDS>0`
+   and `SHARD_RECEIVE=1`, **no task per call for media**: the shard reads each call's own socket without blocking
+   (`FrameSource`, the socket out of tokio's epoll) and writes its frame on the same tick; never a task per frame.
 5. **One shared HTTP client** (`ai::llm::http()`, HTTP/2, 200 idle/host). No per-request clients.
 6. **One ARI WebSocket per process** (`ari::run_events`).
 7. **Barge-in = 5 cuts, only once CONFIRMED** (`Agent::confirm_interruption` → `cut_reply`): stop feeding

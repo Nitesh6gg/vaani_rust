@@ -898,4 +898,34 @@ mod tests {
         assert_eq!(o, Outcome { status: "no_caller_audio", ..Outcome::connected() });
         assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "agent");
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sip_call_runs_with_shard_receive() {
+        let Some(mut a) = answered_with("t_sip_receive", ANSWER, 10, "{}", |c| {
+            c.media_shards = 2;
+            c.shard_receive = true;
+        })
+        .await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        poll_until("the agent's RTP", || a.r.peer.rtp_received() > 10).await;
+        poll_until("the greeting", || !a.llm_reqs.lock().unwrap().is_empty()).await;
+        let before = a.r.peer.rtp_received();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let n = a.r.peer.rtp_received() - before;
+        assert!((14..=26).contains(&n), "{n} RTP packets in 400 ms with shard receive");
+        // RTP both ways: the shard reads the peer's tone from the socket.
+        let read_before = metrics::RTP_PACKETS_IN.load(std::sync::atomic::Ordering::Relaxed);
+        a.r.peer.send_rtp_tone(25).await;
+        poll_until("the tone read", || metrics::RTP_PACKETS_IN.load(std::sync::atomic::Ordering::Relaxed) >= read_before + 25).await;
+        assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
+        assert_eq!(a.r.outcome().await, Outcome::connected());
+        let summary = logs::wait_for(&id, "call.summary").await;
+        assert_eq!(summary["disposition"], "user_hangup", "{summary:?}");
+        a.wait_completed().await;
+        assert_released(&a.r).await;
+    }
 }

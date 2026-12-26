@@ -143,6 +143,12 @@ async fn bench_sip_calls() {
     // BENCH_SHARDS=N: each call's echo is stepped by one of N shards, its RTP sent from the shard's tick (A4).
     let bench_shards: usize = std::env::var("BENCH_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let shards = (bench_shards > 0).then(|| Shards::new(bench_shards));
+    // BENCH_RECEIVE=1 (with BENCH_SHARDS): the shards also read each call's RTP socket (shard receive): no media task.
+    let mode = match (shards.is_some(), std::env::var("BENCH_RECEIVE").is_ok_and(|v| v == "1")) {
+        (false, _) => MediaMode::Tasks,
+        (true, false) => MediaMode::Direct,
+        (true, true) => MediaMode::Receive,
+    };
     let mut pace = tokio::time::interval(Duration::from_millis(1000 / CPS));
     let mut calls = Vec::new();
     for i in 0..n {
@@ -166,14 +172,7 @@ async fn bench_sip_calls() {
             };
             let (remote, codec) = parse_sdp(&answer).unwrap();
             let call_cancel = cancel.child_token();
-            let mut io = super::media::spawn(
-                id.clone(),
-                socket,
-                remote,
-                codec,
-                call_cancel.clone(),
-                if shards.is_some() { MediaMode::Direct } else { MediaMode::Tasks },
-            );
+            let mut io = super::media::spawn(id.clone(), socket, remote, codec, call_cancel.clone(), mode);
             active.fetch_add(1, Relaxed);
             if let Some(shards) = shards {
                 shards.run_call(Box::new(EchoCall { id, io, cancel: call_cancel.clone() }), call_cancel).await;

@@ -129,6 +129,9 @@ pub struct Config {
     pub media_shards: usize,
     /// SHARD_PROFILE=1: time the parts of every shard call step, for the slow-tick counters (a diagnostic; default 0).
     pub shard_profile: bool,
+    /// SHARD_RECEIVE=1: with MEDIA_SHARDS, each shard reads its calls' sockets on its tick, so a call has no media task
+    /// (shard receive). Ignored, with a warning at start, when MEDIA_SHARDS=0. Default 0.
+    pub shard_receive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,6 +289,7 @@ impl Config {
             sip_peer_invite_rate: get_num("SIP_PEER_INVITE_RATE", 20)?,
             media_shards: parse_media_shards(&get("MEDIA_SHARDS", "0"), worker_threads(), cpus())?,
             shard_profile: get("SHARD_PROFILE", "0") == "1",
+            shard_receive: parse_shard_receive(&get("SHARD_RECEIVE", SHARD_RECEIVE_DEFAULT)),
         };
         c.validate()?;
         c.check_ports(ephemeral_ports())?;
@@ -405,6 +409,13 @@ fn parse_port_range(s: &str) -> Option<(u16, u16)> {
     Some((it.next()?.ok()?, it.next()?.ok()?))
 }
 
+const SHARD_RECEIVE_DEFAULT: &str = "0";
+
+/// SHARD_RECEIVE: "1" is on, anything else off.
+fn parse_shard_receive(v: &str) -> bool {
+    v.trim() == "1"
+}
+
 /// MEDIA_SHARDS: "0", a number of shards, or "auto" (4 × the tokio workers: `workers`, else the CPUs).
 fn parse_media_shards(v: &str, workers: Option<usize>, cpus: usize) -> Result<usize> {
     match v.trim().to_ascii_lowercase().as_str() {
@@ -496,6 +507,7 @@ impl Config {
             sip_peer_invite_rate: 20,
             media_shards: 0,
             shard_profile: false,
+            shard_receive: false,
         }
     }
 }
@@ -506,6 +518,14 @@ mod tests {
 
     fn valid() -> Config {
         Config::for_test("postgres://x")
+    }
+
+    #[test]
+    fn shard_receive_parses_and_defaults_off() {
+        assert!(!parse_shard_receive(SHARD_RECEIVE_DEFAULT), "unset: off");
+        assert!(parse_shard_receive("1"));
+        assert!(!parse_shard_receive("0"));
+        assert!(parse_shard_receive(" 1 "));
     }
 
     #[test]

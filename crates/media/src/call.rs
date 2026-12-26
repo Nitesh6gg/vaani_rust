@@ -55,7 +55,8 @@ pub struct MediaStats {
     pub partial_writes: AtomicU64,
     /// When the media connection was set up: the offsets below count from here.
     origin: std::time::Instant,
-    /// Offsets (ms) of the first and the latest caller frame; `NEVER` until one arrives.
+    /// Offsets (ms) of the first and the latest caller frame; `NEVER` until one arrives. Stamped when the frame is read:
+    /// by the reader task as it arrives, or (shard receive) by the shard on its tick, so accurate to one tick (20 ms) there.
     first_in_ms: AtomicU64,
     last_in_ms: AtomicU64,
     /// The longest wait (ms) between two caller frames.

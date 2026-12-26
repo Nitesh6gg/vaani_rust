@@ -75,6 +75,16 @@ and it makes C1 and C2 possible. Changes invariant 4 (two tasks per call): needs
 per-core ticker still uses `MissedTickBehavior::Skip`). Packets leave in one burst per 20 ms; fine on a LAN, and it can be
 split into 4 groups 5 ms apart if a peer minds.
 
+**A5. Shard receive: the shard reads each call's socket (follows A4).** With shards on, a call's audio out leaves from its
+shard's tick, but its audio in still goes through a reader task that every caller packet wakes (50 a second per call),
+only to queue the frame for the next tick. `SHARD_RECEIVE=1` removes that task: on each tick the shard reads whatever has
+arrived on each of its calls' own sockets (one read for AudioSocket, one `recvmmsg` for RTP), with the socket out of
+tokio's epoll. It keeps one socket per call (invariant 9), so unlike C2 no caller's audio can reach another call, and it
+works on the Asterisk path too. Design `docs/superpowers/specs/2026-12-26-shard-receive-design.md`.
+**Status (Dec 26):** stage 0 passed (`tickbench`: 60–65% less receive CPU, `BENCHMARK.md` "Shard receive, stage 0");
+built behind `SHARD_RECEIVE` (default 0). Next: Gate 1 on the real engine (the A4 Gate 2 method, 0 against 1), then
+Gate 2 (SIP bench, real calls, a campaign). Upper-bound estimate from stage 0: about 10% of the engine at 2,000 calls.
+
 ### B. Rust code and data structures
 
 **B1. Shared counters fight over memory (hidden cost).** Some metrics counters and the pacer drift histogram are global
