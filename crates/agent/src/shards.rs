@@ -492,4 +492,62 @@ mod tests {
             c.done.await.unwrap();
         }
     }
+
+    /// A call whose media is a real connection: each tick reads the caller's frames and sends one, as a `Stepper` does.
+    struct MediaCall {
+        id: String,
+        io: crate::media::call::MediaIo,
+        cancel: CancellationToken,
+    }
+
+    impl Steppable for MediaCall {
+        fn tick(&mut self) {
+            self.io.read_frames(&mut |_| ());
+            self.io.emit(None);
+        }
+        fn done(&self) -> bool {
+            self.cancel.is_cancelled() || self.io.closed.is_cancelled()
+        }
+        fn call_id(&self) -> &str {
+            &self.id
+        }
+        fn finish(self: Box<Self>) -> (Summary, Finisher) {
+            (Summary::default(), Finisher::none(self.id.clone(), LlmClient::new("http://127.0.0.1:1", "k", "m")))
+        }
+        fn on_panic(&self) -> (Summary, Finisher) {
+            (calllog::error_summary(), Finisher::none(self.id.clone(), LlmClient::new("http://127.0.0.1:1", "k", "m")))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_receive_mode_call_cancelled_mid_read_ends_and_closes_its_socket() {
+        // Review Focus 3: no reader task watches the cancel any more; the shard's run must still end the call, and the
+        // dropped media must close the connection (Asterisk sees the end).
+        use crate::media::call::{MediaMode, spawn};
+        use tokio::io::AsyncReadExt;
+        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut far = tokio::net::TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
+        let (ours, _) = lis.accept().await.unwrap();
+        let cancel = CancellationToken::new();
+        let io = spawn("r".into(), ours, Duration::ZERO, cancel.clone(), MediaMode::Receive);
+        let shards = Shards::new(1);
+        let call = MediaCall { id: "r".into(), io, cancel: cancel.clone() };
+        let (s, c) = (shards.clone(), cancel.clone());
+        let done = tokio::spawn(async move { s.run_call(Box::new(call), c).await });
+        let mut buf = [0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(1), far.read(&mut buf)).await.unwrap().unwrap();
+        assert!(n > 0, "the shard steps the call: its frames reach the far end");
+        cancel.cancel();
+        poll_until("the run returns", Duration::from_millis(60), || done.is_finished()).await;
+        let eof = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                match far.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(eof.is_ok(), "the far end sees the connection closed");
+    }
 }

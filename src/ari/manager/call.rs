@@ -108,8 +108,13 @@ impl Manager {
         if let Some(out) = &call.out {
             out.agent_started(); // from here its Dograh run is completed by the agent's own record
         }
-        let media =
-            media_call::spawn(id.clone(), stream, self.cfg.media_dead_timeout, call.media_cancel.child_token(), self.runner.direct_media());
+        let media = media_call::spawn(
+            id.clone(),
+            stream,
+            self.cfg.media_dead_timeout,
+            call.media_cancel.child_token(),
+            if self.runner.direct_media() { media_call::MediaMode::Direct } else { media_call::MediaMode::Tasks },
+        );
         tracing::info!(call_id = %id, component = "media", event = "media.started", "audiosocket connected, media plane running");
         let stats = media.stats.clone();
 
