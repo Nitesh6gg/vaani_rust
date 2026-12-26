@@ -23,15 +23,16 @@ Milestones 1-3 are done except QA analysis (below): a Rust call is a complete ca
 | **Recording + transcript** mixed to mono WAV and uploaded to Dograh's MinIO (hand-written SigV4, checked against the MinIO Python client) | done |
 | **Recorded clips**: audio greeting, audio transitions, tool messages, and the `● recording_id` / `▸ text` reply mode (MinIO → ffmpeg → trimmed, cached in memory and on disk) | done |
 | **`transfer_call`**: dial via ARI, hold audio while it rings, beep on answer, bridge swap, the agent leaves; failures go back to the LLM | done |
-| **Outbound campaigns** (`docs/OUTBOUND.md`): the dialer over Dograh's queue, org rate/concurrency in Dograh's own Redis keys and Lua scripts, retries, circuit breaker, schedule, wallet, restart recovery, `OUTBOUND_TEST_CALL` | done |
+| **Outbound campaigns** (`docs/architecture/OUTBOUND.md`): the dialer over Dograh's queue, org rate/concurrency in Dograh's own Redis keys and Lua scripts, retries, circuit breaker, schedule, wallet, restart recovery, `OUTBOUND_TEST_CALL` | done |
 | **Cost**: Dograh's pricing tables, `cost_info` breakdown, organization usage cycle and charge | done |
 | **Variable extraction** (per node on leaving it, and at call end after teardown) feeding `gathered_context`, the disposition and call tags | done |
 | **STT speech-only gate** (pre-roll, hangover, keepalive) and **early flush** | done |
 | `/metrics` (Prometheus text) and `/healthz` | done |
-| **Load generator** (`loadgen`: fake Asterisk + mock providers; `docs/LOADTEST.md`) | done |
+| **Load generator** (`loadgen`: fake Asterisk + mock providers; `docs/performance/LOADTEST.md`) | done |
 | **Call setup under bursts**: an inbound caller rings until its workflow is loaded and its STT is open, then is answered (`ANSWER_WAIT_SECONDS`, else hung up as congestion); 16 setups at once against Asterisk, 32 prepares at once, CPU guard (`LOAD_SHED_CPU_PERCENT`), bounded post-call work | done |
 | **Outbound HTTP identity and liveness**: every HTTP client and provider WebSocket sends `User-Agent: Rust-http-client/1.1` (gateways such as Bifrost name the app from it); the ARI REST client uses a 30 s TCP keepalive, and the ARI events WebSocket is pinged every 30 s and reconnected after 75-105 s of silence | done |
 | **OpenTelemetry**: logs and traces over OTLP/HTTP (`OTEL_EXPORTER_OTLP_ENDPOINT`), as in the Go server | done |
+| **Direct SIP** (`TELEPHONY=sip`, no Asterisk): outbound calls to the peers, and the peers' INVITEs answered with the agent (workflow `DOGRAH_WORKFLOW_ID`; `docs/operations/RUNBOOK.md`) | done, real calls pending |
 
 Not ported yet (in rough priority order):
 
@@ -71,7 +72,7 @@ Same names as the Go server.
 | `MEDIA_IP` | `127.0.0.1` | address given to Asterisk; never auto-detected |
 | `MEDIA_PORT_BASE` / `MEDIA_PORT_COUNT` | `20000` / `256` | one TCP port per call |
 | `DOGRAH_DB_URL` | **required** | |
-| `DOGRAH_WORKFLOW_ID` | `0` | workflow run by inbound calls |
+| `DOGRAH_WORKFLOW_ID` | `0` | workflow run by inbound calls (with `TELEPHONY=sip`, 0 keeps the peers' INVITEs refused) |
 | `DOGRAH_DB_MAX_CONNS` `DOGRAH_DB_WAIT_MS` | `40` `5000` | Postgres pool per engine process, shared by the campaign dial workers and the calls being set up; a caller waits at most the second for a free connection, then fails (`vaani_db_pool_timeouts_total`) |
 | `BARGE_IN_ENABLED` | `1` | `0` = observe only |
 | `BARGE_IN_MIN_SPEECH_MS` / `BARGE_IN_GUARD_MS` | `200` / `300` | |
@@ -82,23 +83,31 @@ Same names as the Go server.
 | `VAD_MIN_SNR_DB` | unset (off) | barge-in speech must be this many dB above the line's background (learned per call) |
 | `VAD_MIN_DBFS` | unset (off) | barge-in speech must be at least this loud |
 | `MAX_CALL_DURATION_SECONDS` | `0` | backstop; 0 = off |
-| `MEDIA_DEAD_TIMEOUT_SECONDS` | `30` | no inbound audio at all |
+| `MEDIA_DEAD_TIMEOUT_SECONDS` | `30` | ARI: no inbound audio at all ends the call. SIP: no RTP for this long sends the peer an in-dialog OPTIONS (again every interval while quiet); only no answer, 481 or 408 ends the call (`sip.peer_gone`), since peers with silence suppression send no RTP while the caller is quiet |
+| `NO_CALLER_AUDIO_SECONDS` | `10` | dead air: after the agent's first reply, this long without one audible frame from the caller (above -80 dBFS; a live line's background noise counts, digital silence and missing packets don't) ends the call as `no_caller_audio`, with no "are you there?" turns; campaigns retry the contact under their no-answer setting. 0 = off |
 | `STT_FLUSH_AFTER_MS` | `400` | ask Sarvam to finalize once the VAD heard this much quiet after the caller (0 = off); replies ~0.2-0.3s sooner |
 | `STT_SPEECH_ONLY` `STT_PREROLL_MS` `STT_HANGOVER_MS` `STT_GATE_RMS_FLOOR` | `0` `1000` `700` `400` | send the STT only the caller's speech (Sarvam bills audio sent; ~half the cost); hangover must exceed the flush wait |
 | `LLM_RETRIES` `LLM_RETRY_MAX_WAIT_MS` `LLM_MAX_FAILED_TURNS` `LLM_FALLBACK_TEXT` | `2` `2000` `3` `` | |
 | `SARVAM_STT_WS_URL` / `SARVAM_TTS_WS_URL` | Sarvam production | point at mocks for load runs |
 | `MINIO_ENDPOINT` `MINIO_ACCESS_KEY` `MINIO_SECRET_KEY` `MINIO_BUCKET` `MINIO_SECURE` | `` `` `` `voice-audio` `false` | Dograh's MinIO (host:port). Without an endpoint, recordings/transcripts aren't uploaded and recorded clips can't play |
 | `METRICS_ADDR` | `0.0.0.0:9091` | `/metrics`, `/healthz` |
-| `CAMPAIGNS_ENABLED` `REDIS_URL` `OUTBOUND_MAX_CALLS` `OUTBOUND_DEFAULT_ORG_CONCURRENCY` `CAMPAIGN_POLL_SECONDS` `OUTBOUND_RING_TIMEOUT_SECONDS` `OUTBOUND_TEST_CALL` | `0` `` `20` `2` `5` `30` `` | outbound campaigns; see `docs/OUTBOUND.md` |
+| `CAMPAIGNS_ENABLED` `REDIS_URL` `OUTBOUND_MAX_CALLS` `OUTBOUND_DEFAULT_ORG_CONCURRENCY` `CAMPAIGN_POLL_SECONDS` `OUTBOUND_RING_TIMEOUT_SECONDS` `OUTBOUND_TEST_CALL` | `0` `` `20` `2` `5` `30` `` | outbound campaigns; see `docs/architecture/OUTBOUND.md`. `OUTBOUND_TEST_CALL` (`<number>,<org id>,<workflow id>`) places one call and works with `CAMPAIGNS_ENABLED=0`: no Redis, no dialer |
 | `CAMPAIGN_DIAL_WORKERS` `OUTBOUND_MAX_SETUP` | `10` `30` | contacts of one campaign dialed at once; the dialer holds back while this many answered calls wait in setup (0 = no cap) |
+| `TOKIO_WORKER_THREADS` | one per core | The async runtime's worker threads (read by tokio itself). Unset = one per core; on a big box (32 cores on .88) idle workers waking and stealing work cost CPU: measure with `loadgen` before setting it (docs/performance/BENCHMARK.md, Dec 22). Can be set in `.env` (read before the runtime starts); the environment, e.g. a systemd drop-in, wins over `.env` |
+| `TOKIO_ALT_TIMER` | `0` | `1` = per-worker timer wheels (tokio's unstable alternative timer, A4 stage 1); needs the `tokio_unstable` build flag in `.cargo/config.toml`. Logged at start in `runtime.started` (`alt_timer`). Can be set in `.env`; the environment wins |
+| `MEDIA_SHARDS` | `0` | `0` = two media tasks per call, as before; `N` or `auto` (4 × workers) = each call's audio stepped by one of N shards from one 20 ms clock (A4): no writer task, the agent's tick and the socket write happen on the shard's tick. Logged at start in `shard.started` |
+| `SHARD_PROFILE` | `0` | `1` = time the parts of every shard call step (reading audio in, transcripts, other events, sending) for `vaani_shard_slow_tick_part_us_total` and `vaani_shard_slow_steps_total`: a diagnostic, a little CPU per call |
 | `LOAD_SHED_CPU_PERCENT` `LOAD_SHED_RESUME_PERCENT` | `90` `80` | CPU guard: while the whole machine's CPU (5 s average) is at/over the first, new calls are refused (inbound hung up as congestion before answering, campaigns don't dial); calls in progress are never dropped. 0 = off. Linux only |
 | `ANSWER_WAIT_SECONDS` | `10` | An inbound caller is answered only once its workflow is loaded and its STT is open; it rings meanwhile. If that, plus its turn at Asterisk (16 setups at once), takes longer than this, the caller is hung up as congestion (SIP 503) instead of being answered late. 0 = no limit. Outbound calls are already answered and unaffected |
 | `SETUP_CONCURRENCY` `PREPARE_CONCURRENCY` `SETUP_TIMEOUT_SECONDS` | `16` `32` `15` | call setups (answer, externalMedia, bridge) running against Asterisk at once; workflow loads + STT handshakes for unanswered callers at once; how long a staged call may wait for its media channel to enter Stasis before it is hung up, counted from the answer (from the start for a call we placed) |
 | `POST_CALL_WORKERS` `SHUTDOWN_WAIT_SECONDS` | `32` `60` | ended calls writing their Dograh record (last extraction, run completion, recording and transcript uploads, cost) at once, the rest wait with their recordings in memory (`vaani_post_call_running` / `_waiting`); how long a SIGTERM shutdown waits for calls and records still being written (it returns as soon as they are done) |
 | `REDIS_POOL_SIZE` | `4` | Redis connections of the campaign dialer (1 to 64) |
+| `TELEPHONY` | `ari` | `sip`: Vaani's outbound calls go straight to the SIP peers (no Asterisk), and the peers' INVITEs are answered when `DOGRAH_WORKFLOW_ID` is set; transfer stays on ARI. See `docs/superpowers/specs/2026-12-19-sip-direct-calling-design.md` and `2026-12-21-sip-inbound-design.md` |
+| `SIP_BIND` `SIP_PUBLIC_IP` `RTP_PORT_MIN` `RTP_PORT_MAX` | `0.0.0.0:5060` **required with sip** `20000` `32766` | SIP listen address; the address put in Via/Contact/SDP; one even RTP port per call. The media ports (these, or `MEDIA_PORT_*` with ARI) must be below Linux's ephemeral range (`net.ipv4.ip_local_port_range`, 32768-60999 by default): Vaani refuses to start if they overlap |
+| `SIP_PEERS` `SIP_PEER_INVITE_RATE` | **required with sip** `20` | JSON peers file (`{"server225": {"host": "...", "port": 50660}, ...}`, keyed by the trunk's `asterisk_peer`); INVITEs per second to one peer (a peer's `invite_rate` overrides). SIGHUP re-reads the file |
 | `ORPHAN_SWEEP_SECONDS` | `30` | every N s, hang up channels of this ARI app that Vaani lost track of (older than 90 s). Needs this Vaani to be the only one on its ARI app name. 0 = off |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` (or `_LOGS_ENDPOINT` / `_TRACES_ENDPOINT`) `OTEL_SERVICE_NAME` `DEPLOYMENT_ENVIRONMENT` | unset (off) `vaani-engine-rust` `development` | OTLP/HTTP, e.g. `http://<signoz-host>:4318`: every log line is also pushed there (a line with a `call_id` gets that call's `trace_id` and `run_id`), and each call is a trace: a `call` span with an `llm.request` child per LLM attempt (model, attempt, status, `llm.request_id`, `llm.completion_id`). Unset: nothing is built. See "Observability" |
-| `LOG_LEVEL` / `LOG_FORMAT` | `info` / text (`json`) | |
+| `LOG_LEVEL` / `LOG_FORMAT` | `info` / text (`json`) | A level, or per-module filters; the agent, AI and media code are their own crates, so name the crate: `info,vaani_agent=debug` |
 
 Asterisk side: route calls into `Stasis(vaani)`; the externalMedia channel uses
 `encapsulation=audiosocket`, `transport=tcp`, `connection_type=client`, `format=slin16`
@@ -126,11 +135,11 @@ audio over AudioSocket → teardown frees the port and ARI resources exactly onc
 completed with its conversation, usage, disposition, and the recording and transcript uploaded).
 `dograh::store` tests load a workflow and its recordings (fake MinIO + real ffmpeg) from Postgres.
 
-`/metrics` exports `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_threads` and `vaani_tokio_alive_tasks` under the Go engine's names; `docs/BENCHMARK.md` is the method for a fair Go-vs-Rust run on your box.
+`/metrics` exports `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_threads` and `vaani_tokio_alive_tasks` under the Go engine's names; `docs/performance/BENCHMARK.md` is the method for a fair Go-vs-Rust run on your box.
 
 First numbers (4 vCPU sandbox, mock providers in-process): 500 concurrent agents ≈ 515 KB RSS per
 call, ≈ 0.3% of a core per call, worst 20ms-tick lateness ≈ 1 ms. **Not a substitute for the
-Go-vs-Rust SIPp run against real Asterisk** — do that next and record it in `docs/BENCHMARK.md`.
+Go-vs-Rust SIPp run against real Asterisk** — do that next and record it in `docs/performance/BENCHMARK.md`.
 
 ## Observability
 

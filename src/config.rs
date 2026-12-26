@@ -4,6 +4,7 @@
 
 use crate::agent::vad::{Loudness, VadModel};
 use anyhow::{Context, Result, bail};
+use std::net::{IpAddr, SocketAddr};
 use std::{env, time::Duration};
 
 #[derive(Debug, Clone)]
@@ -103,10 +104,48 @@ pub struct Config {
     pub tts_ws_url: String,
     pub max_call_duration: Duration,
     pub media_dead_timeout: Duration,
+    /// After the agent's first reply, this long without one audible frame from the caller ends the call as dead air
+    /// (`no_caller_audio`), with no "are you there?" turns. 0 = off.
+    pub no_caller_audio: Duration,
     pub llm_retries: u32,
     pub llm_retry_max_wait: Duration,
     pub llm_max_failed_turns: u32,
     pub llm_fallback_text: String,
+    /// How calls are placed (TELEPHONY): `ari` (Asterisk, the default) or `sip` (Vaani's outbound calls straight to the SIP peers).
+    pub telephony: Telephony,
+    /// The SIP listen address (SIP_BIND, default 0.0.0.0:5060).
+    pub sip_bind: SocketAddr,
+    /// The address put in Via/Contact and in the SDP (SIP_PUBLIC_IP; required with TELEPHONY=sip).
+    pub sip_public_ip: Option<IpAddr>,
+    /// The RTP port range (RTP_PORT_MIN/RTP_PORT_MAX, default 20000-40000).
+    pub rtp_port_min: u16,
+    pub rtp_port_max: u16,
+    /// The peers file (SIP_PEERS, JSON; required with TELEPHONY=sip).
+    pub sip_peers_path: String,
+    /// INVITEs per second to one peer (SIP_PEER_INVITE_RATE, default 20); a peer's `invite_rate` overrides it.
+    pub sip_peer_invite_rate: u32,
+    /// MEDIA_SHARDS: 0 (default) = two media tasks per call; N = each call's audio stepped by one of N shards from one 20 ms
+    /// clock (A4); "auto" = 4 × the tokio workers.
+    pub media_shards: usize,
+    /// SHARD_PROFILE=1: time the parts of every shard call step, for the slow-tick counters (a diagnostic; default 0).
+    pub shard_profile: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Telephony {
+    Ari,
+    Sip,
+}
+
+impl std::str::FromStr for Telephony {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ari" => Ok(Telephony::Ari),
+            "sip" => Ok(Telephony::Sip),
+            _ => bail!("config: TELEPHONY must be ari or sip, got {s:?}"),
+        }
+    }
 }
 
 fn get(key: &str, default: &str) -> String {
@@ -230,13 +269,46 @@ impl Config {
             stt_gate_rms_floor: get_num("STT_GATE_RMS_FLOOR", 400.0)?,
             max_call_duration: secs("MAX_CALL_DURATION_SECONDS", 0)?,
             media_dead_timeout: secs("MEDIA_DEAD_TIMEOUT_SECONDS", 30)?,
+            no_caller_audio: secs("NO_CALLER_AUDIO_SECONDS", 10)?,
             llm_retries: get_num("LLM_RETRIES", 2)?,
             llm_retry_max_wait: ms("LLM_RETRY_MAX_WAIT_MS", 2000)?,
             llm_max_failed_turns: get_num("LLM_MAX_FAILED_TURNS", 3)?,
             llm_fallback_text: get("LLM_FALLBACK_TEXT", ""),
+            telephony: get("TELEPHONY", "ari").parse()?,
+            sip_bind: get("SIP_BIND", "0.0.0.0:5060").parse().context("config: SIP_BIND must be ip:port")?,
+            sip_public_ip: match get("SIP_PUBLIC_IP", "") {
+                v if v.is_empty() => None,
+                v => Some(v.parse().with_context(|| format!("config: SIP_PUBLIC_IP={v:?} is not an IP address"))?),
+            },
+            rtp_port_min: get_num("RTP_PORT_MIN", RTP_PORT_MIN)?,
+            rtp_port_max: get_num("RTP_PORT_MAX", RTP_PORT_MAX)?,
+            sip_peers_path: get("SIP_PEERS", ""),
+            sip_peer_invite_rate: get_num("SIP_PEER_INVITE_RATE", 20)?,
+            media_shards: parse_media_shards(&get("MEDIA_SHARDS", "0"), worker_threads(), cpus())?,
+            shard_profile: get("SHARD_PROFILE", "0") == "1",
         };
         c.validate()?;
+        c.check_ports(ephemeral_ports())?;
         Ok(c)
+    }
+
+    /// Our media ports must be outside Linux's ephemeral range (`ip_local_port_range`), which outgoing connections and
+    /// DNS lookups take ports from: an audio port taken there fails its call's bind. `None` (not Linux): no check.
+    fn check_ports(&self, ephemeral: Option<(u16, u16)>) -> Result<()> {
+        let Some((lo, hi)) = ephemeral else { return Ok(()) };
+        let (names, first, last) = match self.telephony {
+            Telephony::Ari => {
+                ("MEDIA_PORT_BASE/MEDIA_PORT_COUNT", self.media_port_base, self.media_port_base + (self.media_port_count - 1))
+            }
+            Telephony::Sip => ("RTP_PORT_MIN/RTP_PORT_MAX", self.rtp_port_min, self.rtp_port_max),
+        };
+        if first <= hi && last >= lo {
+            bail!(
+                "config: {names} ({first}-{last}) overlaps Linux's ephemeral ports ({lo}-{hi}, net.ipv4.ip_local_port_range), which \
+                 outgoing connections use: keep the media ports below {lo}, or move Linux's range above them"
+            );
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -301,8 +373,53 @@ impl Config {
         if self.dograh_db_max_conns == 0 {
             bail!("config: DOGRAH_DB_MAX_CONNS must be at least 1");
         }
+        if self.telephony == Telephony::Sip {
+            if self.sip_public_ip.is_none() {
+                bail!("config: TELEPHONY=sip needs SIP_PUBLIC_IP (the address the peers send SIP and RTP to)");
+            }
+            if self.sip_peers_path.is_empty() {
+                bail!("config: TELEPHONY=sip needs SIP_PEERS (the peers file)");
+            }
+            if self.rtp_port_min < 1024 || self.rtp_port_min >= self.rtp_port_max {
+                bail!("config: RTP_PORT_MIN must be >= 1024 and below RTP_PORT_MAX, got {}-{}", self.rtp_port_min, self.rtp_port_max);
+            }
+            if self.sip_peer_invite_rate < 1 {
+                bail!("config: SIP_PEER_INVITE_RATE must be at least 1");
+            }
+        }
         Ok(())
     }
+}
+
+/// The default RTP range: below Linux's default ephemeral range (32768-60999), about 6,380 calls.
+const RTP_PORT_MIN: u16 = 20000;
+const RTP_PORT_MAX: u16 = 32766;
+
+/// Linux's ephemeral port range, from `/proc/sys/net/ipv4/ip_local_port_range`.
+fn ephemeral_ports() -> Option<(u16, u16)> {
+    parse_port_range(&std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?)
+}
+
+fn parse_port_range(s: &str) -> Option<(u16, u16)> {
+    let mut it = s.split_whitespace().map(str::parse);
+    Some((it.next()?.ok()?, it.next()?.ok()?))
+}
+
+/// MEDIA_SHARDS: "0", a number of shards, or "auto" (4 × the tokio workers: `workers`, else the CPUs).
+fn parse_media_shards(v: &str, workers: Option<usize>, cpus: usize) -> Result<usize> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(4 * workers.unwrap_or(cpus).max(1)),
+        n => n.parse().map_err(|_| anyhow::anyhow!("config: MEDIA_SHARDS must be 0, a number or auto, got {v:?}")),
+    }
+}
+
+/// TOKIO_WORKER_THREADS as tokio reads it (unset or not a number: tokio's default).
+fn worker_threads() -> Option<usize> {
+    env::var("TOKIO_WORKER_THREADS").ok().and_then(|v| v.trim().parse().ok())
+}
+
+fn cpus() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -365,10 +482,20 @@ impl Config {
             stt_gate_rms_floor: 400.0,
             max_call_duration: Duration::ZERO,
             media_dead_timeout: Duration::from_secs(5),
+            no_caller_audio: Duration::ZERO,
             llm_retries: 0,
             llm_retry_max_wait: Duration::from_millis(50),
             llm_max_failed_turns: 3,
             llm_fallback_text: String::new(),
+            telephony: Telephony::Ari,
+            sip_bind: "127.0.0.1:0".parse().unwrap(),
+            sip_public_ip: None,
+            rtp_port_min: RTP_PORT_MIN,
+            rtp_port_max: RTP_PORT_MAX,
+            sip_peers_path: String::new(),
+            sip_peer_invite_rate: 20,
+            media_shards: 0,
+            shard_profile: false,
         }
     }
 }
@@ -379,6 +506,18 @@ mod tests {
 
     fn valid() -> Config {
         Config::for_test("postgres://x")
+    }
+
+    #[test]
+    fn media_shards_parses_0_auto_and_numbers() {
+        assert_eq!(parse_media_shards("0", Some(4), 8).unwrap(), 0);
+        assert_eq!(parse_media_shards("8", Some(4), 8).unwrap(), 8);
+        assert_eq!(parse_media_shards("auto", Some(4), 8).unwrap(), 16, "4 × TOKIO_WORKER_THREADS");
+        assert_eq!(parse_media_shards("auto", None, 8).unwrap(), 32, "4 × the CPUs when TOKIO_WORKER_THREADS is unset");
+        assert_eq!(parse_media_shards(" AUTO ", Some(2), 8).unwrap(), 8);
+        for bad in ["x", "-1", "1.5"] {
+            assert!(parse_media_shards(bad, Some(4), 8).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -409,5 +548,57 @@ mod tests {
         }
         (c.post_call_workers, c.shutdown_wait, c.redis_pool_size) = (8, Duration::from_secs(120), 64);
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn linuxs_port_range_is_read_from_proc() {
+        assert_eq!(parse_port_range("32768\t60999\n"), Some((32768, 60999)));
+        assert_eq!(parse_port_range("1024 65535"), Some((1024, 65535)));
+        assert_eq!(parse_port_range("junk"), None);
+    }
+
+    #[test]
+    fn media_ports_must_be_below_linuxs_ephemeral_range() {
+        let linux = Some((32768, 60999));
+        let mut c = valid();
+        (c.media_port_base, c.media_port_count) = (20000, 256);
+        assert!(c.check_ports(linux).is_ok());
+        (c.media_port_base, c.media_port_count) = (32700, 100);
+        let err = c.check_ports(linux).unwrap_err().to_string();
+        assert!(err.contains("MEDIA_PORT_BASE") && err.contains("32768-60999"), "{err}");
+        assert!(c.check_ports(Some((40000, 60999))).is_ok(), "Linux's range moved up");
+        assert!(c.check_ports(None).is_ok(), "no /proc: no check");
+
+        c.telephony = Telephony::Sip;
+        (c.rtp_port_min, c.rtp_port_max) = (RTP_PORT_MIN, RTP_PORT_MAX);
+        assert!(c.check_ports(linux).is_ok(), "the defaults fit, whatever the ARI range says");
+        c.rtp_port_max = 40000;
+        let err = c.check_ports(linux).unwrap_err().to_string();
+        assert!(err.contains("RTP_PORT_MAX") && err.contains("32768-60999"), "{err}");
+        c.rtp_port_max = 32768;
+        assert!(c.check_ports(linux).is_err(), "32768 itself is Linux's");
+    }
+
+    #[test]
+    fn sip_needs_a_public_ip_and_peers() {
+        let mut c = valid();
+        assert_eq!(c.telephony, Telephony::Ari);
+        assert_eq!("sip".parse::<Telephony>().unwrap(), Telephony::Sip);
+        assert_eq!("ari".parse::<Telephony>().unwrap(), Telephony::Ari);
+        assert!("pjsip".parse::<Telephony>().is_err());
+        c.telephony = Telephony::Sip;
+        c.sip_peers_path = "/etc/vaani/peers.json".into();
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("SIP_PUBLIC_IP"), "{err}");
+        c.sip_public_ip = Some("192.168.26.88".parse().unwrap());
+        assert!(c.validate().is_ok());
+        c.sip_peers_path.clear();
+        assert!(c.validate().unwrap_err().to_string().contains("SIP_PEERS"));
+        c.sip_peers_path = "p.json".into();
+        (c.rtp_port_min, c.rtp_port_max) = (40000, 20000);
+        assert!(c.validate().is_err());
+        (c.rtp_port_min, c.rtp_port_max) = (20000, 40000);
+        c.sip_peer_invite_rate = 0;
+        assert!(c.validate().is_err());
     }
 }

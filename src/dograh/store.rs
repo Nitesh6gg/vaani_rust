@@ -200,6 +200,16 @@ impl Store {
         Ok(LoadedWorkflow { id: workflow_id, definition_id: def_id, org_id, workflow, services, idle_timeout, max_duration, warnings })
     }
 
+    /// A store whose database is never reached (a pool that connects on first use, to nowhere), for tests of code that
+    /// holds a `Store` but doesn't touch it.
+    #[cfg(test)]
+    pub fn unreachable() -> Self {
+        let mut cfg = deadpool_postgres::Config::new();
+        cfg.url = Some("postgres://nobody@127.0.0.1:1/none".into());
+        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
+        Self { pool, clips: None, trunks: Default::default() }
+    }
+
     /// A store on its own fresh schema of the Postgres named by
     /// `DOGRAH_TEST_DB_URL` (tests run in parallel and must not share tables);
     /// `None` when the variable is unset. `sql` creates and fills the fixtures.

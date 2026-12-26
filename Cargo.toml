@@ -1,13 +1,18 @@
-[package]
-name = "vaani"
-default-run = "vaani"
+[workspace]
+members = [".", "crates/*"]
+# `cargo test`, `cargo clippy` and `cargo build` at the root cover every crate.
+default-members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Real-time voice agent: Asterisk ARI + AudioSocket media plane + Sarvam STT/TTS + OpenAI-compatible LLM (Rust port of vaani)"
 
-[dependencies]
+# Every library's version, once; each crate names the ones it uses with `workspace = true`.
+[workspace.dependencies]
 anyhow = "1"
 base64 = "0.23"
+bytes = "1"
 deadpool-postgres = "0.14"
 earshot = "2"
 # The VAD before Dec 9, selectable with VAD_MODEL=earshot12.
@@ -23,13 +28,15 @@ redis = { version = "1.8.1", features = ["tokio-comp", "connection-manager", "sc
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "query", "stream"] }
 libc = "0.2"
+rsipstack = "=0.8.13"
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+# Pinned while the unstable alternative timer (TOKIO_ALT_TIMER) is in use: unstable APIs can change in a minor release.
+tokio = { version = "=1.54.1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -37,10 +44,62 @@ tracing = "0.1"
 tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-properties = "0.1.5"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+vaani-metrics = { path = "crates/metrics" }
+vaani-telemetry = { path = "crates/telemetry" }
+vaani-media = { path = "crates/media" }
+vaani-testkit = { path = "crates/testkit" }
+vaani-ai = { path = "crates/ai" }
+vaani-agent = { path = "crates/agent" }
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+
+[package]
+name = "vaani"
+default-run = "vaani"
+version = "0.1.0"
+edition = "2024"
+description = "Real-time voice agent: Asterisk ARI + AudioSocket media plane + Sarvam STT/TTS + OpenAI-compatible LLM (Rust port of vaani)"
+
+[lints]
+workspace = true
+
+[dependencies]
+vaani-metrics = { workspace = true }
+vaani-telemetry = { workspace = true }
+vaani-media = { workspace = true }
+vaani-ai = { workspace = true }
+vaani-agent = { workspace = true }
+anyhow = { workspace = true }
+base64 = { workspace = true }
+deadpool-postgres = { workspace = true }
+futures-util = { workspace = true }
+hmac = { workspace = true }
+jiff = { workspace = true }
+rand = { workspace = true }
+redis = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+libc = { workspace = true }
+rsipstack = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+vaani-testkit = { workspace = true }
+vaani-metrics = { workspace = true, features = ["testing"] }
+vaani-agent = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-[dev-dependencies]
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
