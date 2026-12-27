@@ -1143,6 +1143,60 @@ engine hit both settings. Gate 2's real calls and campaign are where receive mod
 Raw: `./srgate1/` (scratchpad, all run lines in `srgate1.log`), on .88 `~/lt2/{m0,m1,pstat,perf,stk,cls}_sr1*`,
 `~/lt3/en_sr1*.log`, `~/sr1.py`, `~/sr1table.py`; on .82 `~/lg_sr1*.log`.
 
+## Shard receive, Gate 2: the SIP bench (Dec 27, 14:57–15:22 IST, .88)
+
+`bench_sip_calls` at `3f05ac3` (release, Rust 1.97.0, SIPp on loopback, default workers = 32, `ulimit -n 200000`),
+`BENCH_SHARDS=64` in every run, `BENCH_RECEIVE` 0 against 1, interleaved, two each, production idle (`vaani_calls_active`
+0 before every run). Daytime, so compare within this table; the receive-0 runs repeat Dec 25's shard runs (3.688 and 7.777
+cores) within 1%.
+
+| Calls | `BENCH_RECEIVE` | Calls failed | Engine cores | Core per call | RSS | Late ticks over 5 ms | Dropped |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 0 | 0 · 0 | 3.732 · 3.741 | 0.00373 · 0.00374 | 106 · 106 MB | 0 · 30 of 1.50 million | 0 · 0 |
+| 1,000 | 1 | 0 · 0 | **2.654 · 2.668** | **0.00265 · 0.00267** | 61 · 62 MB | 0 · 0 of 1.50 million | 0 · 0 |
+| 3,000 | 0 | 0 · 0 | 7.754 · 7.715 | 0.00258 · 0.00257 | 256 · 256 MB | 472 · 12 of 4.51 million | 0 · 0 |
+| 3,000 | 1 | 0 · 0 | **4.104 · 4.088** | **0.00137 · 0.00136** | 134 · 136 MB | 94 · 36 of 4.51 million | 0 · 0 |
+
+No malformed RTP and no RTP of a wrong payload type in any run.
+
+- **On the SIP path shard receive cuts the CPU by 29% at 1,000 calls and 47% at 3,000**, and roughly halves the memory
+  (no reader task, its buffers and its socket clone per call). The share is larger than the engine's 8–10% (Gate 1)
+  because the bench's call is an echo: no STT, VAD or LLM, so receiving RTP is a larger part of it.
+- Timing no worse: late ticks 0–94 against 0–472, every frame of the window sent (4.51 million at 3,000).
+
+Raw: on .88 `~/lt2/srgate2.log` and `~/lt2/srgate2_<calls>_<receive><rep>.log`, `~/srgate2.sh`.
+
+### Real SIP calls with shard receive (Dec 27, 15:32–15:58 IST, via voice_agent_230)
+
+The release build at `3f05ac3` as a test engine on .88 (production untouched), the settings of the Dec 25 shard calls
+(`VAD_MIN_DBFS=-45`, org 7, workflow 27, `OUTBOUND_TEST_CALL` to the owner's mobile through voice_agent_230,
+`TOKIO_WORKER_THREADS=8`, `TOKIO_ALT_TIMER=1`, `MEDIA_SHARDS=auto` = 32 shards) plus `SHARD_RECEIVE=1`; the start line read
+`media.mode media_shards=32 shard_receive=true`. One more dial (run 37928) went unanswered and was cancelled after 30 s.
+
+| Run | Call | Length | Turns (caller · agent) | Barge-ins | Ending | Agent sends 18–22 ms apart | Caller RTP |
+|---:|---|---:|---|---|---|---|---|
+| 37927 | quiet room, deliberate interruptions | 48 s | 5 · 5 | 3 confirmed, 3 false (resumed) | the owner hung up (`user_hangup`) | **2,407 of 2,407** | 2,416 packets, longest gap 41 ms |
+| 37929 | background speech nearby | 35 s | 5 · 5 | 3 confirmed | the agent ended the survey (`user_qualified`) | **1,766 of 1,766** | 612 packets, **0 sequence gaps** (silence suppressed by the sender) |
+
+- **Shard receive on real calls: every agent frame went out on time, and no caller packet was lost.** In both calls:
+  0 dropped frames (queue, inbound, RTP), 0 slow shard ticks, 6 of 182,355 shard wakes over 10 ms late (none over 15),
+  no warnings, recordings uploaded and runs completed in Dograh. Call 1 had 9 caller frames arrive two in one tick
+  (heard one tick late, none lost).
+- The owner heard the agent's voice clear throughout and the interruptions take effect quickly. (A reply pauses as soon
+  as the caller speaks; the cut that follows waited 3.4 s for the transcript on call 1's first interruption, as on
+  Dec 25: unchanged logic, not receive.)
+- Call 2's `caller_audio="gaps"` (one 3.7 s gap) is the sender's silence suppression: `rtp.summary` counted 612 packets
+  with 0 sequence gaps, so none went missing on the way; call 1 from the same phone sent steadily. Dec 25's TV call
+  did the same.
+- **The background speech, not the media, drove call 2:** of its five caller turns only "मेरा नाम नितेश है" was the
+  owner (the owner's labels); the other four were the people nearby, transcribed as the caller and answered, and the last
+  ("पहले जाओ बिना") ended the survey. The owner's interruption measured −18.2 dB and the background's −33.9 and −37.5:
+  16–19 dB quieter, which the talker gate's 12 dB offset (branch `talker-gate`, not in this build) would have filtered.
+- Call 1's barge-in side: five lines of the owner's ("ठीक है", "उसके बाद 10वीं क्लास खत्म", "अच्छा", "हाँ, ठीक है"…)
+  were held as acknowledgements over the agent and none delivered: a barge-in matter, unchanged by receive.
+
+Raw on .88: `~/sr-call{1,2,2b}.log` (mode 600), `.metrics`, `.samples`; the launcher `~/srcall.sh`.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
