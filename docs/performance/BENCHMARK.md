@@ -1071,6 +1071,78 @@ interleaved, production idle (`vaani_calls_active` 0 before every run; .88 at 0�
 Raw: `~/lt2/srgate0.log` on .88 (the 16 run lines); the binary `~/vaani_a4/target/release/examples/tickbench` (.88)
 and `~/tickbench` (.82).
 
+## Shard receive, Gate 1: `SHARD_RECEIVE=0` against 1 on the real engine (Dec 27, 07:57–08:34 IST, .88 + .82)
+
+`sip-a4` at `3f05ac3`, Rust 1.97.0, `MEDIA_SHARDS=auto` and `TOKIO_ALT_TIMER=1` in every run; the A4 Gate 2 method
+otherwise (loadgen on .82, 60 s calls, ramp 50/s on 8 workers and 100/s on 16, `LOG_LEVEL=warn`, runs interleaved 0/1,
+two each, production idle: `vaani_calls_active` 0 before every run, Sunday morning). The start check showed
+`media.mode media_shards=32 shard_receive=false/true` for both builds. Measured runs: release build, a 60 s `perf stat`
+window inside the held load. Profile runs: the same commit built with frame pointers (`-C force-frame-pointers=yes`,
+`line-tables-only`), `perf stat` 30 s / 20 s then `perf record -g -F 299 -e cpu-clock` 60 s / 30 s.
+
+| Workers · calls | `SHARD_RECEIVE` | Engine cores | Send spacing over 33 ms | over 40 ms | Dropped frames | Gaps | Context switches/s | RSS | Open files |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 · 2,000 | 0 | 5.56 · 5.53 | 0.015% · 0.020% | 0.001% · 0.004% | 0 · 0 | 0 · 0 | 21,898 · 22,330 | 4.3 · 4.4 GB | 8,120 |
+| 8 · 2,000 | 1 | **5.09 · 5.11** | 0.022% · 0.020% | 0.002% · 0.002% | 0 · 0 | 0 · 0 | 31,291 · 31,134 | 4.2 · 4.2 GB | 6,116 |
+| 16 · 3,500 | 0 | 10.36 · 10.35 | 0.072% · 0.050% | 0.008% · 0.007% | 0 · 1 | 0 · 0 | 20,139 · 20,567 | 7.8 · 7.8 GB | 14,176 |
+| 16 · 3,500 | 1 | **9.37 · 9.34** | 0.036% · 0.100% | 0.002% · 0.011% | 0 · 0 | 0 · 0 | 22,766 · 23,154 | 7.6 · 7.0 GB | 10,677 |
+
+Agent audio 1.00 in every run; no AudioSocket frame malformed. Shard ticks averaged 1.53 ms (0) and 1.70 ms (1) on 8
+workers, 1.47 and 1.63 on 16: the shard now does the reading. Shard wakes over 10 ms late: 40 · 73 against 61 · 69 (8
+workers), 364 · 236 against 239 · 428 (16). The whole box (`/proc/stat`, softirq included, which the engine's own CPU
+time leaves out): 6.29 against 5.88 cores on average at 2,000 calls, 11.12 against 10.21 at 3,500. These are coarse: they
+come from the kernel's tick counts, and softirq alone moved between 0.6 and 2.8 cores across runs of the same setting.
+
+- **G1 passes: shard receive uses 8.0% fewer engine cores at 2,000 calls on 8 workers and 9.7% fewer at 3,500 on 16**
+  (0.45 and 1.00 core; 2.77 → 2.55 and 2.96 → 2.67 thousandths of a core per call), in the spec's expected 5–10% and
+  near stage 0's upper bound (10% and 8%).
+- **G2: no worse on the release runs.** Every timing figure of receive 1 lies within the spread of receive 0's two runs,
+  0 dropped frames and 0 gaps in all eight. The averages of late sends (over 33 ms) are 0.021% against 0.018% at 2,000
+  and 0.068% against 0.061% at 3,500: smaller than the difference between two runs of one setting.
+- One open item, from the profile runs (below): one engine stall in receive mode.
+- **One file descriptor less per call** (the reader's tokio clone of the socket is gone): 2,000 and 3,500 fewer.
+- **Context switches rise on 8 workers** (+40%) and barely on 16 (+13%), though CPU falls: with no reader task woken
+  by each caller packet, workers run out of work between ticks and park more often.
+
+### Where the CPU goes (profile runs, Dec 24's rules plus "shard stepping")
+
+| Part, thousandths of a core per call | 8 · 2,000, 0 | 8 · 2,000, 1 | 16 · 3,500, 0 | 16 · 3,500, 1 |
+|---|---:|---:|---:|---:|
+| tokio wake & sync | 0.326 | **0.240** | 0.343 | **0.221** |
+| AudioSocket media | 0.187 | **0.129** | 0.209 | **0.141** |
+| kernel: network | 0.431 | **0.384** | 0.503 | **0.435** |
+| tokio I/O driver | 0.045 | **0.028** | 0.052 | **0.027** |
+| kernel: wake & park | 0.167 | 0.175 | 0.155 | 0.136 |
+| shard stepping | 0.202 | 0.181 | 0.206 | 0.187 |
+| STT client · VAD (unchanged) | 0.448 · 0.275 | 0.454 · 0.271 | 0.473 · 0.285 | 0.469 · 0.280 |
+| runtime overhead (tokio wake & sync, timers, I/O driver, kernel wake & park) | 0.545 | **0.449** | 0.555 | **0.389** |
+| all (`perf stat` cores ÷ calls) | 2.839 | **2.580** | 3.031 | **2.666** |
+
+The 16-worker columns are the repeat pair (below). Run check: the reader task (`read_loop`) is in 12,611 of 100,785
+samples with 0 and none with 1, where the shard's read (`SocketSource`) is in 2,196; the kernel's `tcp_recvmsg` stays
+about the same (4,345 against 4,056). So the saving is the reader task's wake-ups (tokio's scheduler and the epoll
+reactor) and its framing, not the read itself; epoll calls also leave "kernel: network".
+
+### Gaps in the profile runs
+
+The frame-pointer runs at 3,500 calls had gaps the release runs did not. Three repeats followed. "Engine sends over 60 ms
+apart" is `vaani_send_spacing_ms` over 60 ms in the window, which shows whether the engine itself sent late:
+
+| Run (16 · 3,500, frame-pointer build) | Engine sends over 60 ms apart | Loadgen gaps | Where |
+|---|---:|---:|---|
+| 0, `perf record` | 0 | 26 | after the engine |
+| 1, `perf record` | **487** (325 over 100 ms) | 497 | the engine: 13 shard wakes over 30 ms late, as `perf record` attached |
+| 1, `perf record`, repeat | 0 | 0 | none |
+| 0, `perf record`, repeat | 0 | 0 | none |
+| 1, no recording | 0 | 176 | after the engine (the loadgen box at 74%) |
+
+One engine stall in 15 load runs, in receive mode, in the seconds `perf record` attached to the engine's 17 threads, and not on
+the repeat. On Dec 26 (shards on, receive 0) a `perf record` run had 435 gaps and its repeat 0. The bursts outside the
+engine hit both settings. Gate 2's real calls and campaign are where receive mode's timing gets its next check.
+
+Raw: `./srgate1/` (scratchpad, all run lines in `srgate1.log`), on .88 `~/lt2/{m0,m1,pstat,perf,stk,cls}_sr1*`,
+`~/lt3/en_sr1*.log`, `~/sr1.py`, `~/sr1table.py`; on .82 `~/lg_sr1*.log`.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.

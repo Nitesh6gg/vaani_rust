@@ -82,8 +82,9 @@ arrived on each of its calls' own sockets (one read for AudioSocket, one `recvmm
 tokio's epoll. It keeps one socket per call (invariant 9), so unlike C2 no caller's audio can reach another call, and it
 works on the Asterisk path too. Design `docs/superpowers/specs/2026-12-26-shard-receive-design.md`.
 **Status (Dec 26):** stage 0 passed (`tickbench`: 60–65% less receive CPU, `BENCHMARK.md` "Shard receive, stage 0");
-built behind `SHARD_RECEIVE` (default 0). Next: Gate 1 on the real engine (the A4 Gate 2 method, 0 against 1), then
-Gate 2 (SIP bench, real calls, a campaign). Upper-bound estimate from stage 0: about 10% of the engine at 2,000 calls.
+built behind `SHARD_RECEIVE` (default 0). **Gate 1 (Dec 27) passed:** 8.0% fewer engine cores at 2,000 calls on 8
+workers and 9.7% at 3,500 on 16, timing within the spread, 0 drops and 0 gaps in the release runs; one engine stall in a
+`perf record` run, not repeated (`BENCHMARK.md` "Shard receive, Gate 1"). Next: Gate 2 (SIP bench, real calls, a campaign).
 
 ### B. Rust code and data structures
 
