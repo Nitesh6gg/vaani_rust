@@ -2,6 +2,7 @@
 //! turned into the same `MediaIo` the agent reads over AudioSocket. Two tasks per call: a reader and a 20 ms writer.
 //! RTP bytes are read only in `Depacketizer::push` and written only in `Packetizer::packet` (where SRTP would go).
 
+use super::arrival::Arrival;
 use super::g711::{self, Downsampler, Upsampler};
 use crate::media::call::{
     FrameSink, FrameSource, INBOUND_QUEUE, Input, MediaIo, MediaMode, MediaStats, Output, SinkResult, SourceState, new_ticker,
@@ -90,15 +91,18 @@ impl Depacketizer {
             metrics::RTP_DROPPED[metrics::RTP_DROPPED_MALFORMED].fetch_add(1, Relaxed);
             return;
         };
+        // Every RTP payload type shares the sequence (telephone-event, comfort noise); RTCP on the port (RFC 5761) doesn't.
+        if !(64..=95).contains(&pt) {
+            if self.last_seq.is_some_and(|last| seq != last.wrapping_add(1)) {
+                stats.rtp_gaps.fetch_add(1, Relaxed);
+            }
+            self.last_seq = Some(seq);
+        }
         if pt != self.codec.payload_type() {
             stats.rtp_dropped_pt.fetch_add(1, Relaxed);
             metrics::RTP_DROPPED[metrics::RTP_DROPPED_PT].fetch_add(1, Relaxed);
             return;
         }
-        if self.last_seq.is_some_and(|last| seq != last.wrapping_add(1)) {
-            stats.rtp_gaps.fetch_add(1, Relaxed);
-        }
-        self.last_seq = Some(seq);
         stats.packets_in.fetch_add(1, Relaxed);
         metrics::RTP_PACKETS_IN.fetch_add(1, Relaxed);
         for &b in payload {
@@ -172,7 +176,12 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
     #[cfg(target_os = "linux")]
     if mode == MediaMode::Receive {
         let socket = match socket.into_std() {
-            Ok(s) => Arc::new(s), // still non-blocking
+            Ok(s) => {
+                if let Err(e) = stamp_arrivals(&s) {
+                    tracing::debug!(call_id = %call_id, error = %e, "no kernel receive times: RTP jitter reads up to a tick high");
+                }
+                Arc::new(s) // still non-blocking
+            }
             Err(e) => {
                 tracing::error!(call_id = %call_id, event = "media.socket_failed", error = %e,
                     "could not take the RTP socket out of tokio for the shard to read; ending call media");
@@ -321,15 +330,17 @@ struct RtpIn {
     codec: Codec,
     latched: Option<SocketAddr>,
     dp: Depacketizer,
+    arrival: Arrival,
     stats: Arc<MediaStats>,
 }
 
 impl RtpIn {
     fn new(call_id: String, remote: Arc<Mutex<SocketAddr>>, codec: Codec, stats: Arc<MediaStats>) -> Self {
-        Self { call_id, remote, codec, latched: None, dp: Depacketizer::new(codec), stats }
+        Self { call_id, remote, codec, latched: None, dp: Depacketizer::new(codec), arrival: Arrival::default(), stats }
     }
 
-    fn datagram(&mut self, pkt: &[u8], from: SocketAddr, out: &mut dyn FnMut(Frame)) {
+    /// One datagram, which arrived `at` (from any epoch fixed for the call: only differences count).
+    fn datagram(&mut self, pkt: &[u8], from: SocketAddr, at: Duration, out: &mut dyn FnMut(Frame)) {
         match self.latched {
             // After the latch, only the peer's packets are the call's: anything else is neither heard nor counted as the
             // peer's audio (the keep-alive's clock).
@@ -351,6 +362,9 @@ impl RtpIn {
             None => {}
         }
         let stats = &self.stats;
+        if let Some((pt, _, payload)) = parse(pkt) {
+            self.arrival.packet(pkt, pt == self.codec.payload_type(), payload.len(), at, stats);
+        }
         self.dp.push(pkt, stats, &mut |f| {
             stats.caller_frame();
             out(f);
@@ -361,6 +375,7 @@ impl RtpIn {
 async fn read_loop(socket: Arc<UdpSocket>, mut rx: RtpIn, tx: mpsc::Sender<Frame>, cancel: CancellationToken, closed: CancellationToken) {
     let mut buf = [0u8; 2048];
     let mut errors = ErrorBackoff::default();
+    let origin = std::time::Instant::now();
     loop {
         let (n, from) = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -387,7 +402,7 @@ async fn read_loop(socket: Arc<UdpSocket>, mut rx: RtpIn, tx: mpsc::Sender<Frame
             },
         };
         let stats = rx.stats.clone();
-        rx.datagram(&buf[..n], from, &mut |f| {
+        rx.datagram(&buf[..n], from, origin.elapsed(), &mut |f| {
             if tx.try_send(f).is_err() {
                 metrics::MEDIA_INBOUND_DROPPED.fetch_add(1, Relaxed);
                 stats.inbound_dropped.fetch_add(1, Relaxed); // consumer behind: drop, never block the reader
@@ -402,17 +417,19 @@ async fn read_loop(socket: Arc<UdpSocket>, mut rx: RtpIn, tx: mpsc::Sender<Frame
 const SLOTS: usize = 4;
 const SLOT: usize = 512;
 
-/// One received datagram: its length in its slot, its source, and whether it was longer than the slot (cut short).
+/// One received datagram: its length in its slot, its source, whether it was longer than the slot (cut short), and when the
+/// kernel received it (since the Unix epoch), if it said.
 #[derive(Clone, Copy, Debug)]
 struct Datagram {
     len: usize,
     from: SocketAddr,
     truncated: bool,
+    at: Option<Duration>,
 }
 
 impl Default for Datagram {
     fn default() -> Self {
-        Self { len: 0, from: SocketAddr::from(([0, 0, 0, 0], 0)), truncated: false }
+        Self { len: 0, from: SocketAddr::from(([0, 0, 0, 0], 0)), truncated: false, at: None }
     }
 }
 
@@ -430,6 +447,8 @@ impl Datagrams for Arc<std::net::UdpSocket> {
         let mut addrs: [libc::sockaddr_storage; SLOTS] = unsafe { std::mem::zeroed() };
         let mut iovs: [libc::iovec; SLOTS] = unsafe { std::mem::zeroed() };
         let mut msgs: [libc::mmsghdr; SLOTS] = unsafe { std::mem::zeroed() };
+        // Room for one SCM_TIMESTAMPNS (CMSG_SPACE(16) = 32 bytes on 64-bit Linux), aligned for cmsghdr.
+        let mut ctrl = [[0u64; 8]; SLOTS];
         for i in 0..SLOTS {
             iovs[i] = libc::iovec { iov_base: bufs[i].as_mut_ptr().cast(), iov_len: SLOT };
             let h = &mut msgs[i].msg_hdr;
@@ -437,6 +456,8 @@ impl Datagrams for Arc<std::net::UdpSocket> {
             h.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             h.msg_iov = &raw mut iovs[i];
             h.msg_iovlen = 1;
+            h.msg_control = ctrl[i].as_mut_ptr().cast();
+            h.msg_controllen = std::mem::size_of_val(&ctrl[i]) as _;
         }
         // SAFETY: every pointer in `msgs` points into the arrays above, which outlive the call.
         let n =
@@ -450,10 +471,46 @@ impl Datagrams for Arc<std::net::UdpSocket> {
                 len: msgs[i].msg_len as usize,
                 from: socket_addr(&addrs[i]).unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
                 truncated: msgs[i].msg_hdr.msg_flags & libc::MSG_TRUNC != 0,
+                at: kernel_time(&msgs[i].msg_hdr),
             };
         }
         Ok(n)
     }
+}
+
+/// When the kernel received a datagram (`SO_TIMESTAMPNS`, the realtime clock), from its control messages.
+#[cfg(target_os = "linux")]
+fn kernel_time(h: &libc::msghdr) -> Option<Duration> {
+    // SAFETY: `h` was filled by recvmmsg: its control buffer holds `msg_controllen` bytes of well-formed cmsgs.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(h);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_TIMESTAMPNS {
+                let t = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::timespec>());
+                return Some(Duration::new(t.tv_sec as u64, t.tv_nsec as u32));
+            }
+            c = libc::CMSG_NXTHDR(h, c);
+        }
+    }
+    None
+}
+
+/// Asks the kernel to stamp each datagram with when it was received (read by `kernel_time`).
+#[cfg(target_os = "linux")]
+fn stamp_arrivals(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    // SAFETY: a valid fd and a c_int option value of the size given.
+    let r = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            (&raw const on).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// A received source address (IPv4 or IPv6).
@@ -504,7 +561,10 @@ impl<D: Datagrams> FrameSource for RtpSource<D> {
                             metrics::RTP_DROPPED[metrics::RTP_DROPPED_MALFORMED].fetch_add(1, Relaxed);
                             continue;
                         }
-                        self.rx.datagram(&buf[..d.len], d.from, out);
+                        // The kernel's receive time: the tick reads late by up to 20 ms, which would read as jitter.
+                        let at =
+                            d.at.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default());
+                        self.rx.datagram(&buf[..d.len], d.from, at, out);
                     }
                     if n < SLOTS {
                         return SourceState::Open; // drained: every slot filled means more may be waiting
@@ -626,6 +686,16 @@ mod tests {
             &[rtp(0, 65534, &[0xff; 160]), rtp(0, 65535, &[0xff; 160]), rtp(0, 0, &[0xff; 160]), rtp(0, 3, &[0xff; 160])],
         );
         assert_eq!(stats.rtp_gaps.load(Relaxed), 1, "wraparound isn't a gap");
+    }
+
+    #[test]
+    fn telephone_events_between_audio_are_not_gaps() {
+        let stats = MediaStats::default();
+        let mut d = Depacketizer::new(Codec::Pcmu);
+        let a = |seq| rtp(0, seq, &[0xff; 160]);
+        let e = |seq| rtp(101, seq, &[0; 4]);
+        frames(&mut d, &stats, &[a(1), a(2), e(3), e(4), e(5), a(6), a(8)]);
+        assert_eq!(stats.rtp_gaps.load(Relaxed), 1, "only the missing 7");
     }
 
     #[test]
@@ -883,7 +953,7 @@ mod tests {
     }
 
     /// One scripted sequence through a call in `mode`: the frames heard and the counters.
-    async fn through(mode: MediaMode) -> (Vec<Frame>, [u64; 4]) {
+    async fn through(mode: MediaMode) -> (Vec<Frame>, [u64; 5]) {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (peer, stray) = pair().await;
@@ -897,7 +967,7 @@ mod tests {
         peer.send_to(&tone(10), our_addr).await.unwrap(); // after all of them: once heard, they were all read
         let frames = heard(&mut io, 7).await;
         let s = &io.stats;
-        let counts = [&s.packets_in, &s.rtp_gaps, &s.rtp_dropped_pt, &s.rtp_dropped_source].map(|c| c.load(Relaxed));
+        let counts = [&s.packets_in, &s.rtp_gaps, &s.rtp_dropped_pt, &s.rtp_dropped_source, &s.rtp_lost].map(|c| c.load(Relaxed));
         io.closed.cancel();
         (frames, counts)
     }
@@ -907,8 +977,8 @@ mod tests {
     async fn the_source_and_the_reader_give_the_same_frames_and_counters() {
         let (task_frames, task_counts) = through(MediaMode::Tasks).await;
         let (source_frames, source_counts) = through(MediaMode::Receive).await;
-        // Gaps: 5 -> 8, and 8 -> 10 (the telephone-event between them is dropped before the sequence check).
-        assert_eq!(task_counts, [7, 2, 1, 1], "packets in, gaps, other payload types, foreign sources");
+        // One gap, 5 -> 8 (6 and 7 lost): the telephone-event 9 shares the sequence, so 8 -> 9 -> 10 is none.
+        assert_eq!(task_counts, [7, 1, 1, 1, 2], "packets in, gaps, other payload types, foreign sources, lost");
         assert_eq!(source_counts, task_counts);
         assert!(source_frames == task_frames, "the same frames, in the same order");
     }
@@ -960,6 +1030,26 @@ mod tests {
         assert!(!io.closed.is_cancelled());
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_shards_read_carries_the_kernels_receive_time() {
+        let (ours, peer) = pair().await;
+        let our_addr = ours.local_addr().unwrap();
+        let mut socket = Arc::new(ours.into_std().unwrap());
+        stamp_arrivals(&socket).unwrap();
+        peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
+        let (mut bufs, mut got) = ([[0u8; SLOT]; SLOTS], [Datagram::default(); SLOTS]);
+        let mut n = 0;
+        poll_until("the packet read", || {
+            n = socket.recv(&mut bufs, &mut got).unwrap_or(0);
+            n == 1
+        })
+        .await;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let at = got[0].at.expect("the kernel's receive time");
+        assert!(at <= now && now - at < Duration::from_secs(5), "{at:?} vs {now:?}");
+    }
+
     /// The source's receive, scripted: each `recv` gives the next step (an error, or one good packet).
     struct ScriptedRecv(std::collections::VecDeque<Result<(), ()>>);
 
@@ -969,7 +1059,7 @@ mod tests {
                 Some(Ok(())) => {
                     let p = rtp(0, 1, &[0xff; 160]);
                     bufs[0][..p.len()].copy_from_slice(&p);
-                    got[0] = Datagram { len: p.len(), from: "127.0.0.1:9".parse().unwrap(), truncated: false };
+                    got[0] = Datagram { len: p.len(), from: "127.0.0.1:9".parse().unwrap(), truncated: false, at: None };
                     Ok(1)
                 }
                 Some(Err(())) => Err(std::io::ErrorKind::ConnectionRefused.into()),

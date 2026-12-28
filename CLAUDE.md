@@ -24,7 +24,7 @@ The crate roots alias their neighbours (`use vaani_media as media;`), so paths r
 - `src/campaign/` — outbound campaigns (`docs/architecture/OUTBOUND.md`): `runner.rs` the dialer, `limiter.rs` Redis counters, `testcall.rs`;
   `src/ari/outbound.rs` is `Manager::dial` (ARI only); `src/dograh/campaign.rs`/`outbound.rs` its tables
 - `src/sip/` — direct SIP outbound (`TELEPHONY=sip`, no Asterisk; `docs/operations/RUNBOOK.md`): `mod.rs` the rsipstack endpoint, `dial.rs`
-  the `SipPlacer` (INVITE → agent → BYE), `invite.rs` INVITE/SDP, `media.rs` RTP ↔ 640-byte frames, `g711.rs`, `status.rs`, `peers.rs`
+  the `SipPlacer` (INVITE → agent → BYE), `invite.rs` INVITE/SDP, `media.rs` RTP ↔ 640-byte frames, `arrival.rs` how the RTP arrived (jitter, loss, lateness; measured only), `g711.rs`, `status.rs`, `peers.rs`
 - `src/load.rs` — CPU guard (`LOAD_SHED_CPU_PERCENT`): refuse *new* calls while the machine is over the limit; `src/ari/sweep.rs` —
   hangs up channels of our Stasis app that nothing tracks (`ORPHAN_SWEEP_SECONDS`)
 - `crates/telemetry/` — OTLP logs and traces (`OTEL_EXPORTER_OTLP_ENDPOINT`): a `call` span per call (the call's trace id is the `trace_id`

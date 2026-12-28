@@ -505,6 +505,13 @@ mod tests {
         assert_eq!(r.caller.bye().await, 200);
         let rtp = logs::wait_for(&id, "rtp.summary").await;
         assert_eq!((rtp["packets_in"].as_str(), rtp["dropped_pt"].as_str()), ("25", "0"), "{rtp:?}");
+        // How the packets arrived (the test caller sends them back to back: none lost or out of order).
+        for field in ["lost", "reordered", "duplicates"] {
+            assert_eq!(rtp.get(field).map(String::as_str), Some("0"), "{field}: {rtp:?}");
+        }
+        for field in ["jitter_ms", "jitter_max_ms", "late_20", "late_40", "late_80", "pauses"] {
+            assert!(rtp.contains_key(field), "{field} missing: {rtp:?}");
+        }
         r.assert_released().await;
     }
 

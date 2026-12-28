@@ -394,6 +394,15 @@ pub const RTP_DROPPED_MALFORMED: usize = 1;
 /// From an address other than the one the call latched to.
 pub const RTP_DROPPED_SOURCE: usize = 2;
 const RTP_DROPPED_WHY: [&str; 3] = ["pt", "malformed", "source"];
+/// `vaani_rtp_lost_total`: RTP packets that never arrived, by sequence number, added when each call ends (SIP).
+pub static RTP_LOST: AtomicU64 = AtomicU64::new(0);
+/// `vaani_rtp_late_total{over_ms}`: RTP audio packets more than 20, 40 and 80 ms behind the call's fastest one, added when
+/// each call ends: how many a jitter buffer that deep would have saved (SIP; there is none).
+pub static RTP_LATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const RTP_LATE_OVER: [&str; 3] = ["20", "40", "80"];
+const RTP_JITTER_BOUNDS: [f64; 8] = [1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 50.0, 100.0];
+/// `vaani_rtp_jitter_ms`: each SIP call's RFC 3550 interarrival jitter at its end, observed once per call.
+pub static RTP_JITTER_MS: Histogram<9> = Histogram::new(&RTP_JITTER_BOUNDS);
 /// How long an INVITE waited for its peer's `SIP_PEER_INVITE_RATE` cap.
 pub static SIP_RATE_WAIT_SECONDS: Histogram<9> = Histogram::new(&RATE_WAIT_SECONDS);
 const RATE_WAIT_SECONDS: [f64; 8] = [0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
@@ -683,6 +692,12 @@ vaani_redis_errors_total {}
         "# TYPE vaani_audiosocket_partial_writes_total counter\nvaani_audiosocket_partial_writes_total {}\n",
         c(&AUDIOSOCKET_PARTIAL_WRITES)
     ));
+    out.push_str(&format!("# TYPE vaani_rtp_lost_total counter\nvaani_rtp_lost_total {}\n", c(&RTP_LOST)));
+    out.push_str("# TYPE vaani_rtp_late_total counter\n");
+    for (over, n) in RTP_LATE_OVER.iter().zip(&RTP_LATE) {
+        out.push_str(&format!("vaani_rtp_late_total{{over_ms=\"{over}\"}} {}\n", c(n)));
+    }
+    RTP_JITTER_MS.render(&mut out, "vaani_rtp_jitter_ms", "");
     out.push_str("# TYPE vaani_rtp_dropped_total counter\n");
     for (why, n) in RTP_DROPPED_WHY.iter().zip(&RTP_DROPPED) {
         out.push_str(&format!("vaani_rtp_dropped_total{{why=\"{why}\"}} {}\n", c(n)));
@@ -858,6 +873,10 @@ mod tests {
             "vaani_audiosocket_send_errors_total",
             "vaani_audiosocket_malformed_total",
             "vaani_rtp_packets_in_total",
+            "vaani_rtp_lost_total",
+            "vaani_rtp_late_total{over_ms=\"20\"}",
+            "vaani_rtp_late_total{over_ms=\"80\"}",
+            "vaani_rtp_jitter_ms_bucket{le=\"5\"}",
             "vaani_media_queue_dropped_total",
             "vaani_media_watchdog_timeouts_total",
             "vaani_recording_truncated_total",

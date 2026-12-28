@@ -9,6 +9,7 @@ use crate::campaign::runner::Probe;
 use crate::config::Config;
 use crate::dograh::Store;
 use crate::dograh::run::RunCall;
+use crate::media::call::MediaStats;
 use crate::media::ports::PortAllocator;
 use crate::metrics;
 use anyhow::{Context, Result};
@@ -230,14 +231,31 @@ impl Shared {
         self.end(&live).await;
         crate::telemetry::end_call(&id);
         log_summary(&id, duration, &summary, &stats);
-        // Per-call RTP health (no jitter buffer: gaps are lost or reordered packets).
-        tracing::info!(call_id = %id, component = "media", event = "rtp.summary", packets_in = stats.packets_in.load(Relaxed),
-            gaps = stats.rtp_gaps.load(Relaxed), dropped_pt = stats.rtp_dropped_pt.load(Relaxed), malformed = stats.malformed.load(Relaxed),
-            dropped_source = stats.rtp_dropped_source.load(Relaxed),
-            "RTP received");
+        rtp_summary(&id, &stats);
         on_end(summary.end_reason);
         self.post.record(&id, CallEnd { meta, run, summary, finisher, duration }).await;
         crate::telemetry::forget_call(&id);
+    }
+}
+
+/// Per-call RTP health, logged and added to the metrics when the call ends: what arrived and how (there is no jitter buffer,
+/// `sip::arrival` measures what one would have to absorb).
+fn rtp_summary(id: &str, stats: &MediaStats) {
+    let ms = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed) as f64 / 1000.0;
+    let late = stats.rtp_late.each_ref().map(|c| c.load(Relaxed));
+    let (lost, jitter_ms) = (stats.rtp_lost.load(Relaxed), ms(&stats.rtp_jitter_us));
+    tracing::info!(call_id = %id, component = "media", event = "rtp.summary", packets_in = stats.packets_in.load(Relaxed),
+        gaps = stats.rtp_gaps.load(Relaxed), dropped_pt = stats.rtp_dropped_pt.load(Relaxed), malformed = stats.malformed.load(Relaxed),
+        dropped_source = stats.rtp_dropped_source.load(Relaxed), lost, reordered = stats.rtp_reordered.load(Relaxed),
+        duplicates = stats.rtp_duplicates.load(Relaxed), pauses = stats.rtp_pauses.load(Relaxed), jitter_ms,
+        jitter_max_ms = ms(&stats.rtp_jitter_max_us), late_20 = late[0], late_40 = late[1], late_80 = late[2],
+        "RTP received");
+    metrics::RTP_LOST.fetch_add(lost, Relaxed);
+    for (total, n) in metrics::RTP_LATE.iter().zip(late) {
+        total.fetch_add(n, Relaxed);
+    }
+    if stats.packets_in.load(Relaxed) > 1 {
+        metrics::RTP_JITTER_MS.observe(jitter_ms);
     }
 }
 
