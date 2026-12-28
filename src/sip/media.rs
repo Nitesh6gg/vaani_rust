@@ -2,6 +2,7 @@
 //! turned into the same `MediaIo` the agent reads over AudioSocket. Two tasks per call: a reader and a 20 ms writer.
 //! RTP bytes are read only in `Depacketizer::push` and written only in `Packetizer::packet` (where SRTP would go).
 
+use super::arrival::Arrival;
 use super::g711::{self, Downsampler, Upsampler};
 use crate::media::call::{
     FrameSink, FrameSource, INBOUND_QUEUE, Input, MediaIo, MediaMode, MediaStats, Output, SinkResult, SourceState, new_ticker,
@@ -90,15 +91,19 @@ impl Depacketizer {
             metrics::RTP_DROPPED[metrics::RTP_DROPPED_MALFORMED].fetch_add(1, Relaxed);
             return;
         };
+        // Every RTP payload type shares the sequence (telephone-event, comfort noise); RTCP on the port (RFC 5761) doesn't.
+        // A repeated number (an event's end packet is sent three times) is no gap.
+        if !(64..=95).contains(&pt) {
+            if self.last_seq.is_some_and(|last| seq != last.wrapping_add(1) && seq != last) {
+                stats.rtp_gaps.fetch_add(1, Relaxed);
+            }
+            self.last_seq = Some(seq);
+        }
         if pt != self.codec.payload_type() {
             stats.rtp_dropped_pt.fetch_add(1, Relaxed);
             metrics::RTP_DROPPED[metrics::RTP_DROPPED_PT].fetch_add(1, Relaxed);
             return;
         }
-        if self.last_seq.is_some_and(|last| seq != last.wrapping_add(1)) {
-            stats.rtp_gaps.fetch_add(1, Relaxed);
-        }
-        self.last_seq = Some(seq);
         stats.packets_in.fetch_add(1, Relaxed);
         metrics::RTP_PACKETS_IN.fetch_add(1, Relaxed);
         for &b in payload {
@@ -164,7 +169,17 @@ impl Packetizer {
 /// - `Direct`: no writer task; the agent's audio goes out through an `RtpSink` on whoever steps the call (a media shard).
 /// - `Receive` (Linux): no task at all. The socket leaves tokio's epoll (`into_std`); the shard reads it (`RtpSource`, one
 ///   `recvmmsg` per tick) and sends on it (`RtpSink`). Elsewhere it runs as `Direct`.
-pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Codec, cancel: CancellationToken, mode: MediaMode) -> MediaIo {
+///
+/// `measure` (RTP_MEASURE): time each packet's arrival (`sip::arrival`), with the kernel's receive times in shard receive.
+pub fn spawn(
+    call_id: String,
+    socket: UdpSocket,
+    remote: SocketAddr,
+    codec: Codec,
+    cancel: CancellationToken,
+    mode: MediaMode,
+    measure: bool,
+) -> MediaIo {
     let remote = Arc::new(Mutex::new(remote));
     let closed = CancellationToken::new();
     let stats = Arc::new(MediaStats::default());
@@ -172,7 +187,13 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
     #[cfg(target_os = "linux")]
     if mode == MediaMode::Receive {
         let socket = match socket.into_std() {
-            Ok(s) => Arc::new(s), // still non-blocking
+            Ok(s) => {
+                if measure && let Err(e) = stamp_arrivals(&s) {
+                    tracing::debug!(call_id = %call_id, event = "rtp.no_kernel_times", error = %e,
+                        "no kernel receive times: RTP jitter reads up to a tick high");
+                }
+                Arc::new(s) // still non-blocking
+            }
             Err(e) => {
                 tracing::error!(call_id = %call_id, event = "media.socket_failed", error = %e,
                     "could not take the RTP socket out of tokio for the shard to read; ending call media");
@@ -180,7 +201,7 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
                 return MediaIo::new(Input::Queue(mpsc::channel(1).1), Output::Queue(mpsc::channel(1).0), closed, stats, Duration::ZERO);
             }
         };
-        let source = RtpSource::new(socket.clone(), RtpIn::new(call_id, remote.clone(), codec, stats.clone()));
+        let source = RtpSource::new(socket.clone(), RtpIn::new(call_id, remote.clone(), codec, stats.clone(), measure));
         let sink = RtpSink { socket, remote, packetizer: Packetizer::new(codec, rand::random()), buf: [0u8; PACKET] };
         return MediaIo::new(Input::Direct(Box::new(source)), Output::Direct(Box::new(sink)), closed, stats, Duration::ZERO);
     }
@@ -201,7 +222,7 @@ pub fn spawn(call_id: String, socket: UdpSocket, remote: SocketAddr, codec: Code
     };
     let socket = Arc::new(socket);
 
-    let rx = RtpIn::new(call_id, remote.clone(), codec, stats.clone());
+    let rx = RtpIn::new(call_id, remote.clone(), codec, stats.clone(), measure);
     tokio::spawn(read_loop(socket.clone(), rx, in_tx, cancel.clone(), closed.clone()));
 
     if let Some(socket) = sender {
@@ -321,15 +342,23 @@ struct RtpIn {
     codec: Codec,
     latched: Option<SocketAddr>,
     dp: Depacketizer,
+    /// `None` with RTP_MEASURE off: no per-packet measuring.
+    arrival: Option<Arrival>,
     stats: Arc<MediaStats>,
 }
 
 impl RtpIn {
-    fn new(call_id: String, remote: Arc<Mutex<SocketAddr>>, codec: Codec, stats: Arc<MediaStats>) -> Self {
-        Self { call_id, remote, codec, latched: None, dp: Depacketizer::new(codec), stats }
+    fn new(call_id: String, remote: Arc<Mutex<SocketAddr>>, codec: Codec, stats: Arc<MediaStats>, measure: bool) -> Self {
+        let arrival = measure.then(Arrival::default);
+        Self { call_id, remote, codec, latched: None, dp: Depacketizer::new(codec), arrival, stats }
     }
 
-    fn datagram(&mut self, pkt: &[u8], from: SocketAddr, out: &mut dyn FnMut(Frame)) {
+    fn measures(&self) -> bool {
+        self.arrival.is_some()
+    }
+
+    /// One datagram, which arrived `at` (from any epoch fixed for the call: only differences count).
+    fn datagram(&mut self, pkt: &[u8], from: SocketAddr, at: Duration, out: &mut dyn FnMut(Frame)) {
         match self.latched {
             // After the latch, only the peer's packets are the call's: anything else is neither heard nor counted as the
             // peer's audio (the keep-alive's clock).
@@ -351,6 +380,11 @@ impl RtpIn {
             None => {}
         }
         let stats = &self.stats;
+        if let Some(arrival) = &mut self.arrival
+            && let Some((pt, _, payload)) = parse(pkt)
+        {
+            arrival.packet(pkt, pt == self.codec.payload_type(), payload.len(), at, stats);
+        }
         self.dp.push(pkt, stats, &mut |f| {
             stats.caller_frame();
             out(f);
@@ -361,6 +395,7 @@ impl RtpIn {
 async fn read_loop(socket: Arc<UdpSocket>, mut rx: RtpIn, tx: mpsc::Sender<Frame>, cancel: CancellationToken, closed: CancellationToken) {
     let mut buf = [0u8; 2048];
     let mut errors = ErrorBackoff::default();
+    let origin = std::time::Instant::now();
     loop {
         let (n, from) = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -387,7 +422,8 @@ async fn read_loop(socket: Arc<UdpSocket>, mut rx: RtpIn, tx: mpsc::Sender<Frame
             },
         };
         let stats = rx.stats.clone();
-        rx.datagram(&buf[..n], from, &mut |f| {
+        let at = if rx.measures() { origin.elapsed() } else { Duration::ZERO };
+        rx.datagram(&buf[..n], from, at, &mut |f| {
             if tx.try_send(f).is_err() {
                 metrics::MEDIA_INBOUND_DROPPED.fetch_add(1, Relaxed);
                 stats.inbound_dropped.fetch_add(1, Relaxed); // consumer behind: drop, never block the reader
@@ -402,17 +438,19 @@ async fn read_loop(socket: Arc<UdpSocket>, mut rx: RtpIn, tx: mpsc::Sender<Frame
 const SLOTS: usize = 4;
 const SLOT: usize = 512;
 
-/// One received datagram: its length in its slot, its source, and whether it was longer than the slot (cut short).
+/// One received datagram: its length in its slot, its source, whether it was longer than the slot (cut short), and when the
+/// kernel received it (since the Unix epoch), if it said.
 #[derive(Clone, Copy, Debug)]
 struct Datagram {
     len: usize,
     from: SocketAddr,
     truncated: bool,
+    at: Option<Duration>,
 }
 
 impl Default for Datagram {
     fn default() -> Self {
-        Self { len: 0, from: SocketAddr::from(([0, 0, 0, 0], 0)), truncated: false }
+        Self { len: 0, from: SocketAddr::from(([0, 0, 0, 0], 0)), truncated: false, at: None }
     }
 }
 
@@ -430,6 +468,8 @@ impl Datagrams for Arc<std::net::UdpSocket> {
         let mut addrs: [libc::sockaddr_storage; SLOTS] = unsafe { std::mem::zeroed() };
         let mut iovs: [libc::iovec; SLOTS] = unsafe { std::mem::zeroed() };
         let mut msgs: [libc::mmsghdr; SLOTS] = unsafe { std::mem::zeroed() };
+        // Room for one SCM_TIMESTAMPNS (CMSG_SPACE(16) = 32 bytes on 64-bit Linux), aligned for cmsghdr.
+        let mut ctrl = [[0u64; 8]; SLOTS];
         for i in 0..SLOTS {
             iovs[i] = libc::iovec { iov_base: bufs[i].as_mut_ptr().cast(), iov_len: SLOT };
             let h = &mut msgs[i].msg_hdr;
@@ -437,6 +477,8 @@ impl Datagrams for Arc<std::net::UdpSocket> {
             h.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             h.msg_iov = &raw mut iovs[i];
             h.msg_iovlen = 1;
+            h.msg_control = ctrl[i].as_mut_ptr().cast();
+            h.msg_controllen = std::mem::size_of_val(&ctrl[i]) as _;
         }
         // SAFETY: every pointer in `msgs` points into the arrays above, which outlive the call.
         let n =
@@ -450,10 +492,46 @@ impl Datagrams for Arc<std::net::UdpSocket> {
                 len: msgs[i].msg_len as usize,
                 from: socket_addr(&addrs[i]).unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
                 truncated: msgs[i].msg_hdr.msg_flags & libc::MSG_TRUNC != 0,
+                at: kernel_time(&msgs[i].msg_hdr),
             };
         }
         Ok(n)
     }
+}
+
+/// When the kernel received a datagram (`SO_TIMESTAMPNS`, the realtime clock), from its control messages.
+#[cfg(target_os = "linux")]
+fn kernel_time(h: &libc::msghdr) -> Option<Duration> {
+    // SAFETY: `h` was filled by recvmmsg: its control buffer holds `msg_controllen` bytes of well-formed cmsgs.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(h);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_TIMESTAMPNS {
+                let t = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::timespec>());
+                return Some(Duration::new(t.tv_sec as u64, t.tv_nsec as u32));
+            }
+            c = libc::CMSG_NXTHDR(h, c);
+        }
+    }
+    None
+}
+
+/// Asks the kernel to stamp each datagram with when it was received (read by `kernel_time`).
+#[cfg(target_os = "linux")]
+fn stamp_arrivals(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    // SAFETY: a valid fd and a c_int option value of the size given.
+    let r = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            (&raw const on).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// A received source address (IPv4 or IPv6).
@@ -504,7 +582,16 @@ impl<D: Datagrams> FrameSource for RtpSource<D> {
                             metrics::RTP_DROPPED[metrics::RTP_DROPPED_MALFORMED].fetch_add(1, Relaxed);
                             continue;
                         }
-                        self.rx.datagram(&buf[..d.len], d.from, out);
+                        // The kernel's receive time: the tick reads late by up to 20 ms, which would read as jitter.
+                        let at = match (self.rx.measures(), d.at) {
+                            (false, _) => Duration::ZERO,
+                            (true, Some(at)) => {
+                                self.rx.stats.rtp_kernel_times.fetch_add(1, Relaxed);
+                                at
+                            }
+                            (true, None) => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default(),
+                        };
+                        self.rx.datagram(&buf[..d.len], d.from, at, out);
                     }
                     if n < SLOTS {
                         return SourceState::Open; // drained: every slot filled means more may be waiting
@@ -629,6 +716,26 @@ mod tests {
     }
 
     #[test]
+    fn telephone_events_between_audio_are_not_gaps() {
+        let stats = MediaStats::default();
+        let mut d = Depacketizer::new(Codec::Pcmu);
+        let a = |seq| rtp(0, seq, &[0xff; 160]);
+        let e = |seq| rtp(101, seq, &[0; 4]);
+        frames(&mut d, &stats, &[a(1), a(2), e(3), e(4), e(5), a(6), a(8)]);
+        assert_eq!(stats.rtp_gaps.load(Relaxed), 1, "only the missing 7");
+    }
+
+    #[test]
+    fn a_repeated_sequence_number_is_not_a_gap() {
+        let stats = MediaStats::default();
+        let mut d = Depacketizer::new(Codec::Pcmu);
+        let a = |seq| rtp(0, seq, &[0xff; 160]);
+        let e = |seq| rtp(101, seq, &[0; 4]);
+        frames(&mut d, &stats, &[a(1), a(2), e(3), e(3), e(3), a(4)]);
+        assert_eq!(stats.rtp_gaps.load(Relaxed), 0, "an event's end packet sent three times");
+    }
+
+    #[test]
     fn the_packetizer_steps_seq_and_ts() {
         let mut p = Packetizer::new(Codec::Pcmu, 0xdeadbeef);
         let (mut a, mut b) = ([0u8; 172], [0u8; 172]);
@@ -663,7 +770,7 @@ mod tests {
         let (ours, peer) = pair().await;
         let remote = peer.local_addr().unwrap();
         let our_addr = ours.local_addr().unwrap();
-        let mut io = spawn("t".into(), ours, remote, Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks);
+        let mut io = spawn("t".into(), ours, remote, Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
         for i in 0..50u16 {
             let tone: Vec<u8> = (0..160)
                 .map(|n| {
@@ -704,7 +811,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, actual) = pair().await;
-        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks);
+        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
         actual.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         let mut buf = [0u8; 2048];
         // the first packets may still go to the SDP's address; after the latch every one goes to the source
@@ -727,7 +834,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (peer, stray) = pair().await;
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks);
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the peer's audio is heard");
         let before = metrics::RTP_DROPPED[metrics::RTP_DROPPED_SOURCE].load(Relaxed);
@@ -751,7 +858,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (peer, stray) = pair().await;
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks);
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the peer's audio is heard");
         // The peer goes quiet; something else keeps sending well-formed audio to our port.
@@ -770,7 +877,7 @@ mod tests {
     async fn direct_frames_flow_both_ways_on_loopback() {
         let (ours, peer) = pair().await;
         let our_addr = ours.local_addr().unwrap();
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct);
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct, true);
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the caller is heard in direct mode too");
         let mut buf = [0u8; 2048];
@@ -795,7 +902,8 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, actual) = pair().await;
-        let mut io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct);
+        let mut io =
+            spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct, true);
         let mut buf = [0u8; 2048];
         io.emit(None);
         let r = tokio::time::timeout(Duration::from_secs(1), sdp_said.recv_from(&mut buf)).await;
@@ -814,7 +922,7 @@ mod tests {
     #[tokio::test]
     async fn sip_media_has_no_dead_check() {
         let (ours, peer) = pair().await;
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct);
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct, true);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(io.dead_after, Duration::ZERO, "a quiet SIP peer may be silence-suppressing: the keep-alive asks over SIP");
         assert!(!io.check_dead("t"));
@@ -839,7 +947,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, stray) = pair().await;
-        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks);
+        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
         // An RTCP sender report (PT 200) and a telephone-event from elsewhere: neither moves our RTP.
         let mut rtcp = rtp(200, 1, &[0; 16]);
         rtcp[1] = 200;
@@ -883,11 +991,11 @@ mod tests {
     }
 
     /// One scripted sequence through a call in `mode`: the frames heard and the counters.
-    async fn through(mode: MediaMode) -> (Vec<Frame>, [u64; 4]) {
+    async fn through(mode: MediaMode, measure: bool) -> (Vec<Frame>, [u64; 5]) {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (peer, stray) = pair().await;
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), mode);
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), mode, measure);
         for seq in 1..=5 {
             peer.send_to(&tone(seq), our_addr).await.unwrap();
         }
@@ -897,7 +1005,7 @@ mod tests {
         peer.send_to(&tone(10), our_addr).await.unwrap(); // after all of them: once heard, they were all read
         let frames = heard(&mut io, 7).await;
         let s = &io.stats;
-        let counts = [&s.packets_in, &s.rtp_gaps, &s.rtp_dropped_pt, &s.rtp_dropped_source].map(|c| c.load(Relaxed));
+        let counts = [&s.packets_in, &s.rtp_gaps, &s.rtp_dropped_pt, &s.rtp_dropped_source, &s.rtp_lost].map(|c| c.load(Relaxed));
         io.closed.cancel();
         (frames, counts)
     }
@@ -905,10 +1013,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_source_and_the_reader_give_the_same_frames_and_counters() {
-        let (task_frames, task_counts) = through(MediaMode::Tasks).await;
-        let (source_frames, source_counts) = through(MediaMode::Receive).await;
-        // Gaps: 5 -> 8, and 8 -> 10 (the telephone-event between them is dropped before the sequence check).
-        assert_eq!(task_counts, [7, 2, 1, 1], "packets in, gaps, other payload types, foreign sources");
+        let (task_frames, task_counts) = through(MediaMode::Tasks, true).await;
+        let (source_frames, source_counts) = through(MediaMode::Receive, true).await;
+        // One gap, 5 -> 8 (6 and 7 lost): the telephone-event 9 shares the sequence, so 8 -> 9 -> 10 is none.
+        assert_eq!(task_counts, [7, 1, 1, 1, 2], "packets in, gaps, other payload types, foreign sources, lost");
         assert_eq!(source_counts, task_counts);
         assert!(source_frames == task_frames, "the same frames, in the same order");
     }
@@ -919,7 +1027,8 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, actual) = pair().await;
-        let mut io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Receive);
+        let mut io =
+            spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Receive, true);
         let mut buf = [0u8; 2048];
         // An RTCP sender report (PT 200) and a telephone-event from elsewhere: read, but neither moves our RTP.
         let mut rtcp = rtp(200, 1, &[0; 16]);
@@ -950,7 +1059,7 @@ mod tests {
         // Review Focus 4: longer than a receive slot.
         let (ours, peer) = pair().await;
         let our_addr = ours.local_addr().unwrap();
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Receive);
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Receive, true);
         let mut big = rtp(0, 1, &[0xff; 1500]);
         big.truncate(1500);
         peer.send_to(&big, our_addr).await.unwrap();
@@ -958,6 +1067,34 @@ mod tests {
         assert_eq!(heard(&mut io, 1).await.len(), 1, "the next audio packet is heard");
         assert_eq!(io.stats.malformed.load(Relaxed), 1);
         assert!(!io.closed.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn with_measurement_off_nothing_is_measured() {
+        for mode in [MediaMode::Tasks, MediaMode::Receive] {
+            let (_, counts) = through(mode, false).await;
+            assert_eq!(counts, [7, 1, 1, 1, 0], "{mode:?}: the same audio and counters, no loss counted");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_shards_read_carries_the_kernels_receive_time() {
+        let (ours, peer) = pair().await;
+        let our_addr = ours.local_addr().unwrap();
+        let mut socket = Arc::new(ours.into_std().unwrap());
+        stamp_arrivals(&socket).unwrap();
+        peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
+        let (mut bufs, mut got) = ([[0u8; SLOT]; SLOTS], [Datagram::default(); SLOTS]);
+        let mut n = 0;
+        poll_until("the packet read", || {
+            n = socket.recv(&mut bufs, &mut got).unwrap_or(0);
+            n == 1
+        })
+        .await;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let at = got[0].at.expect("the kernel's receive time");
+        assert!(at <= now && now - at < Duration::from_secs(5), "{at:?} vs {now:?}");
     }
 
     /// The source's receive, scripted: each `recv` gives the next step (an error, or one good packet).
@@ -969,7 +1106,7 @@ mod tests {
                 Some(Ok(())) => {
                     let p = rtp(0, 1, &[0xff; 160]);
                     bufs[0][..p.len()].copy_from_slice(&p);
-                    got[0] = Datagram { len: p.len(), from: "127.0.0.1:9".parse().unwrap(), truncated: false };
+                    got[0] = Datagram { len: p.len(), from: "127.0.0.1:9".parse().unwrap(), truncated: false, at: None };
                     Ok(1)
                 }
                 Some(Err(())) => Err(std::io::ErrorKind::ConnectionRefused.into()),
@@ -989,7 +1126,7 @@ mod tests {
             script.push_back(Ok(()));
         }
         script.extend(std::iter::repeat_n(Err(()), RECV_ERRORS_MAX as usize + 1));
-        let mut source = RtpSource::new(ScriptedRecv(script), RtpIn::new("t".into(), remote, Codec::Pcmu, stats.clone()));
+        let mut source = RtpSource::new(ScriptedRecv(script), RtpIn::new("t".into(), remote, Codec::Pcmu, stats.clone(), true));
         for i in 0..3 * RECV_ERRORS_MAX as usize {
             assert_eq!(source.read(&mut |_| ()), SourceState::Open, "read {i}: scattered errors never end the call");
         }

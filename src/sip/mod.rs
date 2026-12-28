@@ -2,6 +2,7 @@
 //! answered by the agent (`answer`), no Asterisk.
 
 mod answer;
+mod arrival;
 #[cfg(test)]
 mod bench;
 mod call;

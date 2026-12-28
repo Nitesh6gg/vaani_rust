@@ -149,6 +149,8 @@ async fn bench_sip_calls() {
         (true, false) => MediaMode::Direct,
         (true, true) => MediaMode::Receive,
     };
+    // BENCH_RTP_MEASURE=1: measure each call's RTP arrival (RTP_MEASURE).
+    let measure = std::env::var("BENCH_RTP_MEASURE").is_ok_and(|v| v == "1");
     let mut pace = tokio::time::interval(Duration::from_millis(1000 / CPS));
     let mut calls = Vec::new();
     for i in 0..n {
@@ -172,7 +174,7 @@ async fn bench_sip_calls() {
             };
             let (remote, codec) = parse_sdp(&answer).unwrap();
             let call_cancel = cancel.child_token();
-            let mut io = super::media::spawn(id.clone(), socket, remote, codec, call_cancel.clone(), mode);
+            let mut io = super::media::spawn(id.clone(), socket, remote, codec, call_cancel.clone(), mode, measure);
             active.fetch_add(1, Relaxed);
             if let Some(shards) = shards {
                 shards.run_call(Box::new(EchoCall { id, io, cancel: call_cancel.clone() }), call_cancel).await;

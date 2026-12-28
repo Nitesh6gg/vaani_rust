@@ -905,6 +905,7 @@ mod tests {
         let Some(mut a) = answered_with("t_sip_receive", ANSWER, 10, "{}", |c| {
             c.media_shards = 2;
             c.shard_receive = true;
+            c.rtp_measure = true;
         })
         .await
         else {
@@ -925,6 +926,8 @@ mod tests {
         assert_eq!(a.r.outcome().await, Outcome::connected());
         let summary = logs::wait_for(&id, "call.summary").await;
         assert_eq!(summary["disposition"], "user_hangup", "{summary:?}");
+        let rtp = logs::wait_for(&id, "rtp.summary").await;
+        assert_eq!(rtp.get("times").map(String::as_str), Some("kernel"), "the kernel's receive times: {rtp:?}");
         a.wait_completed().await;
         assert_released(&a.r).await;
     }
