@@ -194,3 +194,35 @@ async fn a_bridged_calls_duration_is_observed_at_teardown() {
     mgr.teardown(&bridged);
     assert!(metrics::CALL_DURATION_SECONDS.count() > before);
 }
+
+#[tokio::test]
+async fn the_bridge_raises_dtmf_events_only_with_ari_dtmf() {
+    let (url, log, _) = mock_ari().await;
+    let ari = Ari::new(&url, "u", "p", "vaani");
+    ari.create_bridge("br-plain", false).await.unwrap();
+    ari.create_bridge("br-keys", true).await.unwrap();
+    assert!(logged(&log, "type=mixing&bridgeId=br-plain"), "{:?}", log.lock().unwrap());
+    assert!(logged(&log, "type=mixing,dtmf_events&bridgeId=br-keys"), "{:?}", log.lock().unwrap());
+}
+
+#[tokio::test]
+async fn a_key_on_the_callers_channel_is_logged_and_others_are_ignored() {
+    let Some((mgr, _)) = guard_mgr("t_ari_dtmf", |_| {}).await else {
+        return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+    };
+    crate::testkit::logs::install();
+    let call = bare_call("cap-ari-dtmf", "cap-ari-dtmf-ext");
+    {
+        let mut calls = mgr.calls.lock().unwrap();
+        calls.insert(call.info.id.clone(), call.clone());
+        calls.insert(call.external_id.clone(), call.clone());
+    }
+    let key = |ch: &str, digit: char| Event::ChannelDtmfReceived { channel: channel(ch), digit, duration_ms: 100 };
+    mgr.on_event(key("cap-ari-dtmf", '7'));
+    mgr.on_event(key("cap-ari-dtmf-ext", '8')); // our externalMedia leg: not the caller's key
+    mgr.on_event(key("cap-ari-nobody", '9')); // no call
+    let keys: Vec<_> =
+        crate::testkit::logs::of("cap-ari-dtmf").into_iter().filter(|l| l.get("event").map(String::as_str) == Some("dtmf.key")).collect();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!((keys[0]["digit"].as_str(), keys[0]["source"].as_str()), ("7", "ari"));
+}

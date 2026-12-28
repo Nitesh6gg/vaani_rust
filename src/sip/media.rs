@@ -77,11 +77,13 @@ pub struct Depacketizer {
     carried: usize,
     up: Upsampler,
     last_seq: Option<u16>,
+    /// The negotiated telephone-event payload type (SIP_DTMF): its packets are keys, not a wrong payload type.
+    events: Option<u8>,
 }
 
 impl Depacketizer {
     pub fn new(codec: Codec) -> Self {
-        Self { codec, carry: [0; 160], carried: 0, up: Upsampler::new(), last_seq: None }
+        Self { codec, carry: [0; 160], carried: 0, up: Upsampler::new(), last_seq: None, events: None }
     }
 
     /// Decodes one RTP packet; `out` gets each whole frame. Malformed packets and other payload types are counted and dropped.
@@ -98,6 +100,9 @@ impl Depacketizer {
                 stats.rtp_gaps.fetch_add(1, Relaxed);
             }
             self.last_seq = Some(seq);
+        }
+        if Some(pt) == self.events {
+            return; // a key (RtpIn logs it): not audio, and not a wrong payload type either
         }
         if pt != self.codec.payload_type() {
             stats.rtp_dropped_pt.fetch_add(1, Relaxed);
@@ -170,7 +175,16 @@ impl Packetizer {
 /// - `Receive` (Linux): no task at all. The socket leaves tokio's epoll (`into_std`); the shard reads it (`RtpSource`, one
 ///   `recvmmsg` per tick) and sends on it (`RtpSink`). Elsewhere it runs as `Direct`.
 ///
-/// `measure` (RTP_MEASURE): time each packet's arrival (`sip::arrival`), with the kernel's receive times in shard receive.
+/// Per-call RTP options: `measure` (RTP_MEASURE) times each packet's arrival (`sip::arrival`), with the kernel's receive
+/// times in shard receive; `dtmf_pt` (SIP_DTMF) is the negotiated telephone-event payload type, whose packets are the
+/// caller's key presses (RFC 4733), logged as `dtmf.key`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtpOpts {
+    pub measure: bool,
+    pub dtmf_pt: Option<u8>,
+}
+
+/// `opts`: see `RtpOpts`.
 pub fn spawn(
     call_id: String,
     socket: UdpSocket,
@@ -178,7 +192,7 @@ pub fn spawn(
     codec: Codec,
     cancel: CancellationToken,
     mode: MediaMode,
-    measure: bool,
+    opts: RtpOpts,
 ) -> MediaIo {
     let remote = Arc::new(Mutex::new(remote));
     let closed = CancellationToken::new();
@@ -188,7 +202,9 @@ pub fn spawn(
     if mode == MediaMode::Receive {
         let socket = match socket.into_std() {
             Ok(s) => {
-                if measure && let Err(e) = stamp_arrivals(&s) {
+                if opts.measure
+                    && let Err(e) = stamp_arrivals(&s)
+                {
                     tracing::debug!(call_id = %call_id, event = "rtp.no_kernel_times", error = %e,
                         "no kernel receive times: RTP jitter reads up to a tick high");
                 }
@@ -201,7 +217,7 @@ pub fn spawn(
                 return MediaIo::new(Input::Queue(mpsc::channel(1).1), Output::Queue(mpsc::channel(1).0), closed, stats, Duration::ZERO);
             }
         };
-        let source = RtpSource::new(socket.clone(), RtpIn::new(call_id, remote.clone(), codec, stats.clone(), measure));
+        let source = RtpSource::new(socket.clone(), RtpIn::new(call_id, remote.clone(), codec, stats.clone(), opts));
         let sink = RtpSink { socket, remote, packetizer: Packetizer::new(codec, rand::random()), buf: [0u8; PACKET] };
         return MediaIo::new(Input::Direct(Box::new(source)), Output::Direct(Box::new(sink)), closed, stats, Duration::ZERO);
     }
@@ -222,7 +238,7 @@ pub fn spawn(
     };
     let socket = Arc::new(socket);
 
-    let rx = RtpIn::new(call_id, remote.clone(), codec, stats.clone(), measure);
+    let rx = RtpIn::new(call_id, remote.clone(), codec, stats.clone(), opts);
     tokio::spawn(read_loop(socket.clone(), rx, in_tx, cancel.clone(), closed.clone()));
 
     if let Some(socket) = sender {
@@ -344,13 +360,39 @@ struct RtpIn {
     dp: Depacketizer,
     /// `None` with RTP_MEASURE off: no per-packet measuring.
     arrival: Option<Arrival>,
+    /// SIP_DTMF: the telephone-event payload type, and the RTP timestamp of the last key logged (an event's packets all
+    /// carry its start's timestamp: a new one is a new key).
+    dtmf_pt: Option<u8>,
+    last_key_ts: Option<u32>,
     stats: Arc<MediaStats>,
 }
 
 impl RtpIn {
-    fn new(call_id: String, remote: Arc<Mutex<SocketAddr>>, codec: Codec, stats: Arc<MediaStats>, measure: bool) -> Self {
-        let arrival = measure.then(Arrival::default);
-        Self { call_id, remote, codec, latched: None, dp: Depacketizer::new(codec), arrival, stats }
+    fn new(call_id: String, remote: Arc<Mutex<SocketAddr>>, codec: Codec, stats: Arc<MediaStats>, opts: RtpOpts) -> Self {
+        let arrival = opts.measure.then(Arrival::default);
+        let mut dp = Depacketizer::new(codec);
+        dp.events = opts.dtmf_pt;
+        Self { call_id, remote, codec, latched: None, dp, arrival, dtmf_pt: opts.dtmf_pt, last_key_ts: None, stats }
+    }
+
+    /// An RFC 4733 telephone-event packet: logs its key on the event's first packet (a timestamp not seen before); its
+    /// repeats and its end packets carry the same timestamp and are skipped, so a key is logged once, even if the end
+    /// packets are lost.
+    fn key(&mut self, pkt: &[u8], payload: &[u8]) {
+        let ts = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+        if payload.len() < 4 || self.last_key_ts == Some(ts) {
+            return;
+        }
+        self.last_key_ts = Some(ts);
+        let digit = match payload[0] {
+            c @ 0..=9 => char::from(b'0' + c),
+            10 => '*',
+            11 => '#',
+            c @ 12..=15 => char::from(b'A' + c - 12),
+            _ => return, // flash and the rest: not a key
+        };
+        metrics::KEYPRESSES[metrics::KEY_SOURCE_RTP].fetch_add(1, Relaxed);
+        tracing::info!(call_id = %self.call_id, event = "dtmf.key", digit = %digit, source = "rtp", "the caller pressed a key");
     }
 
     fn measures(&self) -> bool {
@@ -378,6 +420,12 @@ impl RtpIn {
                 }
             }
             None => {}
+        }
+        if let Some(ev) = self.dtmf_pt
+            && let Some((pt, _, payload)) = parse(pkt)
+            && pt == ev
+        {
+            self.key(pkt, payload);
         }
         let stats = &self.stats;
         if let Some(arrival) = &mut self.arrival
@@ -735,6 +783,94 @@ mod tests {
         assert_eq!(stats.rtp_gaps.load(Relaxed), 0, "an event's end packet sent three times");
     }
 
+    /// The digits of the `dtmf.key` lines logged for `call_id`, in order.
+    fn keys_logged(call_id: &str) -> String {
+        crate::testkit::logs::of(call_id)
+            .iter()
+            .filter(|l| l.get("event").map(String::as_str) == Some("dtmf.key"))
+            .map(|l| l["digit"].clone())
+            .collect()
+    }
+
+    /// An `RtpIn` with `dtmf` as the negotiated telephone-event payload type, and its stats.
+    fn keys_rx(call_id: &str, dtmf: Option<u8>) -> (RtpIn, Arc<MediaStats>) {
+        crate::testkit::logs::install();
+        let stats = Arc::new(MediaStats::default());
+        let remote = Arc::new(Mutex::new(FROM.parse().unwrap()));
+        (RtpIn::new(call_id.into(), remote, Codec::Pcmu, stats.clone(), RtpOpts { measure: false, dtmf_pt: dtmf }), stats)
+    }
+
+    const FROM: &str = "127.0.0.1:9";
+    /// The tests' calls measure their RTP (RTP_MEASURE), without DTMF.
+    const MEASURED: RtpOpts = RtpOpts { measure: true, dtmf_pt: None };
+
+    fn feed(rx: &mut RtpIn, packets: &[Vec<u8>]) -> usize {
+        let mut frames = 0;
+        for p in packets {
+            rx.datagram(p, FROM.parse().unwrap(), Duration::ZERO, &mut |_| frames += 1);
+        }
+        frames
+    }
+
+    #[test]
+    fn one_key_per_event_however_many_packets() {
+        use crate::sip::testpeer::dtmf_packets;
+        let (mut rx, _) = keys_rx("cap-dtmf-one", Some(101));
+        feed(&mut rx, &dtmf_packets("5", 1, [1, 2, 3, 4])); // the start, two repeats, three end packets
+        assert_eq!(keys_logged("cap-dtmf-one"), "5");
+        let (mut rx, _) = keys_rx("cap-dtmf-twice", Some(101));
+        feed(&mut rx, &dtmf_packets("55", 1, [1, 2, 3, 4]));
+        assert_eq!(keys_logged("cap-dtmf-twice"), "55", "two presses of one key are two keys");
+        let (mut rx, _) = keys_rx("cap-dtmf-lost-end", Some(101));
+        let mut p = dtmf_packets("73", 1, [1, 2, 3, 4]);
+        p.drain(3..6); // the 7's end packets lost
+        feed(&mut rx, &p);
+        assert_eq!(keys_logged("cap-dtmf-lost-end"), "73");
+    }
+
+    #[test]
+    fn event_packets_are_not_gaps_or_wrong_payload_type() {
+        use crate::sip::testpeer::dtmf_packets;
+        let (mut rx, stats) = keys_rx("cap-dtmf-gaps", Some(101));
+        let mut p = vec![tone(1), tone(2)];
+        p.extend(dtmf_packets("9", 3, [1, 2, 3, 4])); // numbers 3, 4, 5, then 6 three times
+        p.push(tone(7));
+        let frames = feed(&mut rx, &p);
+        assert_eq!((stats.rtp_gaps.load(Relaxed), stats.rtp_dropped_pt.load(Relaxed), stats.packets_in.load(Relaxed)), (0, 0, 3));
+        assert_eq!(frames, 3, "the caller's frames are the audio's only");
+        assert_eq!(keys_logged("cap-dtmf-gaps"), "9");
+    }
+
+    #[test]
+    fn without_sip_dtmf_events_are_dropped_as_today() {
+        use crate::sip::testpeer::dtmf_packets;
+        let (mut rx, stats) = keys_rx("cap-dtmf-off", None);
+        feed(&mut rx, &dtmf_packets("4", 1, [1, 2, 3, 4]));
+        assert_eq!(stats.rtp_dropped_pt.load(Relaxed), 6);
+        assert_eq!(keys_logged("cap-dtmf-off"), "");
+    }
+
+    #[tokio::test]
+    async fn keys_arrive_in_both_receive_modes() {
+        use crate::sip::testpeer::dtmf_packets;
+        crate::testkit::logs::install();
+        for (mode, id) in [(MediaMode::Tasks, "cap-dtmf-tasks"), (MediaMode::Receive, "cap-dtmf-receive")] {
+            let (ours, peer) = pair().await;
+            let our_addr = ours.local_addr().unwrap();
+            let opts = RtpOpts { measure: false, dtmf_pt: Some(101) };
+            let mut io = spawn(id.into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), mode, opts);
+            for p in dtmf_packets("12#", 1, [1, 2, 3, 4]) {
+                peer.send_to(&p, our_addr).await.unwrap();
+            }
+            poll_until("the keys", || {
+                io.read_frames(&mut |_| ()); // a shard's read, in Receive mode
+                keys_logged(id) == "12#"
+            })
+            .await;
+            io.closed.cancel();
+        }
+    }
+
     #[test]
     fn the_packetizer_steps_seq_and_ts() {
         let mut p = Packetizer::new(Codec::Pcmu, 0xdeadbeef);
@@ -770,7 +906,7 @@ mod tests {
         let (ours, peer) = pair().await;
         let remote = peer.local_addr().unwrap();
         let our_addr = ours.local_addr().unwrap();
-        let mut io = spawn("t".into(), ours, remote, Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
+        let mut io = spawn("t".into(), ours, remote, Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, MEASURED);
         for i in 0..50u16 {
             let tone: Vec<u8> = (0..160)
                 .map(|n| {
@@ -811,7 +947,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, actual) = pair().await;
-        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
+        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, MEASURED);
         actual.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         let mut buf = [0u8; 2048];
         // the first packets may still go to the SDP's address; after the latch every one goes to the source
@@ -834,7 +970,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (peer, stray) = pair().await;
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, MEASURED);
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the peer's audio is heard");
         let before = metrics::RTP_DROPPED[metrics::RTP_DROPPED_SOURCE].load(Relaxed);
@@ -858,7 +994,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (peer, stray) = pair().await;
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
+        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, MEASURED);
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the peer's audio is heard");
         // The peer goes quiet; something else keeps sending well-formed audio to our port.
@@ -877,7 +1013,8 @@ mod tests {
     async fn direct_frames_flow_both_ways_on_loopback() {
         let (ours, peer) = pair().await;
         let our_addr = ours.local_addr().unwrap();
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct, true);
+        let mut io =
+            spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct, MEASURED);
         peer.send_to(&rtp(0, 1, &[0xff; 160]), our_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), queue(&mut io).recv()).await.expect("the caller is heard in direct mode too");
         let mut buf = [0u8; 2048];
@@ -903,7 +1040,7 @@ mod tests {
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, actual) = pair().await;
         let mut io =
-            spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct, true);
+            spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct, MEASURED);
         let mut buf = [0u8; 2048];
         io.emit(None);
         let r = tokio::time::timeout(Duration::from_secs(1), sdp_said.recv_from(&mut buf)).await;
@@ -922,7 +1059,8 @@ mod tests {
     #[tokio::test]
     async fn sip_media_has_no_dead_check() {
         let (ours, peer) = pair().await;
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct, true);
+        let mut io =
+            spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Direct, MEASURED);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(io.dead_after, Duration::ZERO, "a quiet SIP peer may be silence-suppressing: the keep-alive asks over SIP");
         assert!(!io.check_dead("t"));
@@ -947,7 +1085,7 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, stray) = pair().await;
-        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, true);
+        let io = spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Tasks, MEASURED);
         // An RTCP sender report (PT 200) and a telephone-event from elsewhere: neither moves our RTP.
         let mut rtcp = rtp(200, 1, &[0; 16]);
         rtcp[1] = 200;
@@ -995,7 +1133,15 @@ mod tests {
         let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let our_addr = ours.local_addr().unwrap();
         let (peer, stray) = pair().await;
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), mode, measure);
+        let mut io = spawn(
+            "t".into(),
+            ours,
+            peer.local_addr().unwrap(),
+            Codec::Pcmu,
+            CancellationToken::new(),
+            mode,
+            RtpOpts { measure, dtmf_pt: None },
+        );
         for seq in 1..=5 {
             peer.send_to(&tone(seq), our_addr).await.unwrap();
         }
@@ -1028,7 +1174,7 @@ mod tests {
         let our_addr = ours.local_addr().unwrap();
         let (sdp_said, actual) = pair().await;
         let mut io =
-            spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Receive, true);
+            spawn("t".into(), ours, sdp_said.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Receive, MEASURED);
         let mut buf = [0u8; 2048];
         // An RTCP sender report (PT 200) and a telephone-event from elsewhere: read, but neither moves our RTP.
         let mut rtcp = rtp(200, 1, &[0; 16]);
@@ -1059,7 +1205,8 @@ mod tests {
         // Review Focus 4: longer than a receive slot.
         let (ours, peer) = pair().await;
         let our_addr = ours.local_addr().unwrap();
-        let mut io = spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Receive, true);
+        let mut io =
+            spawn("t".into(), ours, peer.local_addr().unwrap(), Codec::Pcmu, CancellationToken::new(), MediaMode::Receive, MEASURED);
         let mut big = rtp(0, 1, &[0xff; 1500]);
         big.truncate(1500);
         peer.send_to(&big, our_addr).await.unwrap();
@@ -1126,7 +1273,7 @@ mod tests {
             script.push_back(Ok(()));
         }
         script.extend(std::iter::repeat_n(Err(()), RECV_ERRORS_MAX as usize + 1));
-        let mut source = RtpSource::new(ScriptedRecv(script), RtpIn::new("t".into(), remote, Codec::Pcmu, stats.clone(), true));
+        let mut source = RtpSource::new(ScriptedRecv(script), RtpIn::new("t".into(), remote, Codec::Pcmu, stats.clone(), MEASURED));
         for i in 0..3 * RECV_ERRORS_MAX as usize {
             assert_eq!(source.read(&mut |_| ()), SourceState::Open, "read {i}: scattered errors never end the call");
         }

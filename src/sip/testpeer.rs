@@ -204,6 +204,20 @@ impl TestPeer {
         }
     }
 
+    /// Sends the RFC 4733 packets of `digits` (`dtmf_packets`) to the last call's media address, paced at 20 ms.
+    pub async fn send_rtp_dtmf(&self, digits: &str) {
+        let to = {
+            let st = self.state.lock().unwrap();
+            st.last_call.as_ref().and_then(|c| st.legs.get(c)).and_then(|l| l.rtp_to)
+        };
+        let Some(to) = to else { panic!("no call to send RTP to") };
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        for p in dtmf_packets(digits, 1000, [9, 9, 9, 9]) {
+            tick.tick().await;
+            let _ = self.rtp.send_to(&p, to).await;
+        }
+    }
+
     /// Sends `method` (INVITE, UPDATE, OPTIONS, BYE) inside the last call's dialog; returns the final response code.
     /// An in-dialog request; an INVITE carries an SDP offer, nothing else does.
     pub async fn send_in_dialog(&self, method: &str) -> u16 {
@@ -430,6 +444,35 @@ impl Handle {
         r += &format!("Call-ID: {}\r\nCSeq: {cseq} ACK\r\nContent-Length: 0\r\n\r\n", header(resp, "Call-ID").unwrap_or(""));
         self.send(&r, to).await;
     }
+}
+
+/// RFC 4733 telephone-event packets (payload type 101) for `digits`, as a phone sends them: per key three packets with a
+/// growing duration (the first with the marker) and three end packets, all with that key's own RTP timestamp; the end
+/// packets repeat one sequence number. Sequence numbers count from `seq`; `ssrc` is the stream's.
+pub(super) fn dtmf_packets(digits: &str, seq: u16, ssrc: [u8; 4]) -> Vec<Vec<u8>> {
+    let (mut out, mut s) = (vec![], seq);
+    for (i, d) in digits.chars().enumerate() {
+        let code = match d {
+            '0'..='9' => d as u8 - b'0',
+            '*' => 10,
+            '#' => 11,
+            'A'..='D' => 12 + (d as u8 - b'A'),
+            _ => panic!("no DTMF key {d:?}"),
+        };
+        let ts = 100_000 + i as u32 * 8_000;
+        for (n, end) in [(1u16, false), (2, false), (3, false), (4, true), (4, true), (4, true)] {
+            let mut p = vec![0x80, 101 | if n == 1 { 0x80 } else { 0 }, 0, 0, 0, 0, 0, 0, ssrc[0], ssrc[1], ssrc[2], ssrc[3]];
+            p[2..4].copy_from_slice(&s.to_be_bytes());
+            p[4..8].copy_from_slice(&ts.to_be_bytes());
+            let duration = n * 160;
+            p.extend([code, if end { 0x80 | 10 } else { 10 }, (duration >> 8) as u8, duration as u8]);
+            out.push(p);
+            if !(end && n == 4) || out.len() % 6 == 0 {
+                s = s.wrapping_add(1); // the three end packets share one number
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -62,6 +62,8 @@ pub(super) struct Live {
     /// A BYE has been sent or received, so `end` sends none.
     pub bye: Arc<AtomicBool>,
     pub states: JoinHandle<()>,
+    /// The telephone-event payload type agreed for this call (SIP_DTMF), else `None`.
+    pub dtmf_pt: Option<u8>,
 }
 
 impl Shared {
@@ -122,7 +124,7 @@ impl Shared {
         // rsipstack names a BYE by the role of whoever sent it: the peer's is the UAS's when we called, the UAC's when it did.
         let we_called = dialog.role() == TransactionRole::Client;
         let states = tokio::spawn(serve_dialog(id.clone(), states, sdp, we_called, cancel.clone(), bye.clone()));
-        Live { id, info, port_index, dialog, cancel, bye, states }
+        Live { id, info, port_index, dialog, cancel, bye, states, dtmf_pt: None }
     }
 
     /// The answered call is over: release it all, and BYE unless the dialog already ended (a BYE of ours that was
@@ -199,7 +201,8 @@ impl Shared {
             }
         };
 
-        let media = media::spawn(id.clone(), socket, remote, codec, cancel.child_token(), self.runner.media_mode(), self.cfg.rtp_measure);
+        let opts = media::RtpOpts { measure: self.cfg.rtp_measure, dtmf_pt: live.dtmf_pt };
+        let media = media::spawn(id.clone(), socket, remote, codec, cancel.child_token(), self.runner.media_mode(), opts);
         tracing::info!(call_id = %id, component = "media", event = "media.started", remote = %remote, codec = ?codec, "RTP media running");
         let stats = media.stats.clone();
         if self.cfg.media_dead_timeout > Duration::ZERO {

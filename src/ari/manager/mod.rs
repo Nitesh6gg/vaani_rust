@@ -296,6 +296,19 @@ impl Manager {
             // call spanning it may be over without us knowing -- a billable
             // channel and a leaked port. Tearing down is the conservative
             // recovery (a blip sacrifices healthy calls too).
+            // Only the caller's own keys: our externalMedia leg (or a transfer leg) carrying the same tones would log them twice.
+            Event::ChannelDtmfReceived { channel, digit, duration_ms } => {
+                let call = self.calls.lock().unwrap().get(&channel.id).cloned();
+                match call {
+                    Some(call) if call.info.id == channel.id => {
+                        metrics::KEYPRESSES[metrics::KEY_SOURCE_ARI].fetch_add(1, Relaxed);
+                        tracing::info!(call_id = %call.info.id, event = "dtmf.key", digit = %digit, source = "ari", duration_ms,
+                            "the caller pressed a key");
+                    }
+                    _ => tracing::debug!(channel_id = %channel.id, digit = %digit, event = "dtmf.key_ignored",
+                        "a key on a channel that isn't a call's caller"),
+                }
+            }
             Event::Reconnected => {
                 if !self.calls.lock().unwrap().is_empty() {
                     tracing::warn!("ari websocket reconnected after a drop; tearing down all calls (events during the gap were lost)");
