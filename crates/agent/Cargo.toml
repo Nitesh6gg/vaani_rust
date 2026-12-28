@@ -28,6 +28,7 @@ vaani-metrics = { workspace = true }
 [dev-dependencies]
 vaani-testkit = { workspace = true }
 tracing-subscriber = { workspace = true }
+vaani-metrics = { workspace = true, features = ["testing"] }
 
 [features]
 # Test-only helpers (building a WAV fixture), for other crates' tests.
