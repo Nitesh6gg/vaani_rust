@@ -133,6 +133,9 @@ pub struct Config {
     /// SHARD_RECEIVE=1: with MEDIA_SHARDS, each shard reads its calls' sockets on its tick, so a call has no media task
     /// (shard receive). Ignored, with a warning at start, when MEDIA_SHARDS=0. Default 0.
     pub shard_receive: bool,
+    /// RTP_MEASURE=1: measure how each SIP call's RTP arrives (jitter, loss, lateness; `sip::arrival`), with the kernel's
+    /// receive times in shard receive, logged in `rtp.summary`. Default 0: no per-packet measuring.
+    pub rtp_measure: bool,
     /// BARGE_IN_TALKER_GATE: `None` (off, the default) or the talker gate, which judges speech over the agent and its
     /// transcript against this caller's own level (`agent::talker`).
     pub talker_gate: Option<TalkerGate>,
@@ -297,6 +300,7 @@ impl Config {
             media_shards: parse_media_shards(&get("MEDIA_SHARDS", "0"), worker_threads(), cpus())?,
             shard_profile: get("SHARD_PROFILE", "0") == "1",
             shard_receive: parse_shard_receive(&get("SHARD_RECEIVE", SHARD_RECEIVE_DEFAULT)),
+            rtp_measure: parse_rtp_measure(&get("RTP_MEASURE", RTP_MEASURE_DEFAULT)),
             record_caller_dir: get("RECORD_CALLER_DIR", ""),
             talker_gate: parse_talker_gate(
                 &get("BARGE_IN_TALKER_GATE", "off"),
@@ -424,6 +428,12 @@ fn parse_port_range(s: &str) -> Option<(u16, u16)> {
 }
 
 const SHARD_RECEIVE_DEFAULT: &str = "0";
+const RTP_MEASURE_DEFAULT: &str = "0";
+
+/// RTP_MEASURE: "1" is on, anything else off.
+fn parse_rtp_measure(v: &str) -> bool {
+    v.trim() == "1"
+}
 
 /// SHARD_RECEIVE: "1" is on, anything else off.
 fn parse_shard_receive(v: &str) -> bool {
@@ -536,6 +546,7 @@ impl Config {
             media_shards: 0,
             shard_profile: false,
             shard_receive: false,
+            rtp_measure: false,
             talker_gate: None,
             record_caller_dir: String::new(),
         }
@@ -548,6 +559,13 @@ mod tests {
 
     fn valid() -> Config {
         Config::for_test("postgres://x")
+    }
+
+    #[test]
+    fn rtp_measure_parses_and_defaults_off() {
+        assert!(!parse_rtp_measure(RTP_MEASURE_DEFAULT), "unset: off");
+        assert!(parse_rtp_measure("1"));
+        assert!(!parse_rtp_measure("0"));
     }
 
     #[test]

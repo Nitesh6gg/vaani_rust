@@ -88,6 +88,7 @@ async fn run(alt_timer: bool) -> Result<()> {
         event = "media.mode",
         media_shards = cfg.media_shards,
         shard_receive = cfg.shard_receive && cfg.media_shards > 0,
+        rtp_measure = cfg.rtp_measure,
         "call media"
     );
     let cancel = CancellationToken::new();

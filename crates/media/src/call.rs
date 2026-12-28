@@ -61,6 +61,8 @@ pub struct MediaStats {
     pub rtp_late: [AtomicU64; 3],
     pub rtp_jitter_us: AtomicU64,
     pub rtp_jitter_max_us: AtomicU64,
+    /// Measured packets whose arrival time was the kernel's (`SO_TIMESTAMPNS`), not the reader's clock.
+    pub rtp_kernel_times: AtomicU64,
     /// AudioSocket with direct output only: frames the socket took only part of (the rest flushed by a task).
     pub partial_writes: AtomicU64,
     /// When the media connection was set up: the offsets below count from here.
@@ -99,6 +101,7 @@ impl Default for MediaStats {
             rtp_late: [const { AtomicU64::new(0) }; 3],
             rtp_jitter_us: AtomicU64::new(0),
             rtp_jitter_max_us: AtomicU64::new(0),
+            rtp_kernel_times: AtomicU64::new(0),
             partial_writes: AtomicU64::new(0),
             origin: std::time::Instant::now(),
             first_in_ms: AtomicU64::new(NEVER),

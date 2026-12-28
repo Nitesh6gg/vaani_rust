@@ -486,7 +486,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pcma_offer_is_answered_in_pcma() {
-        let Some((r, _env)) = with_agent("t_in_pcma", 10, None, |_| {}).await else {
+        let Some((r, _env)) = with_agent("t_in_pcma", 10, None, |c| c.rtp_measure = true).await else {
             return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
         };
         r.caller.invite(r.engine, Offer::Pcma).await;
@@ -512,6 +512,7 @@ mod tests {
         for field in ["jitter_ms", "jitter_max_ms", "late_20", "late_40", "late_80", "pauses"] {
             assert!(rtp.contains_key(field), "{field} missing: {rtp:?}");
         }
+        assert_eq!(rtp.get("times").map(String::as_str), Some("reader"), "a reader task's times: {rtp:?}");
         r.assert_released().await;
     }
 
