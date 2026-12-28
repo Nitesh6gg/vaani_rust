@@ -174,7 +174,8 @@ async fn bench_sip_calls() {
             };
             let (remote, codec) = parse_sdp(&answer).unwrap();
             let call_cancel = cancel.child_token();
-            let mut io = super::media::spawn(id.clone(), socket, remote, codec, call_cancel.clone(), mode, measure);
+            let opts = super::media::RtpOpts { measure, dtmf_pt: None };
+            let mut io = super::media::spawn(id.clone(), socket, remote, codec, call_cancel.clone(), mode, opts);
             active.fetch_add(1, Relaxed);
             if let Some(shards) = shards {
                 shards.run_call(Box::new(EchoCall { id, io, cancel: call_cancel.clone() }), call_cancel).await;

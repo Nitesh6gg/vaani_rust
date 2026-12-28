@@ -2,7 +2,7 @@
 
 use super::SipStack;
 use super::call::{Shared, discard_queued};
-use super::invite::{cli10, invite_option, parse_endpoint, parse_sdp, sdp_offer};
+use super::invite::{cli10, dtmf_pt, invite_option, parse_endpoint, parse_sdp, sdp_offer};
 use super::peers::Peers;
 use super::status::{Final, outcome_for};
 use crate::ari::outbound::{DialRequest, Done, Outcome};
@@ -237,7 +237,9 @@ impl SipPlacer {
             run_id: Some(req.run_id),
             variables: req.variables,
         };
-        let live = sh.live(id.clone(), info, port_index, dialog, states, sdp);
+        let mut live = sh.live(id.clone(), info, port_index, dialog, states, sdp);
+        // SIP_DTMF: our offer lists telephone-event (101); the type the peer's answer gives it is the call's.
+        live.dtmf_pt = if sh.cfg.sip_dtmf { dtmf_pt(answer_sdp) } else { None };
         let ready = match parse_sdp(answer_sdp) {
             Ok(media) => callagent::prepare(&sh.cfg, &sh.store, &live.info, &live.cancel).await.map(|p| (media, p)),
             Err(e) => Err(e),
@@ -897,6 +899,23 @@ mod tests {
         let o = tokio::time::timeout(Duration::from_secs(5), a.r.outcomes.recv()).await.expect("the call never ended").unwrap();
         assert_eq!(o, Outcome { status: "no_caller_audio", ..Outcome::connected() });
         assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "agent");
+    }
+
+    #[tokio::test]
+    async fn keys_pressed_on_a_dialled_call_are_logged() {
+        let Some(a) = answered_with("t_sip_dtmf", ANSWER, 10, "{}", |c| c.sip_dtmf = true).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        poll_until("the agent's RTP", || a.r.peer.rtp_received() > 10).await;
+        a.r.peer.send_rtp_dtmf("42").await;
+        let keys = || -> String {
+            logs::of(&id).iter().filter(|l| l.get("event").map(String::as_str) == Some("dtmf.key")).map(|l| l["digit"].clone()).collect()
+        };
+        poll_until("the keys", || keys() == "42").await;
+        assert_eq!(a.r.peer.send_in_dialog("BYE").await, 200);
+        a.wait_completed().await;
+        assert_released(&a.r).await;
     }
 
     #[cfg(target_os = "linux")]

@@ -43,16 +43,20 @@ pub fn sdp_offer(public_ip: IpAddr, rtp_port: u16, session_id: u64) -> String {
     )
 }
 
-/// Our SDP answer to a peer's offer: only the codec chosen from it (no telephone-event: we take no DTMF), 20 ms, the RTP port
-/// bound for this call.
-pub fn sdp_answer(public_ip: IpAddr, rtp_port: u16, session_id: u64, codec: Codec) -> String {
+/// Our SDP answer to a peer's offer: the codec chosen from it and, with `dtmf_pt` (SIP_DTMF, the offer's telephone-event
+/// type), telephone-event for keys 0-15; 20 ms, the RTP port bound for this call. Without it, no telephone-event.
+pub fn sdp_answer(public_ip: IpAddr, rtp_port: u16, session_id: u64, codec: Codec, dtmf_pt: Option<u8>) -> String {
     let (pt, name) = match codec {
         Codec::Pcmu => (0, "PCMU"),
         Codec::Pcma => (8, "PCMA"),
     };
+    let (ev, ev_map) = match dtmf_pt {
+        Some(d) => (format!(" {d}"), format!("a=rtpmap:{d} telephone-event/8000\r\na=fmtp:{d} 0-15\r\n")),
+        None => (String::new(), String::new()),
+    };
     format!(
         "v=0\r\no=Vaani {session_id} {session_id} IN IP4 {public_ip}\r\ns=Vaani\r\nc=IN IP4 {public_ip}\r\nt=0 0\r\n\
-         m=audio {rtp_port} RTP/AVP {pt}\r\na=rtpmap:{pt} {name}/8000\r\na=ptime:20\r\na=sendrecv\r\n"
+         m=audio {rtp_port} RTP/AVP {pt}{ev}\r\na=rtpmap:{pt} {name}/8000\r\n{ev_map}a=ptime:20\r\na=sendrecv\r\n"
     )
 }
 
@@ -84,6 +88,14 @@ pub fn parse_sdp(sdp: &str) -> Result<(SocketAddr, Codec)> {
     let (port, codec) = audio.context("sip: answer: no audio stream")?;
     let ip = media_ip.or(session_ip).context("sip: answer: no c= address")?;
     Ok((SocketAddr::new(ip, port), codec))
+}
+
+/// The payload type the SDP gives telephone-event at 8 kHz (RFC 4733), if it lists it.
+pub fn dtmf_pt(sdp: &str) -> Option<u8> {
+    sdp.lines().find_map(|line| {
+        let (pt, codec) = line.trim().strip_prefix("a=rtpmap:")?.split_once(' ')?;
+        codec.trim().eq_ignore_ascii_case("telephone-event/8000").then(|| pt.trim().parse().ok()).flatten()
+    })
 }
 
 fn uri(s: &str) -> Result<Uri> {
@@ -126,12 +138,38 @@ pub(crate) mod tests {
                            "from_host": "192.168.26.230:5080", "contact_user": "voice_agent" } }"#;
 
     #[test]
+    fn the_answer_offers_telephone_event_only_when_asked() {
+        let a = sdp_answer("10.0.0.1".parse().unwrap(), 40000, 7, Codec::Pcmu, Some(101));
+        assert!(a.contains("m=audio 40000 RTP/AVP 0 101\r\n"), "{a}");
+        assert!(a.contains("a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\n"), "{a}");
+        let none = sdp_answer("10.0.0.1".parse().unwrap(), 40000, 7, Codec::Pcmu, None);
+        assert_eq!(
+            none,
+            "v=0\r\no=Vaani 7 7 IN IP4 10.0.0.1\r\ns=Vaani\r\nc=IN IP4 10.0.0.1\r\nt=0 0\r\n\
+             m=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n",
+            "without DTMF, byte for byte today's answer"
+        );
+    }
+
+    #[test]
+    fn dtmf_pt_reads_the_offered_telephone_event_type() {
+        for f in [include_str!("fixtures/server225.invite"), include_str!("fixtures/voice_agent_230.invite")] {
+            assert_eq!(dtmf_pt(f), Some(101));
+        }
+        let offer = |extra: &str| format!("v=0\r\nc=IN IP4 10.0.0.9\r\nm=audio 5000 RTP/AVP 0 96\r\na=rtpmap:0 PCMU/8000\r\n{extra}");
+        assert_eq!(dtmf_pt(&offer("a=rtpmap:96 telephone-event/8000\r\n")), Some(96));
+        assert_eq!(dtmf_pt(&offer("a=rtpmap:96 TELEPHONE-EVENT/8000\r\n")), Some(96));
+        assert_eq!(dtmf_pt(&offer("")), None);
+        assert_eq!(dtmf_pt(&offer("a=rtpmap:96 telephone-event/16000\r\n")), None, "not at our 8 kHz");
+    }
+
+    #[test]
     fn sdp_answer_names_only_the_chosen_codec() {
-        let a = sdp_answer("10.0.0.1".parse().unwrap(), 40000, 7, Codec::Pcma);
+        let a = sdp_answer("10.0.0.1".parse().unwrap(), 40000, 7, Codec::Pcma, None);
         assert!(a.contains("m=audio 40000 RTP/AVP 8\r\n") && a.contains("a=rtpmap:8 PCMA/8000") && a.contains("a=ptime:20"), "{a}");
         assert!(a.contains("a=sendrecv") && a.contains("o=Vaani 7 7 IN IP4 10.0.0.1") && a.contains("c=IN IP4 10.0.0.1"), "{a}");
         assert!(!a.contains("101") && !a.contains("PCMU"), "{a}");
-        let u = sdp_answer("10.0.0.1".parse().unwrap(), 40000, 7, Codec::Pcmu);
+        let u = sdp_answer("10.0.0.1".parse().unwrap(), 40000, 7, Codec::Pcmu, None);
         assert!(u.contains("m=audio 40000 RTP/AVP 0\r\n") && u.contains("a=rtpmap:0 PCMU/8000"), "{u}");
     }
 

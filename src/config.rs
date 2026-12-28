@@ -136,6 +136,12 @@ pub struct Config {
     /// RTP_MEASURE=1: measure how each SIP call's RTP arrives (jitter, loss, lateness; `sip::arrival`), with the kernel's
     /// receive times in shard receive, logged in `rtp.summary`. Default 0: no per-packet measuring.
     pub rtp_measure: bool,
+    /// ARI_DTMF=1: Asterisk call bridges are `mixing,dtmf_events`, and the caller's key presses are logged (`dtmf.key`).
+    /// Default 0: plain `mixing` bridges, as before.
+    pub ari_dtmf: bool,
+    /// SIP_DTMF=1: direct-SIP calls accept RFC 4733 telephone-event, and the caller's key presses are logged
+    /// (`dtmf.key`). Default 0: the SDP answer and RTP handling as before.
+    pub sip_dtmf: bool,
     /// BARGE_IN_TALKER_GATE: `None` (off, the default) or the talker gate, which judges speech over the agent and its
     /// transcript against this caller's own level (`agent::talker`).
     pub talker_gate: Option<TalkerGate>,
@@ -301,6 +307,8 @@ impl Config {
             shard_profile: get("SHARD_PROFILE", "0") == "1",
             shard_receive: parse_shard_receive(&get("SHARD_RECEIVE", SHARD_RECEIVE_DEFAULT)),
             rtp_measure: parse_rtp_measure(&get("RTP_MEASURE", RTP_MEASURE_DEFAULT)),
+            ari_dtmf: parse_on(&get("ARI_DTMF", ARI_DTMF_DEFAULT)),
+            sip_dtmf: parse_on(&get("SIP_DTMF", SIP_DTMF_DEFAULT)),
             record_caller_dir: get("RECORD_CALLER_DIR", ""),
             talker_gate: parse_talker_gate(
                 &get("BARGE_IN_TALKER_GATE", "off"),
@@ -429,6 +437,13 @@ fn parse_port_range(s: &str) -> Option<(u16, u16)> {
 
 const SHARD_RECEIVE_DEFAULT: &str = "0";
 const RTP_MEASURE_DEFAULT: &str = "0";
+const ARI_DTMF_DEFAULT: &str = "0";
+const SIP_DTMF_DEFAULT: &str = "0";
+
+/// An on/off setting: "1" is on, anything else off.
+fn parse_on(v: &str) -> bool {
+    v.trim() == "1"
+}
 
 /// RTP_MEASURE: "1" is on, anything else off.
 fn parse_rtp_measure(v: &str) -> bool {
@@ -547,6 +562,8 @@ impl Config {
             shard_profile: false,
             shard_receive: false,
             rtp_measure: false,
+            ari_dtmf: false,
+            sip_dtmf: false,
             talker_gate: None,
             record_caller_dir: String::new(),
         }
@@ -559,6 +576,13 @@ mod tests {
 
     fn valid() -> Config {
         Config::for_test("postgres://x")
+    }
+
+    #[test]
+    fn dtmf_settings_parse_and_default_off() {
+        assert!(!parse_on(ARI_DTMF_DEFAULT) && !parse_on(SIP_DTMF_DEFAULT), "unset: off");
+        assert!(parse_on("1") && parse_on(" 1 "));
+        assert!(!parse_on("0") && !parse_on("yes"));
     }
 
     #[test]

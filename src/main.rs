@@ -89,6 +89,8 @@ async fn run(alt_timer: bool) -> Result<()> {
         media_shards = cfg.media_shards,
         shard_receive = cfg.shard_receive && cfg.media_shards > 0,
         rtp_measure = cfg.rtp_measure,
+        ari_dtmf = cfg.ari_dtmf,
+        sip_dtmf = cfg.sip_dtmf,
         "call media"
     );
     let cancel = CancellationToken::new();

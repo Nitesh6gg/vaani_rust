@@ -394,6 +394,12 @@ pub const RTP_DROPPED_MALFORMED: usize = 1;
 /// From an address other than the one the call latched to.
 pub const RTP_DROPPED_SOURCE: usize = 2;
 const RTP_DROPPED_WHY: [&str; 3] = ["pt", "malformed", "source"];
+/// `vaani_keypresses_total{source}`: keys the callers pressed (DTMF): from Asterisk (`ari`, ARI_DTMF) or RFC 4733
+/// telephone-event on direct SIP (`rtp`, SIP_DTMF).
+pub static KEYPRESSES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub const KEY_SOURCE_ARI: usize = 0;
+pub const KEY_SOURCE_RTP: usize = 1;
+const KEY_SOURCES: [&str; 2] = ["ari", "rtp"];
 /// `vaani_rtp_lost_total`: RTP packets that never arrived, by sequence number, added when each call ends (SIP).
 pub static RTP_LOST: AtomicU64 = AtomicU64::new(0);
 /// `vaani_rtp_late_total{over_ms}`: RTP audio packets more than 20, 40 and 80 ms behind the call's fastest one, added when
@@ -693,6 +699,10 @@ vaani_redis_errors_total {}
         c(&AUDIOSOCKET_PARTIAL_WRITES)
     ));
     out.push_str(&format!("# TYPE vaani_rtp_lost_total counter\nvaani_rtp_lost_total {}\n", c(&RTP_LOST)));
+    out.push_str("# TYPE vaani_keypresses_total counter\n");
+    for (source, n) in KEY_SOURCES.iter().zip(&KEYPRESSES) {
+        out.push_str(&format!("vaani_keypresses_total{{source=\"{source}\"}} {}\n", c(n)));
+    }
     out.push_str("# TYPE vaani_rtp_late_total counter\n");
     for (over, n) in RTP_LATE_OVER.iter().zip(&RTP_LATE) {
         out.push_str(&format!("vaani_rtp_late_total{{over_ms=\"{over}\"}} {}\n", c(n)));
@@ -874,6 +884,8 @@ mod tests {
             "vaani_audiosocket_malformed_total",
             "vaani_rtp_packets_in_total",
             "vaani_rtp_lost_total",
+            "vaani_keypresses_total{source=\"ari\"}",
+            "vaani_keypresses_total{source=\"rtp\"}",
             "vaani_rtp_late_total{over_ms=\"20\"}",
             "vaani_rtp_late_total{over_ms=\"80\"}",
             "vaani_rtp_jitter_ms_bucket{le=\"5\"}",

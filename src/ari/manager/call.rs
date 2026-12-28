@@ -10,7 +10,7 @@ impl Manager {
         let res = async {
             use anyhow::Context;
             let _permit = self.setup_sem.acquire().await.context("setup limiter closed")?;
-            self.ari.create_bridge(&bridge).await.context("create bridge")?;
+            self.ari.create_bridge(&bridge, self.cfg.ari_dtmf).await.context("create bridge")?;
             call.res.lock().unwrap().bridge = Some(bridge.clone());
             self.ari.add_to_bridge(&bridge, &[id, &call.external_id]).await.context("add channels to bridge")
         }

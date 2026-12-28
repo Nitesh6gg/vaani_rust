@@ -2,7 +2,7 @@
 //! send it), so a test controls every message: a retransmitted INVITE, a forged Via, a CANCEL crossing the 200, no ACK.
 
 use super::media::Codec;
-use super::testpeer::{body, header, sdp_addr, uri_in};
+use super::testpeer::{body, dtmf_packets, header, sdp_addr, uri_in};
 use crate::config::Config;
 use crate::dograh::Store;
 use crate::testkit::{CAMPAIGN_SCHEMA, TtsLog, logs, mock_llm, mock_stt, mock_tts, sse};
@@ -241,6 +241,16 @@ impl TestCaller {
     pub async fn send_rtp_tone(&self, packets: usize, codec: Codec) {
         let to = sdp_addr(&self.answer_sdp()).expect("no answer to send RTP to");
         self.send_rtp_tone_to(to, packets, codec).await;
+    }
+
+    /// Sends the RFC 4733 packets of `digits` (`dtmf_packets`) to the engine's media address, paced at 20 ms.
+    pub async fn send_rtp_dtmf(&self, digits: &str) {
+        let to = sdp_addr(&self.answer_sdp()).expect("no answer to send RTP to");
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        for p in dtmf_packets(digits, 1000, [7, 7, 7, 7]) {
+            tick.tick().await;
+            let _ = self.rtp.send_to(&p, to).await;
+        }
     }
 
     /// `send_rtp_tone`, unpaced (as fast as the socket takes them).

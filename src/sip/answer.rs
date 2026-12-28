@@ -2,7 +2,7 @@
 //! the agent gets ready, is answered 200 once it is, and then runs as any answered call (`call::Shared::run_live`).
 
 use super::call::Shared;
-use super::invite::{parse_sdp, sdp_answer};
+use super::invite::{dtmf_pt, parse_sdp, sdp_answer};
 use crate::callagent::{self, CallInfo, Prepared};
 use crate::metrics;
 use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver, TerminatedReason};
@@ -53,7 +53,10 @@ async fn answer(sh: Arc<Shared>, mut tx: Transaction) {
     if sh.overloaded.get().is_some_and(|f| f()) {
         return refuse(&sh, &dialog, &id, StatusCode::ServiceUnavailable, "cpu");
     }
-    let (remote, codec) = match parse_sdp(&String::from_utf8_lossy(&req.body)) {
+    let offer = String::from_utf8_lossy(&req.body).into_owned();
+    // SIP_DTMF: telephone-event as the caller offered it (its payload type), else none, as before.
+    let dtmf = if sh.cfg.sip_dtmf { dtmf_pt(&offer) } else { None };
+    let (remote, codec) = match parse_sdp(&offer) {
         Ok(v) => v,
         Err(e) => {
             tracing::info!(call_id = %id, component = "sip", error = %format!("{e:#}"), "the offer has no PCMU or PCMA");
@@ -130,7 +133,7 @@ async fn answer(sh: Arc<Shared>, mut tx: Transaction) {
         }
     };
 
-    let sdp = sdp_answer(sh.stack.local.ip(), sh.rtp_port(port_index), rand::random::<u32>().into(), codec);
+    let sdp = sdp_answer(sh.stack.local.ip(), sh.rtp_port(port_index), rand::random::<u32>().into(), codec, dtmf);
     let content_type = vec![Header::ContentType("application/sdp".into())];
     if let Err(e) = dialog.accept(Some(content_type), Some(sdp.clone().into_bytes())) {
         tracing::warn!(call_id = %id, component = "sip", error = %e, "the 200 could not be sent");
@@ -150,7 +153,8 @@ async fn answer(sh: Arc<Shared>, mut tx: Transaction) {
     }
     crate::telemetry::start_call(&id, &[("direction", "inbound".to_string())], None);
     tracing::info!(call_id = %id, component = "sip", event = "sip.answered", remote = %remote, codec = ?codec, "call answered");
-    let live = sh.live(id, info, port_index, dialog, states, sdp);
+    let mut live = sh.live(id, info, port_index, dialog, states, sdp);
+    live.dtmf_pt = dtmf;
     sh.run_live(live, socket, remote, codec, prepared, |_| {}).await;
 }
 
@@ -481,6 +485,37 @@ mod tests {
             "{ctx}"
         );
         assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "peer");
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn keys_pressed_on_an_inbound_call_are_logged_once_each() {
+        let Some((r, _env)) = with_agent("t_in_dtmf", 10, None, |c| c.sip_dtmf = true).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Codecs("0 101")).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        let sdp = r.caller.answer_sdp();
+        assert!(sdp.contains(" RTP/AVP 0 101\r\n") && sdp.contains("a=fmtp:101 0-15\r\n"), "{sdp}");
+        let id = call_id(&r.caller).await;
+        r.caller.send_rtp_dtmf("19#").await;
+        let keys = || -> String {
+            logs::of(&id).iter().filter(|l| l.get("event").map(String::as_str) == Some("dtmf.key")).map(|l| l["digit"].clone()).collect()
+        };
+        poll_until("the keys", || keys() == "19#").await;
+        assert_eq!(r.caller.bye().await, 200);
+        r.assert_released().await;
+    }
+
+    #[tokio::test]
+    async fn without_sip_dtmf_the_answer_refuses_telephone_event() {
+        let Some((r, _env)) = with_agent("t_in_no_dtmf", 10, None, |_| {}).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        r.caller.invite(r.engine, Offer::Codecs("0 101")).await;
+        assert_eq!(r.caller.final_code().await, 200);
+        assert!(r.caller.answer_sdp().contains(" RTP/AVP 0\r\n") && !r.caller.answer_sdp().contains("101"), "{}", r.caller.answer_sdp());
+        assert_eq!(r.caller.bye().await, 200);
         r.assert_released().await;
     }
 
