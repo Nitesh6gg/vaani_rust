@@ -2,6 +2,7 @@
 //! any parent is loaded first; real env vars win). Same variable names as the
 //! Go server. Model/provider settings are NOT here: they come from Dograh.
 
+use crate::agent::talker::{GateMode, TalkerGate};
 use crate::agent::vad::{Loudness, VadModel};
 use anyhow::{Context, Result, bail};
 use std::net::{IpAddr, SocketAddr};
@@ -132,6 +133,12 @@ pub struct Config {
     /// SHARD_RECEIVE=1: with MEDIA_SHARDS, each shard reads its calls' sockets on its tick, so a call has no media task
     /// (shard receive). Ignored, with a warning at start, when MEDIA_SHARDS=0. Default 0.
     pub shard_receive: bool,
+    /// BARGE_IN_TALKER_GATE: `None` (off, the default) or the talker gate, which judges speech over the agent and its
+    /// transcript against this caller's own level (`agent::talker`).
+    pub talker_gate: Option<TalkerGate>,
+    /// RECORD_CALLER_DIR: also save each call's caller-only audio there as `<call_id>-caller.wav` (for the lab; empty =
+    /// off, the default).
+    pub record_caller_dir: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +297,13 @@ impl Config {
             media_shards: parse_media_shards(&get("MEDIA_SHARDS", "0"), worker_threads(), cpus())?,
             shard_profile: get("SHARD_PROFILE", "0") == "1",
             shard_receive: parse_shard_receive(&get("SHARD_RECEIVE", SHARD_RECEIVE_DEFAULT)),
+            record_caller_dir: get("RECORD_CALLER_DIR", ""),
+            talker_gate: parse_talker_gate(
+                &get("BARGE_IN_TALKER_GATE", "off"),
+                get_num("BARGE_IN_TALKER_DB", 12.0)?,
+                get_num("BARGE_IN_TALKER_FLOOR_DBFS", -38.0)?,
+                get_num("BARGE_IN_TALKER_CEILING_DBFS", -22.0)?,
+            )?,
         };
         c.validate()?;
         c.check_ports(ephemeral_ports())?;
@@ -424,6 +438,20 @@ fn parse_media_shards(v: &str, workers: Option<usize>, cpus: usize) -> Result<us
     }
 }
 
+/// BARGE_IN_TALKER_GATE ("off", "shadow" or "on") with its offset and clamp (dB, dBFS).
+fn parse_talker_gate(mode: &str, offset_db: f32, floor_db: f32, ceiling_db: f32) -> Result<Option<TalkerGate>> {
+    let mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => return Ok(None),
+        "shadow" => GateMode::Shadow,
+        "on" => GateMode::On,
+        _ => bail!("config: BARGE_IN_TALKER_GATE must be off, shadow or on, got {mode:?}"),
+    };
+    if floor_db > ceiling_db {
+        bail!("config: BARGE_IN_TALKER_FLOOR_DBFS ({floor_db}) must not be above BARGE_IN_TALKER_CEILING_DBFS ({ceiling_db})");
+    }
+    Ok(Some(TalkerGate { mode, offset_db, floor_db, ceiling_db }))
+}
+
 /// TOKIO_WORKER_THREADS as tokio reads it (unset or not a number: tokio's default).
 fn worker_threads() -> Option<usize> {
     env::var("TOKIO_WORKER_THREADS").ok().and_then(|v| v.trim().parse().ok())
@@ -508,6 +536,8 @@ impl Config {
             media_shards: 0,
             shard_profile: false,
             shard_receive: false,
+            talker_gate: None,
+            record_caller_dir: String::new(),
         }
     }
 }
@@ -526,6 +556,18 @@ mod tests {
         assert!(parse_shard_receive("1"));
         assert!(!parse_shard_receive("0"));
         assert!(parse_shard_receive(" 1 "));
+    }
+
+    #[test]
+    fn talker_gate_parses_off_shadow_on() {
+        use crate::agent::talker::{GateMode, TalkerGate};
+        assert_eq!(parse_talker_gate("", 12.0, -38.0, -22.0).unwrap(), None);
+        assert_eq!(parse_talker_gate("off", 12.0, -38.0, -22.0).unwrap(), None);
+        let shadow = TalkerGate { mode: GateMode::Shadow, offset_db: 12.0, floor_db: -38.0, ceiling_db: -22.0 };
+        assert_eq!(parse_talker_gate("shadow", 12.0, -38.0, -22.0).unwrap(), Some(shadow));
+        assert_eq!(parse_talker_gate(" ON ", 9.0, -40.0, -20.0).unwrap().map(|g| (g.mode, g.offset_db)), Some((GateMode::On, 9.0)));
+        assert!(parse_talker_gate("x", 12.0, -38.0, -22.0).is_err());
+        assert!(parse_talker_gate("on", 12.0, -20.0, -30.0).is_err(), "a floor above the ceiling");
     }
 
     #[test]
