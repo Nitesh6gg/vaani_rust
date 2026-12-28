@@ -1043,6 +1043,160 @@ check (1,183) and the shards' own 32 ticks (68) are left.
 Raw files on .88: `~/lt2/*a4p*` (`perf_*.data`, `stk_*.txt` perf script, `cls_*.txt` parts, `pstat_*.txt`,
 `m0_`/`m1_` metrics snapshots); scripts `~/classify_a4.py`, `~/a4table.py`; engine logs `~/lt3/en_a4p*.log`.
 
+## Shard receive, stage 0 (Dec 26, 22:04–22:15 IST, .88 + .82)
+
+Gate 0 of `2026-12-26-shard-receive.md`: `tickbench` at `89e69bf`, the receive side alone over real UDP sockets (one
+per call, no engine). The sender (`--mode send`, one 172-byte packet per call every 20 ms) ran on .82; the receiver on
+.88 with `TOKIO_WORKER_THREADS` 8 and 16, `--shards` 4 × workers, 30 s per run after a 2 s warm-up, each pair twice,
+interleaved, production idle (`vaani_calls_active` 0 before every run; .88 at 0–4% while measuring). Ports 10000 up:
+.88's firewall drops UDP from .82 on 26000 (a 5 s check got 0 of 25,000 packets) and passes the load-test range.
+
+| Workers · calls | `recv-tasks` cores | `recv-shards` cores | Change | Context switches/s (tasks → shards) | `late_pct` | Packets (tasks · shards, of 50 × 30 × N) |
+|---|---:|---:|---:|---:|---:|---|
+| 8 · 2,000 | 0.90 · 0.88 | 0.32 · 0.31 | **−65%** | 11,087 · 11,041 → 422 · 421 | 0 · 0 | 3,000,000 · 3,000,442 / 3,001,063 · 3,001,003 |
+| 8 · 3,500 | 1.41 · 1.43 | 0.50 · 0.50 | **−65%** | 13,354 · 12,564 → 422 · 428 | 0 · 0 | 5,249,313 · 5,249,187 / 5,251,153 · 5,248,744 |
+| 16 · 2,000 | 0.93 · 0.91 | 0.33 · 0.34 | **−64%** | 10,444 · 10,095 → 593 · 606 | 0 · 0 | 3,000,000 · 3,000,049 / 3,000,251 · 3,000,188 |
+| 16 · 3,500 | 1.44 · 1.39 | 0.57 · 0.55 | **−60%** | 12,576 · 13,716 → 735 · 715 | 0 · 0 | 5,249,079 · 5,248,135 / 5,249,499 · 5,250,558 |
+
+**Gate 0 passes** (needed ≥ 5% fewer cores at both call counts, `late_pct` no worse, packets equal):
+
+- Reading the sockets on the shard's tick costs **60–65% less CPU** than a reader task per call: about 0.58 core less
+  at 2,000 calls and 0.86–0.92 at 3,500. Context switches fall from 10–14 thousand a second to 400–750.
+- No tick was late in any run, and both modes received every packet (within 0.04% of 50 × 30 × N; the difference is
+  the measurement window's edges).
+- Against the engine with shards on (Dec 26 profile: 5.84 cores at 2,000 calls, 10.72 at 3,500), the same saving would
+  be **about 10% and 8%** of the engine's CPU. That is an upper bound for the AudioSocket path: tickbench receives UDP
+  and does no parsing, and production's Asterisk path is TCP. Gate 1 measures the real engine.
+
+Raw: `~/lt2/srgate0.log` on .88 (the 16 run lines); the binary `~/vaani_a4/target/release/examples/tickbench` (.88)
+and `~/tickbench` (.82).
+
+## Shard receive, Gate 1: `SHARD_RECEIVE=0` against 1 on the real engine (Dec 27, 07:57–08:34 IST, .88 + .82)
+
+`sip-a4` at `3f05ac3`, Rust 1.97.0, `MEDIA_SHARDS=auto` and `TOKIO_ALT_TIMER=1` in every run; the A4 Gate 2 method
+otherwise (loadgen on .82, 60 s calls, ramp 50/s on 8 workers and 100/s on 16, `LOG_LEVEL=warn`, runs interleaved 0/1,
+two each, production idle: `vaani_calls_active` 0 before every run, Sunday morning). The start check showed
+`media.mode media_shards=32 shard_receive=false/true` for both builds. Measured runs: release build, a 60 s `perf stat`
+window inside the held load. Profile runs: the same commit built with frame pointers (`-C force-frame-pointers=yes`,
+`line-tables-only`), `perf stat` 30 s / 20 s then `perf record -g -F 299 -e cpu-clock` 60 s / 30 s.
+
+| Workers · calls | `SHARD_RECEIVE` | Engine cores | Send spacing over 33 ms | over 40 ms | Dropped frames | Gaps | Context switches/s | RSS | Open files |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 · 2,000 | 0 | 5.56 · 5.53 | 0.015% · 0.020% | 0.001% · 0.004% | 0 · 0 | 0 · 0 | 21,898 · 22,330 | 4.3 · 4.4 GB | 8,120 |
+| 8 · 2,000 | 1 | **5.09 · 5.11** | 0.022% · 0.020% | 0.002% · 0.002% | 0 · 0 | 0 · 0 | 31,291 · 31,134 | 4.2 · 4.2 GB | 6,116 |
+| 16 · 3,500 | 0 | 10.36 · 10.35 | 0.072% · 0.050% | 0.008% · 0.007% | 0 · 1 | 0 · 0 | 20,139 · 20,567 | 7.8 · 7.8 GB | 14,176 |
+| 16 · 3,500 | 1 | **9.37 · 9.34** | 0.036% · 0.100% | 0.002% · 0.011% | 0 · 0 | 0 · 0 | 22,766 · 23,154 | 7.6 · 7.0 GB | 10,677 |
+
+Agent audio 1.00 in every run; no AudioSocket frame malformed. Shard ticks averaged 1.53 ms (0) and 1.70 ms (1) on 8
+workers, 1.47 and 1.63 on 16: the shard now does the reading. Shard wakes over 10 ms late: 40 · 73 against 61 · 69 (8
+workers), 364 · 236 against 239 · 428 (16). The whole box (`/proc/stat`, softirq included, which the engine's own CPU
+time leaves out): 6.29 against 5.88 cores on average at 2,000 calls, 11.12 against 10.21 at 3,500. These are coarse: they
+come from the kernel's tick counts, and softirq alone moved between 0.6 and 2.8 cores across runs of the same setting.
+
+- **G1 passes: shard receive uses 8.0% fewer engine cores at 2,000 calls on 8 workers and 9.7% fewer at 3,500 on 16**
+  (0.45 and 1.00 core; 2.77 → 2.55 and 2.96 → 2.67 thousandths of a core per call), in the spec's expected 5–10% and
+  near stage 0's upper bound (10% and 8%).
+- **G2: no worse on the release runs.** Every timing figure of receive 1 lies within the spread of receive 0's two runs,
+  0 dropped frames and 0 gaps in all eight. The averages of late sends (over 33 ms) are 0.021% against 0.018% at 2,000
+  and 0.068% against 0.061% at 3,500: smaller than the difference between two runs of one setting.
+- One open item, from the profile runs (below): one engine stall in receive mode.
+- **One file descriptor less per call** (the reader's tokio clone of the socket is gone): 2,000 and 3,500 fewer.
+- **Context switches rise on 8 workers** (+40%) and barely on 16 (+13%), though CPU falls: with no reader task woken
+  by each caller packet, workers run out of work between ticks and park more often.
+
+### Where the CPU goes (profile runs, Dec 24's rules plus "shard stepping")
+
+| Part, thousandths of a core per call | 8 · 2,000, 0 | 8 · 2,000, 1 | 16 · 3,500, 0 | 16 · 3,500, 1 |
+|---|---:|---:|---:|---:|
+| tokio wake & sync | 0.326 | **0.240** | 0.343 | **0.221** |
+| AudioSocket media | 0.187 | **0.129** | 0.209 | **0.141** |
+| kernel: network | 0.431 | **0.384** | 0.503 | **0.435** |
+| tokio I/O driver | 0.045 | **0.028** | 0.052 | **0.027** |
+| kernel: wake & park | 0.167 | 0.175 | 0.155 | 0.136 |
+| shard stepping | 0.202 | 0.181 | 0.206 | 0.187 |
+| STT client · VAD (unchanged) | 0.448 · 0.275 | 0.454 · 0.271 | 0.473 · 0.285 | 0.469 · 0.280 |
+| runtime overhead (tokio wake & sync, timers, I/O driver, kernel wake & park) | 0.545 | **0.449** | 0.555 | **0.389** |
+| all (`perf stat` cores ÷ calls) | 2.839 | **2.580** | 3.031 | **2.666** |
+
+The 16-worker columns are the repeat pair (below). Run check: the reader task (`read_loop`) is in 12,611 of 100,785
+samples with 0 and none with 1, where the shard's read (`SocketSource`) is in 2,196; the kernel's `tcp_recvmsg` stays
+about the same (4,345 against 4,056). So the saving is the reader task's wake-ups (tokio's scheduler and the epoll
+reactor) and its framing, not the read itself; epoll calls also leave "kernel: network".
+
+### Gaps in the profile runs
+
+The frame-pointer runs at 3,500 calls had gaps the release runs did not. Three repeats followed. "Engine sends over 60 ms
+apart" is `vaani_send_spacing_ms` over 60 ms in the window, which shows whether the engine itself sent late:
+
+| Run (16 · 3,500, frame-pointer build) | Engine sends over 60 ms apart | Loadgen gaps | Where |
+|---|---:|---:|---|
+| 0, `perf record` | 0 | 26 | after the engine |
+| 1, `perf record` | **487** (325 over 100 ms) | 497 | the engine: 13 shard wakes over 30 ms late, as `perf record` attached |
+| 1, `perf record`, repeat | 0 | 0 | none |
+| 0, `perf record`, repeat | 0 | 0 | none |
+| 1, no recording | 0 | 176 | after the engine (the loadgen box at 74%) |
+
+One engine stall in 15 load runs, in receive mode, in the seconds `perf record` attached to the engine's 17 threads, and not on
+the repeat. On Dec 26 (shards on, receive 0) a `perf record` run had 435 gaps and its repeat 0. The bursts outside the
+engine hit both settings. Gate 2's real calls and campaign are where receive mode's timing gets its next check.
+
+Raw: `./srgate1/` (scratchpad, all run lines in `srgate1.log`), on .88 `~/lt2/{m0,m1,pstat,perf,stk,cls}_sr1*`,
+`~/lt3/en_sr1*.log`, `~/sr1.py`, `~/sr1table.py`; on .82 `~/lg_sr1*.log`.
+
+## Shard receive, Gate 2: the SIP bench (Dec 27, 14:57–15:22 IST, .88)
+
+`bench_sip_calls` at `3f05ac3` (release, Rust 1.97.0, SIPp on loopback, default workers = 32, `ulimit -n 200000`),
+`BENCH_SHARDS=64` in every run, `BENCH_RECEIVE` 0 against 1, interleaved, two each, production idle (`vaani_calls_active`
+0 before every run). Daytime, so compare within this table; the receive-0 runs repeat Dec 25's shard runs (3.688 and 7.777
+cores) within 1%.
+
+| Calls | `BENCH_RECEIVE` | Calls failed | Engine cores | Core per call | RSS | Late ticks over 5 ms | Dropped |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 0 | 0 · 0 | 3.732 · 3.741 | 0.00373 · 0.00374 | 106 · 106 MB | 0 · 30 of 1.50 million | 0 · 0 |
+| 1,000 | 1 | 0 · 0 | **2.654 · 2.668** | **0.00265 · 0.00267** | 61 · 62 MB | 0 · 0 of 1.50 million | 0 · 0 |
+| 3,000 | 0 | 0 · 0 | 7.754 · 7.715 | 0.00258 · 0.00257 | 256 · 256 MB | 472 · 12 of 4.51 million | 0 · 0 |
+| 3,000 | 1 | 0 · 0 | **4.104 · 4.088** | **0.00137 · 0.00136** | 134 · 136 MB | 94 · 36 of 4.51 million | 0 · 0 |
+
+No malformed RTP and no RTP of a wrong payload type in any run.
+
+- **On the SIP path shard receive cuts the CPU by 29% at 1,000 calls and 47% at 3,000**, and roughly halves the memory
+  (no reader task, its buffers and its socket clone per call). The share is larger than the engine's 8–10% (Gate 1)
+  because the bench's call is an echo: no STT, VAD or LLM, so receiving RTP is a larger part of it.
+- Timing no worse: late ticks 0–94 against 0–472, every frame of the window sent (4.51 million at 3,000).
+
+Raw: on .88 `~/lt2/srgate2.log` and `~/lt2/srgate2_<calls>_<receive><rep>.log`, `~/srgate2.sh`.
+
+### Real SIP calls with shard receive (Dec 27, 15:32–15:58 IST, via voice_agent_230)
+
+The release build at `3f05ac3` as a test engine on .88 (production untouched), the settings of the Dec 25 shard calls
+(`VAD_MIN_DBFS=-45`, org 7, workflow 27, `OUTBOUND_TEST_CALL` to the owner's mobile through voice_agent_230,
+`TOKIO_WORKER_THREADS=8`, `TOKIO_ALT_TIMER=1`, `MEDIA_SHARDS=auto` = 32 shards) plus `SHARD_RECEIVE=1`; the start line read
+`media.mode media_shards=32 shard_receive=true`. One more dial (run 37928) went unanswered and was cancelled after 30 s.
+
+| Run | Call | Length | Turns (caller · agent) | Barge-ins | Ending | Agent sends 18–22 ms apart | Caller RTP |
+|---:|---|---:|---|---|---|---|---|
+| 37927 | quiet room, deliberate interruptions | 48 s | 5 · 5 | 3 confirmed, 3 false (resumed) | the owner hung up (`user_hangup`) | **2,407 of 2,407** | 2,416 packets, longest gap 41 ms |
+| 37929 | background speech nearby | 35 s | 5 · 5 | 3 confirmed | the agent ended the survey (`user_qualified`) | **1,766 of 1,766** | 612 packets, **0 sequence gaps** (silence suppressed by the sender) |
+
+- **Shard receive on real calls: every agent frame went out on time, and no caller packet was lost.** In both calls:
+  0 dropped frames (queue, inbound, RTP), 0 slow shard ticks, 6 of 182,355 shard wakes over 10 ms late (none over 15),
+  no warnings, recordings uploaded and runs completed in Dograh. Call 1 had 9 caller frames arrive two in one tick
+  (heard one tick late, none lost).
+- The owner heard the agent's voice clear throughout and the interruptions take effect quickly. (A reply pauses as soon
+  as the caller speaks; the cut that follows waited 3.4 s for the transcript on call 1's first interruption, as on
+  Dec 25: unchanged logic, not receive.)
+- Call 2's `caller_audio="gaps"` (one 3.7 s gap) is the sender's silence suppression: `rtp.summary` counted 612 packets
+  with 0 sequence gaps, so none went missing on the way; call 1 from the same phone sent steadily. Dec 25's TV call
+  did the same.
+- **The background speech, not the media, drove call 2:** of its five caller turns only "मेरा नाम नितेश है" was the
+  owner (the owner's labels); the other four were the people nearby, transcribed as the caller and answered, and the last
+  ("पहले जाओ बिना") ended the survey. The owner's interruption measured −18.2 dB and the background's −33.9 and −37.5:
+  16–19 dB quieter, which the talker gate's 12 dB offset (branch `talker-gate`, not in this build) would have filtered.
+- Call 1's barge-in side: five lines of the owner's ("ठीक है", "उसके बाद 10वीं क्लास खत्म", "अच्छा", "हाँ, ठीक है"…)
+  were held as acknowledgements over the agent and none delivered: a barge-in matter, unchanged by receive.
+
+Raw on .88: `~/sr-call{1,2,2b}.log` (mode 600), `.metrics`, `.samples`; the launcher `~/srcall.sh`.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.

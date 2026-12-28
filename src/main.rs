@@ -78,6 +78,18 @@ async fn run(alt_timer: bool) -> Result<()> {
     load::raise_open_files();
 
     let cfg = Arc::new(config::Config::load()?);
+    if cfg.shard_receive && cfg.media_shards == 0 {
+        tracing::warn!(
+            event = "config.shard_receive_ignored",
+            "SHARD_RECEIVE=1 needs MEDIA_SHARDS > 0: ignored, calls keep their media tasks"
+        );
+    }
+    tracing::info!(
+        event = "media.mode",
+        media_shards = cfg.media_shards,
+        shard_receive = cfg.shard_receive && cfg.media_shards > 0,
+        "call media"
+    );
     let cancel = CancellationToken::new();
 
     let mut store = dograh::Store::open_with(&cfg.dograh_db_url, cfg.dograh_db_max_conns, cfg.dograh_db_wait).await?;

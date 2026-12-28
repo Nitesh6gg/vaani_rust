@@ -48,6 +48,21 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Inbound> 
     })
 }
 
+/// The first whole frame in `buf` and how many bytes it used; `None` while `buf` doesn't hold a whole frame yet. The same
+/// header rules and kinds as `read_frame`, for a reader that has the bytes already (a shard reading the socket).
+pub fn parse(buf: &[u8]) -> Option<(Inbound, usize)> {
+    let hdr = buf.get(..HEADER_SIZE)?;
+    let (kind, len) = (hdr[0], usize::from(u16::from_be_bytes([hdr[1], hdr[2]])));
+    let payload = buf.get(HEADER_SIZE..HEADER_SIZE + len)?;
+    let inbound = match kind {
+        KIND_SLIN16 if len == FRAME_SIZE => Inbound::Audio(payload.try_into().expect("FRAME_SIZE bytes")),
+        KIND_SLIN16 => Inbound::BadAudio(len),
+        KIND_HANGUP => Inbound::Hangup,
+        _ => Inbound::Control(kind, payload.to_vec()),
+    };
+    Some((inbound, HEADER_SIZE + len))
+}
+
 /// Builds `kind | len | payload` into `buf` and returns the used prefix.
 pub fn encode_into<'a>(buf: &'a mut [u8], kind: u8, payload: &[u8]) -> io::Result<&'a [u8]> {
     let n = HEADER_SIZE + payload.len();
