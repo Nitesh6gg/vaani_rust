@@ -1206,10 +1206,44 @@ Raw on .88: `~/sr-call{1,2,2b}.log` (mode 600), `.metrics`, `.samples`; the laun
 - loadgen, 20 calls x 45 s, release, loopback: `NARROWBAND` empty and `asterisk,tts` both 0 gaps, 1.00 frames per frame
   sent, every call set up.
 
-### Gate B (to fill, on .82 → .88, per the design §7)
-Interleaved `NARROWBAND` empty against `asterisk,tts`, `STT_SPEECH_ONLY=1` both sides, 2,000 and 3,500 calls. Record: bytes
-per call on the engine's NIC between it and the fake Asterisk (pass ≤ 60% of today), TTS bytes per call (≤ 35%), engine CPU
-per call (≤ +10%), `vaani_send_spacing_ms`, Asterisk CPU per call (real Asterisk only).
+### Gate B (Dec 29, .82 → .88): bytes pass, CPU fails (+76–80%, the resampler)
+Build `4696942` (neon with Stage 1), release; engine on .88 (`~/vaani_dl`), loadgen of the same build on .82. 8 workers ×
+2,000 calls and 16 × 3,500, `MEDIA_SHARDS=auto`, `SHARD_RECEIVE=1`, `TOKIO_ALT_TIMER=1`, `STT_SPEECH_ONLY=1`, ramp 100/s,
+60 s calls. Each step ran `NARROWBAND` empty / `asterisk,tts` / empty / `asterisk,tts`. CPU and timing over a 60 s steady
+window (metrics); bytes over a 10 s window inside it, from `ss -tin` on .88 (each socket to the load box alive at both
+ends: its TCP payload plus 66 bytes per segment, ACKs included), per call-second. No setup failures, engine hangups, lost
+media or dropped frames in any run; production had no calls.
+
+| Run | Engine cores | Sends > 33 ms | Pacer > 13 ms late | Shard tick mean | Gaps > 60 ms | AudioSocket wire B/s | TTS wire B/s | NIC B/s per call |
+|---|---|---|---|---|---|---|---|---|
+| 2,000 off | 3.51 | 0.062% | 0.098% | 1.78 ms | 0 | 71,003 | 14,262 | 159,411 |
+| 2,000 on | **6.18** | 0.303% | 0.472% | 3.11 ms | 126 | 39,198 | 4,713 | 105,719 |
+| 2,000 off | 3.52 | 0.070% | 0.115% | 1.78 ms | 0 | 71,141 | 12,600 | 174,001 |
+| 2,000 on | **6.20** | 0.246% | 0.408% | 3.13 ms | 3 | 39,311 | 5,714 | 108,607 |
+| 3,500 off | 6.53 | 0.050% | 0.093% | 1.66 ms | 0 | 71,033 | 20,603 | 147,021 |
+| 3,500 on | **11.66** | 0.264% | 0.420% | 2.95 ms | 150 | 39,192 | 5,375 | 95,646 |
+| 3,500 off | 6.39 | 0.112% | 0.197% | 1.62 ms | 0 | 70,997 | 18,100 | 146,480 |
+| 3,500 on | **11.63** | 0.356% | 0.507% | 2.94 ms | 318 | 39,134 | 4,659 | 95,161 |
+
+Against the design's gates:
+- AudioSocket bytes on the wire: **55%** of today in every run (pass, ≤ 60%). Payload 16.1 against 32.1 KB/s each way;
+  the segments are the same (~102–105 per second), so headers and ACKs don't halve.
+- TTS bytes: **31%** of today, pooled over the four runs of each kind (pass, ≤ 35%); by step 39% (2,000) and 26% (3,500).
+  A single 10 s window swings with how many replies landed in it (26–45%), so the windows are too short for this leg; the
+  mock's own messages are 25% by construction (2 s of tone: 21.3 KB of base64
+  JSON against 85.3 KB).
+- Total on the NIC per call: 64% (2,000) and 65% (3,500) of today. It counts traffic the legs above don't: chiefly the
+  call recordings uploaded to the mock MinIO (16 kHz WAV, about 32 KB per call-second either way), the mock LLM and ARI.
+- **Engine CPU: +76% (2,000) and +80% (3,500): fail (≤ +10%).** Timing is worse with it on (sends over 33 ms apart about 4×,
+  shard ticks 1.7× longer), still without lost audio (agent audio 1.00 in every run).
+- Asterisk CPU per call: not measured (the fake Asterisk); Gate C or a real-Asterisk run.
+
+**Why (profile, `perf record -g` 30 s on one 2,000-call run with it on):** `g711::fir` 29.3% of the engine's CPU (self) and
+`roundf` 7.9%, about 37% in all, ~2.3 of its 6.2 cores, which is the whole rise. The 31-tap FIR runs every tap for every
+output sample (the upsampler on a zero-stuffed input), as a sequential f32 sum the compiler can't vectorise, and `round()`
+is a libm call per sample on the baseline x86-64 target. `tts::Narrow::push` is 12.9% with its children (the same filter).
+The microbenchmark in the first numbers above (3.5 µs per call per 20 ms) is 7–8× below what the engine pays (~27 µs).
+Stage 1 stays off until the resampler is fixed and Gate B is rerun.
 
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
