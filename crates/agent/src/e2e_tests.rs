@@ -371,26 +371,17 @@ async fn a_pause_with_no_transcript_resumes_after_about_a_second() {
     assert_eq!((s.barge_ins, s.false_interruptions), (0, 1));
 }
 
-#[derive(Clone, Default)]
-struct LogBuf(Arc<Mutex<Vec<u8>>>);
-impl std::io::Write for LogBuf {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn a_confirmed_barge_in_logs_when_the_stt_heard_speech_after_the_pause() {
-    // current_thread runtime: the agent's tasks run on this thread, so this thread's subscriber sees their lines.
-    let buf = LogBuf::default();
-    let w = buf.clone();
-    let _logs = tracing::subscriber::set_default(tracing_subscriber::fmt().with_ansi(false).with_writer(move || w.clone()).finish());
-
-    let mut r = rig(100, true, "One long sentence here.").await; // 2s
+    // The shared capture (`testkit::logs`), keyed by call id: a thread-local subscriber missed this line whenever another
+    // test logged the same line at the same moment on another thread.
+    logs::install();
+    const ID: &str = "cap-barge-log";
+    let wf = Workflow {
+        start: 0,
+        nodes: vec![Node { name: "start".into(), prompt: "You are an agent.".into(), allow_interrupt: true, ..Default::default() }],
+    };
+    let mut r = rig_full(wf, 100, |_| sse("One long sentence here."), |c| c.call_id = ID.into(), RigMedia::Run).await; // 2s
     assert!(collect_tone(&mut r, 5, Duration::from_secs(5)).await >= 5);
     assert!(pause_by_talking(&mut r).await, "the loud frames paused the reply");
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -402,12 +393,10 @@ async fn a_confirmed_barge_in_logs_when_the_stt_heard_speech_after_the_pause() {
     let (s, _) = r.done.await.unwrap();
     assert_eq!(s.barge_ins, 1);
 
-    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-    let line = logs.lines().find(|l| l.contains("agent barge-in confirmed")).expect("the confirmed line is logged");
-    let ms: u64 = line.split("stt_speech_ms=").nth(1).and_then(|v| v.split_whitespace().next()?.parse().ok()).expect(line);
-    assert!(ms >= 150, "START_SPEECH came ~200ms into the pause, logged {ms}ms");
-    let db = |k: &str| -> f64 { line.split(&format!(" {k}=")).nth(1).and_then(|v| v.split_whitespace().next()?.parse().ok()).expect(line) };
-    assert!(db("speech_db") > -100.0 && db("background_db") <= db("speech_db"), "the pause's levels are logged: {line}");
+    let line = logs::wait_for(ID, "agent.barge_in.confirmed").await;
+    let num = |k: &str| -> f64 { line.get(k).and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{k}: {line:?}")) };
+    assert!(num("stt_speech_ms") >= 150.0, "START_SPEECH came ~200ms into the pause, logged {line:?}");
+    assert!(num("speech_db") > -100.0 && num("background_db") <= num("speech_db"), "the pause's levels are logged: {line:?}");
 }
 
 /// Rough capacity probe, not a unit test: `BENCH_CALLS=500 cargo test --release bench_concurrent_agents -- --ignored --nocapture`.
