@@ -490,7 +490,6 @@ async fn serve_stt(lis: TcpListener, ast: Arc<Asterisk>, turn_secs: u64) {
     }
 }
 
-/// Mock Sarvam TTS: every `text` + `flush` is answered with 2 s of tone, then a `final` event.
 /// Mock Sarvam TTS: 2 s of tone per request, as 16 kHz linear16, or as 8 kHz μ-law when the config asks for it
 /// (`NARROWBAND=tts`).
 async fn serve_tts(lis: TcpListener, ast: Arc<Asterisk>) {

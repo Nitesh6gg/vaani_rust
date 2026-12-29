@@ -93,7 +93,7 @@ from there. A pure move, with their existing tests.
   reaches the agent (the same place in task mode and in `SocketSource` for shard receive).
 - **Outbound:** the writer task or the direct `FrameSink` downsamples each 640-byte frame to 320 bytes with a per-call
   `Downsampler`, and writes kind 0x10 with a 320-byte payload in ONE write (`HEADER_SIZE + 320`; invariant 11).
-- Which kind Asterisk 22.8 sends and accepts for `slin` is checked in Stage 0 (§7). If it sends 0x10 and accepts 0x10,
+- Which kind Asterisk 20.19 (production; chan_sip) sends and accepts for `slin` is checked in Stage 0 (§7). If it sends 0x10 and accepts 0x10,
   the above holds. If not, the kind we write follows what it sends. If it refuses `format=slin` over AudioSocket at all,
   the `asterisk` leg is dropped from the plan (direct SIP has no such leg).
 - Bridging: Asterisk now transcodes G.711 ↔ slin (8 kHz) without resampling, so its CPU per call falls.
@@ -152,7 +152,7 @@ Direct SIP has no Asterisk leg (G.711 RTP, ~0.09 Mbit/s each way), so only the S
 **Stage 0: confirm the facts (the server agent, with throwaway commands on .88, not committed: `curl` to ARI, a small
 listener that logs each AudioSocket header and plays back test frames, `websocat`-style probes to Sarvam).** The
 `asterisk` task of Stage 1 starts only after item 1's answer; the `tts` task only after item 3's.
-1. Asterisk 22.8: an externalMedia channel with `format=slin` → which kind byte and payload length it sends, and whether it
+1. Asterisk 20.19 (production; chan_sip): an externalMedia channel with `format=slin` → which kind byte and payload length it sends, and whether it
    plays a kind 0x10 / 320-byte frame we send.
 2. (For Stage 2 only.) Sarvam STT with each model Dograh's workflows configure accepts `sample_rate=8000` on the classic
    `/speech-to-text/ws` and returns transcripts.

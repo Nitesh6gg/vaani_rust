@@ -16,7 +16,7 @@ on the way out. The TTS client asks Sarvam for 8 kHz μ-law and turns it into 16
 **Base:** branch from `origin/neon`. Work on a new branch `narrowband`.
 
 **Precondition (spec §7 Stage 0):** Tasks 2–3 (the Asterisk leg) start once the server agent has reported item 1 (which
-kind byte and size Asterisk 22.8 sends for `format=slin`, and whether it plays kind 0x10 / 320 bytes). Task 4 (TTS) starts
+kind byte and size Asterisk 20.19 (production) sends for `format=slin`, and whether it plays kind 0x10 / 320 bytes). Task 4 (TTS) starts
 once it has reported item 3 (Sarvam accepts `speech_sample_rate=8000` + `output_audio_codec=mulaw`; raw bytes or a header).
 Task 1 needs neither. If the answers differ from the spec's expectation, follow the spec's stated fallback (§5.3, §7) and
 ledger it.
