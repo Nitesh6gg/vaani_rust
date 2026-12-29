@@ -1249,7 +1249,13 @@ Stage 1 stays off until the resampler is fixed and Gate B is rerun.
 skip the stuffed zeros (16 multiplies for an even output, 1 for an odd one, against 31 each); rounding no longer calls
 libm. Output is identical, sample for sample, to the old filters (tests against a copy of them: noise, full-scale clipping,
 silence, a tone, 200 frames). Down + up per 20 ms frame, release, sandbox: 3.4–4.2 µs before, 1.55–1.70 µs after
-(**2.2–2.5×**). Built for x86-64-v3 (AVX2, not what we ship) both are faster: 1.9 µs and 1.0–1.3 µs. Gate B to rerun with it.
+(**2.2–2.5×**). Built for x86-64-v3 (AVX2, not what we ship) both are faster: 1.9 µs and 1.0–1.3 µs.
+
+**Then in whole numbers (same day):** the taps in Q15 (×2^15, rounded), 16-bit samples, 32-bit sums (eight lanes per SSE2
+instruction instead of four). No longer bit-identical: within 2 steps of the f32 filters on the test signal (noise, clipping,
+silence, a tone; a step is 1/32768 of full scale, about -90 dBFS), at most 9 by construction at full scale; the sums can't
+overflow (bound checked in a test, and a worst-case input run in a debug build). Down + up per frame, same run: original
+2.66–2.70 µs, integer 0.65 µs (**4.1×**). Gate B to rerun with it.
 
 ## Allocator comparison (Nov 14, development sandbox, not production)
 

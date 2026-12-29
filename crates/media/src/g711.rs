@@ -115,9 +115,10 @@ const TAPS: [f32; 31] = [
 const HIST: usize = TAPS.len() - 1;
 
 // A half-band filter's taps are zero at every odd distance from the centre: only the 16 even taps and the centre (15) are
-// not. The filters below multiply only those, and only by samples that aren't the upsampler's stuffed zeros, in the same
-// order as the full sum (adding a zero never changes an f32 sum), so their output is the full filter's exactly
-// (`tests::the_*_matches_the_reference_sample_for_sample`): a quarter of the multiplies going up, about half going down.
+// not. The filters below multiply only those, and only by samples that aren't the upsampler's stuffed zeros (a quarter of
+// the multiplies going up, about half going down), in whole numbers: the taps scaled by 2^15 and rounded, 16-bit samples,
+// 32-bit sums (eight lanes per SSE2 instruction, against four in f32). Within a few steps of the f32 filter
+// (`tests::the_*_stays_within_a_few_steps_of_the_reference`); the sums can't overflow (`tests::the_integer_sums_cannot_overflow`).
 
 /// TAPS[0], TAPS[2], .. TAPS[30].
 const EVEN: [f32; 16] = {
@@ -131,14 +132,31 @@ const EVEN: [f32; 16] = {
 };
 const MID: f32 = TAPS[15];
 
-/// `x.round()` (half away from zero) clamped to i16, without the libm call `round` is on baseline x86-64: the truncation
-/// is one instruction and the fraction `x - t` is exact at these magnitudes. Clamping first gives the same result, since
-/// the bounds are whole numbers.
-fn to_i16(x: f32) -> i16 {
-    let x = x.clamp(i16::MIN as f32, i16::MAX as f32);
-    let t = x as i32;
-    let f = x - t as f32;
-    (t + (f >= 0.5) as i32 - (f <= -0.5) as i32) as i16
+/// `x` in Q15 (×2^15), rounded half away from zero.
+const fn q15(x: f32) -> i32 {
+    let v = x * 32768.0;
+    (if v < 0.0 { v - 0.5 } else { v + 0.5 }) as i32
+}
+
+const fn q15_all(gain: f32) -> [i32; 16] {
+    let mut q = [0; 16];
+    let mut t = 0;
+    while t < 16 {
+        q[t] = q15(gain * EVEN[t]);
+        t += 1;
+    }
+    q
+}
+
+/// The upsampler's taps carry its gain of 2.
+const UP_EVEN: [i32; 16] = q15_all(2.0);
+const UP_MID: i32 = q15(2.0 * MID);
+const DOWN_EVEN: [i32; 16] = q15_all(1.0);
+const DOWN_MID: i32 = q15(MID);
+
+/// A Q15 sum back to a sample: rounded (half up) and clipped.
+fn to_i16(acc: i32) -> i16 {
+    ((acc + (1 << 14)) >> 15).clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
 /// 8 → 16 kHz: zero-stuff, then the half-band filter (gain 2). Keeps its history across frames.
@@ -147,31 +165,29 @@ fn to_i16(x: f32) -> i16 {
 /// only the centre tap on one, so the history is just the last 15 real samples.
 #[derive(Default)]
 pub struct Upsampler {
-    hist: [f32; 15],
+    hist: [i16; 15],
 }
 
 impl Upsampler {
     pub fn new() -> Self {
-        Self { hist: [0.0; 15] }
+        Self { hist: [0; 15] }
     }
 
     pub fn process(&mut self, input: &[i16; 160], out: &mut [i16; 320]) {
         // xs[15 + i] is input sample i; xs[..15] the previous frame's last 15.
-        let mut xs = [0f32; 15 + 160];
+        let mut xs = [0i16; 15 + 160];
         xs[..15].copy_from_slice(&self.hist);
-        for (x, &s) in xs[15..].iter_mut().zip(input) {
-            *x = s as f32;
-        }
-        // Tap by tap across all outputs (vectorises; each output still sums its taps in order).
-        let mut acc = [0f32; 160];
-        for (t, h) in EVEN.iter().enumerate() {
-            for (a, x) in acc.iter_mut().zip(&xs[15 - t..15 - t + 160]) {
-                *a += h * x;
+        xs[15..].copy_from_slice(input);
+        // Tap by tap across all outputs: the inner loop vectorises.
+        let mut acc = [0i32; 160];
+        for (t, &h) in UP_EVEN.iter().enumerate() {
+            for (a, &x) in acc.iter_mut().zip(&xs[15 - t..15 - t + 160]) {
+                *a += h * x as i32;
             }
         }
         for (m, pair) in out.chunks_exact_mut(2).enumerate() {
-            pair[0] = to_i16(2.0 * acc[m]);
-            pair[1] = to_i16(2.0 * (MID * xs[8 + m]));
+            pair[0] = to_i16(acc[m]);
+            pair[1] = to_i16(UP_MID * xs[8 + m] as i32);
         }
         self.hist.copy_from_slice(&xs[160..]);
     }
@@ -194,38 +210,31 @@ impl Upsampler {
 /// 16 → 8 kHz: the half-band filter, then every other sample. Keeps its history across frames.
 #[derive(Default)]
 pub struct Downsampler {
-    hist: [f32; HIST],
+    hist: [i16; HIST],
 }
 
 impl Downsampler {
     pub fn new() -> Self {
-        Self { hist: [0.0; HIST] }
+        Self { hist: [0; HIST] }
     }
 
     pub fn process(&mut self, input: &[i16; 320], out: &mut [i16; 160]) {
         // The history and the frame split by parity: output k is sample 31 + 2k of the history-plus-frame, so an even tap
         // j reads odd samples (odd[15 - j/2 + k]) and the centre tap even ones (even[8 + k]).
-        let (mut even, mut odd) = ([0f32; 15 + 160], [0f32; 15 + 160]);
-        for (q, pair) in self.hist.chunks_exact(2).enumerate() {
+        let (mut even, mut odd) = ([0i16; 15 + 160], [0i16; 15 + 160]);
+        for (q, pair) in self.hist.chunks_exact(2).chain(input.chunks_exact(2)).enumerate() {
             (even[q], odd[q]) = (pair[0], pair[1]);
         }
-        for (q, pair) in input.chunks_exact(2).enumerate() {
-            (even[15 + q], odd[15 + q]) = (pair[0] as f32, pair[1] as f32);
-        }
-        let mut acc = [0f32; 160];
-        let mut tap = |h: f32, xs: &[f32]| {
-            for (a, x) in acc.iter_mut().zip(xs) {
-                *a += h * x;
+        let mut acc = [0i32; 160];
+        let mut tap = |h: i32, xs: &[i16]| {
+            for (a, &x) in acc.iter_mut().zip(xs) {
+                *a += h * x as i32;
             }
         };
-        // In the full sum's order: taps 0, 2, .. 14, then the centre, then 16, .. 30.
-        for (t, &h) in EVEN.iter().enumerate().take(8) {
+        for (t, &h) in DOWN_EVEN.iter().enumerate() {
             tap(h, &odd[15 - t..]);
         }
-        tap(MID, &even[8..]);
-        for (t, &h) in EVEN.iter().enumerate().skip(8) {
-            tap(h, &odd[15 - t..]);
-        }
+        tap(DOWN_MID, &even[8..]);
         for (o, a) in out.iter_mut().zip(acc) {
             *o = to_i16(a);
         }
@@ -336,50 +345,67 @@ mod tests {
             .collect()
     }
 
+    /// The largest difference from the f32 reference filters on ordinary audio (the hard signal), in steps of the 16-bit
+    /// sample: 2 measured.
+    const MAX_DIFF: i32 = 2;
+
+    fn max_diff(a: &[i16], b: &[i16]) -> i32 {
+        a.iter().zip(b).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap()
+    }
+
     #[test]
-    fn the_upsampler_matches_the_reference_sample_for_sample() {
+    fn the_upsampler_stays_within_a_few_steps_of_the_reference() {
         let (mut fast, mut slow) = (Upsampler::new(), reference::Up::new());
         let (mut a, mut b) = ([0i16; 320], [0i16; 320]);
-        for (n, block) in hard_signal(160 * 200).chunks_exact(160).enumerate() {
+        let mut worst = 0;
+        for block in hard_signal(160 * 200).chunks_exact(160) {
             fast.process(block.try_into().unwrap(), &mut a);
             slow.process(block.try_into().unwrap(), &mut b);
-            assert_eq!(a, b, "frame {n}");
+            worst = worst.max(max_diff(&a, &b));
         }
+        assert!(worst <= MAX_DIFF, "{worst} steps from the reference");
     }
 
     #[test]
-    fn the_downsampler_matches_the_reference_sample_for_sample() {
+    fn the_downsampler_stays_within_a_few_steps_of_the_reference() {
         let (mut fast, mut slow) = (Downsampler::new(), reference::Down::new());
         let (mut a, mut b) = ([0i16; 160], [0i16; 160]);
-        for (n, block) in hard_signal(320 * 200).chunks_exact(320).enumerate() {
+        let mut worst = 0;
+        for block in hard_signal(320 * 200).chunks_exact(320) {
             fast.process(block.try_into().unwrap(), &mut a);
             slow.process(block.try_into().unwrap(), &mut b);
-            assert_eq!(a, b, "frame {n}");
+            worst = worst.max(max_diff(&a, &b));
         }
+        assert!(worst <= MAX_DIFF, "{worst} steps from the reference");
     }
 
+    /// The worst input there is (every sample full scale, with the sign of the tap it meets) can't overflow the i32 sums:
+    /// the bound holds for each filter, and the filters run on that input without panicking (tests are debug builds, where
+    /// an overflow panics) and clip as the reference does.
     #[test]
-    fn rounding_matches_f32_round_and_clamps() {
-        for x in [
-            0.0f32,
-            0.49999997,
-            0.5,
-            1.5,
-            2.5,
-            -0.5,
-            -1.5,
-            -2.5,
-            -0.49999997,
-            32766.5,
-            32767.4,
-            32767.6,
-            40000.0,
-            -32768.4,
-            -32768.6,
-            -40000.0,
-        ] {
-            assert_eq!(to_i16(x), x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16, "{x}");
+    fn the_integer_sums_cannot_overflow() {
+        let bound = |taps: &[i32]| taps.iter().map(|h| h.unsigned_abs() as i64 * 32768).sum::<i64>() + (1 << 14);
+        assert!(bound(&UP_EVEN) <= i32::MAX as i64, "upsampler, even outputs: {}", bound(&UP_EVEN));
+        assert!(bound(&[UP_MID]) <= i32::MAX as i64);
+        let down: Vec<i32> = DOWN_EVEN.iter().copied().chain([DOWN_MID]).collect();
+        assert!(bound(&down) <= i32::MAX as i64, "downsampler: {}", bound(&down));
+        // Even output 2m of the upsampler meets input m - t at even tap 2t; output k of the downsampler meets sample
+        // 31 + 2k - j (of history plus frame) at tap j.
+        let worst_up: Vec<i16> = (0..160).map(|i| if EVEN[(160 - i) % 16] < 0.0 { i16::MIN } else { i16::MAX }).collect();
+        let worst_down: Vec<i16> = (0..320).map(|i| if TAPS[(31 * 12 + 1 - i) % 31] < 0.0 { i16::MIN } else { i16::MAX }).collect();
+        let (mut up, mut up_ref, mut wide, mut wide_ref) = (Upsampler::new(), reference::Up::new(), [0i16; 320], [0i16; 320]);
+        let (mut down, mut down_ref, mut narrow, mut narrow_ref) = (Downsampler::new(), reference::Down::new(), [0i16; 160], [0i16; 160]);
+        for _ in 0..3 {
+            up.process(worst_up[..].try_into().unwrap(), &mut wide);
+            up_ref.process(worst_up[..].try_into().unwrap(), &mut wide_ref);
+            down.process(worst_down[..].try_into().unwrap(), &mut narrow);
+            down_ref.process(worst_down[..].try_into().unwrap(), &mut narrow_ref);
         }
+        // At full scale each of up to 17 rounded taps can be off by half a step of 2^-15 (at most 8.5 steps of output),
+        // plus the final rounding; ordinary audio stays within MAX_DIFF.
+        const FULL_SCALE_DIFF: i32 = 9;
+        assert!(max_diff(&wide, &wide_ref) <= FULL_SCALE_DIFF, "{}", max_diff(&wide, &wide_ref));
+        assert!(max_diff(&narrow, &narrow_ref) <= FULL_SCALE_DIFF, "{}", max_diff(&narrow, &narrow_ref));
     }
 
     #[test]
