@@ -16,6 +16,7 @@ Each folder holds one kind of doc; put a new one where it fits.
 - [BENCHMARK.md](performance/BENCHMARK.md) — the method and every measured run (add new results here)
 - [LOADTEST.md](performance/LOADTEST.md) — load-testing without Asterisk, a trunk or providers (`loadgen`)
 - [GO_VS_RUST.md](performance/GO_VS_RUST.md) — Go vs Rust: resource use, scalability, readiness
+- [NETWORK.md](performance/NETWORK.md) — what a call moves on each leg, the Dec 28 link limit, sizing for 10,000 calls
 - [OPTIMIZATION_RND.md](performance/OPTIMIZATION_RND.md) — research: ways to much less CPU per call (nothing built yet)
 
 ## reports/ — one per real campaign

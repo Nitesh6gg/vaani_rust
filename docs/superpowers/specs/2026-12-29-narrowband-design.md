@@ -20,7 +20,7 @@ carry nothing the caller hears or says.
 
 At 10,000 calls that is ~1.8 Gbit/s of upload to Sarvam (with the speech gate; ~3.7 without) plus ~1.5 Gbit/s of TTS
 download while agents speak, and ~2.8 Gbit/s each way between the engines and Asterisk. The
-ladder showed it: .131's ~1 Gbit path to .88 carries ~1,000–1,500 calls (BENCHMARK.md, Dec 28).
+ladder showed it: .131's ~1 Gbit path to .88 carries ~1,000–1,500 calls (`docs/performance/NETWORK.md`).
 
 Others carry the phone call's real size: Twilio Media Streams send AI apps 8 kHz μ-law, and Sarvam documents 8 kHz STT
 input and 8 kHz μ-law TTS output as its telephony settings.
