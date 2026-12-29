@@ -71,7 +71,7 @@ async fn a_dialed_call_that_is_not_answered_reports_its_status_exactly_once() {
 async fn an_answered_outbound_call_runs_the_agent_on_the_dialers_run() {
     use crate::ari::outbound::Outcome;
     use crate::dograh::campaign::{Campaign, QueuedRun};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ai::crypto_provider().install_default();
     let (tts_url, _tts) = mock_tts(10).await;
     let (stt_url, _stt_tx, _stt_audio, _) = mock_stt().await;
     let (llm_url, llm_reqs) = mock_llm(|_| sse("Namaste Asha.")).await;
@@ -179,7 +179,7 @@ async fn an_answered_outbound_call_runs_the_agent_on_the_dialers_run() {
 async fn a_dead_air_outbound_call_reports_its_end_reason() {
     use crate::ari::outbound::Outcome;
     use crate::dograh::campaign::{Campaign, QueuedRun};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ai::crypto_provider().install_default();
     let (tts_url, _tts) = mock_tts(10).await;
     let (stt_url, _stt_tx, _stt_audio, _) = mock_stt().await;
     let (llm_url, _llm_reqs) = mock_llm(|_| sse("Namaste.")).await;

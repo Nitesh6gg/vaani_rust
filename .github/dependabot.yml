@@ -1,8 +1,12 @@
 version: 2
 updates:
+  # Update PRs go to neon, where the work is, until neon is merged into main; then drop target-branch.
+  # Dependabot reads this file from the default branch (main) only.
   - package-ecosystem: cargo
     directory: /
+    target-branch: neon
     schedule: { interval: weekly }
   - package-ecosystem: github-actions
     directory: /
+    target-branch: neon
     schedule: { interval: weekly }

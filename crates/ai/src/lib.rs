@@ -13,6 +13,14 @@ pub mod tts;
 /// for us, as they do for the Go engine's `Go-http-client/1.1`. reqwest sends none by default.
 pub const USER_AGENT: &str = "Rust-http-client/1.1";
 
+/// The rustls crypto provider every TLS setup here uses: ring. rustls 0.23.48 deprecated it for having no post-quantum
+/// key exchange (its aws-lc-rs provider has one); kept on purpose, since switching providers is its own change (a C
+/// library build, and TLS to Sarvam, the LLM and Bifrost tested again). The one place that names it.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Percent-encodes a query value (RFC 3986 unreserved characters pass through).
 pub fn urlenc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -47,7 +55,7 @@ fn tls_connector() -> Option<tokio_tungstenite::Connector> {
         }
         tracing::debug!(event = "tls.roots", added, ignored, "CA certificates loaded for provider WebSockets");
         // The provider named here, not the process default: `builder()` panics when none is installed.
-        let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crypto_provider()))
             .with_safe_default_protocol_versions()
             .inspect_err(|e| tracing::warn!(event = "tls.config_failed", error = %e, "could not build the TLS setup"))
             .ok()?
@@ -171,7 +179,7 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBljCCATugAwIBAgIUQwo2D1VM/K0v4+noyDsmwE5Q1eMwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwMzE1MTIzNVoYDzIxMjYxMTA5\nMTUxMjM1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQSjsqX26gtpO5KStQVkjwxiK5q6LIyt/VXo5BcxamTyNCURCVTZjda\nkHT//9F/9tcuaKXRCkcL3D4n5xmUQpIEo2kwZzAdBgNVHQ4EFgQUTdxyzUjzMo3L\ntV6odks1elcrCdEwHwYDVR0jBBgwFoAUTdxyzUjzMo3LtV6odks1elcrCdEwDwYD\nVR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID\nSQAwRgIhAJKewRRAM1rW1DvFWgkR2tU1m/hERXQnKJJq5trs1VuKAiEA1jJh+jdu\npF8LZ444sKIOO9shvR2NJYTcfKfQntvlJds=\n-----END CERTIFICATE-----";
         const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9sFB9ENXGiPxzI1n\nfzgF4HPyrodEKE+CKhs7L/hUEDmhRANCAAQSjsqX26gtpO5KStQVkjwxiK5q6LIy\nt/VXo5BcxamTyNCURCVTZjdakHT//9F/9tcuaKXRCkcL3D4n5xmUQpIE\n-----END PRIVATE KEY-----";
-        let cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        let cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(crate::crypto_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()

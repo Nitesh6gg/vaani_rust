@@ -414,7 +414,7 @@ impl AgentEnv {
 
 pub(super) async fn agent_env(schema: &str, tts_frames: usize, wf_config: &str) -> Option<AgentEnv> {
     logs::install();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ai::crypto_provider().install_default();
     let (tts_url, tts) = mock_tts(tts_frames).await;
     let (stt_url, stt, _, _) = mock_stt().await;
     let (llm_url, llm_reqs) = mock_llm(|_| sse("Namaste.")).await;

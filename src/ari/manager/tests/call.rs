@@ -4,7 +4,7 @@ use super::*;
 
 #[tokio::test]
 async fn a_narrowband_call_asks_for_slin_and_carries_8khz_both_ways() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ai::crypto_provider().install_default();
     let (tts_url, _tts) = mock_tts(10).await;
     let (stt_url, _stt_tx, stt_audio, _) = mock_stt().await;
     let (llm_url, _) = mock_llm(|_| sse("Namaste, how can I help?")).await;
@@ -69,7 +69,7 @@ async fn a_narrowband_call_asks_for_slin_and_carries_8khz_both_ways() {
 
 #[tokio::test]
 async fn a_call_from_stasis_start_to_agent_audio_to_teardown() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ai::crypto_provider().install_default();
 
     let (tts_url, _tts) = mock_tts(10).await;
     let (stt_url, _stt_tx, stt_audio, _) = mock_stt().await;

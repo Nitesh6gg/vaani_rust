@@ -61,7 +61,7 @@ fn main() -> Result<()> {
 async fn run(alt_timer: bool) -> Result<()> {
     // reqwest and tokio-tungstenite both use rustls; pick the provider explicitly, before anything (the OTLP
     // exporter's HTTP client, built by `init_logging`) builds a TLS config.
-    rustls::crypto::ring::default_provider().install_default().map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
+    crate::ai::crypto_provider().install_default().map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
     let telemetry = init_logging();
     if alt_timer && !runtime::alt_timer_available() {
         tracing::warn!(

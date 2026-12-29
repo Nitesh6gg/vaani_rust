@@ -4,7 +4,7 @@ use super::*;
 
 /// `guard_mgr` with a workflow in the database and a mock STT, so an inbound caller can get ready (and be answered).
 async fn ready_mgr(schema: &str, tweak: impl FnOnce(&mut Config)) -> Option<(Arc<Manager>, Arc<Mutex<Vec<String>>>)> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ai::crypto_provider().install_default();
     let (stt_url, _stt_audio) = mock_stt_multi().await;
     let (llm_url, _) = mock_llm(|_| sse("hi")).await;
     let (ari_url, log, _ext) = mock_ari().await;
