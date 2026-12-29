@@ -128,7 +128,7 @@ async fn an_answered_outbound_call_runs_the_agent_on_the_dialers_run() {
     });
     let mut tone = 0;
     tokio::time::timeout(Duration::from_secs(8), async {
-        while let Ok(audiosocket::Inbound::Audio(f)) = audiosocket::read_frame(&mut rd).await {
+        while let Ok(audiosocket::Inbound::Audio(f)) = audiosocket::read_frame(&mut rd, false).await {
             tone += usize::from(f[..2] == TONE.to_le_bytes());
             if tone >= 10 {
                 break;
@@ -230,7 +230,7 @@ async fn a_dead_air_outbound_call_reports_its_end_reason() {
             }
         }
     });
-    tokio::spawn(async move { while audiosocket::read_frame(&mut rd).await.is_ok() {} });
+    tokio::spawn(async move { while audiosocket::read_frame(&mut rd, false).await.is_ok() {} });
     wait_for("the agent's hangup", || logged(&log, &format!("DELETE /ari/channels/{id}"))).await;
     mgr.on_event(Event::StasisEnd { channel: channel(&id) });
     let out = tokio::time::timeout(Duration::from_secs(5), done.recv()).await.unwrap().unwrap();

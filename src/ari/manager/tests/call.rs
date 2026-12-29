@@ -66,7 +66,7 @@ async fn a_call_from_stasis_start_to_agent_audio_to_teardown() {
     // 4. The agent speaks: tone frames arrive on the AudioSocket.
     let mut tone = 0;
     tokio::time::timeout(Duration::from_secs(8), async {
-        while let Ok(audiosocket::Inbound::Audio(f)) = audiosocket::read_frame(&mut rd).await {
+        while let Ok(audiosocket::Inbound::Audio(f)) = audiosocket::read_frame(&mut rd, false).await {
             if f[..2] == TONE.to_le_bytes() {
                 tone += 1;
             }

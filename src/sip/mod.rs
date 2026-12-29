@@ -7,7 +7,7 @@ mod arrival;
 mod bench;
 mod call;
 pub mod dial;
-pub mod g711;
+pub use crate::media::g711;
 pub mod invite;
 pub mod media;
 pub mod peers;

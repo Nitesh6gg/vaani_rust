@@ -1,5 +1,11 @@
-//! G.711 (µ-law, A-law) and the 8 ↔ 16 kHz resampling between the peers' 8 kHz RTP and the engine's
-//! slin16 frames.
+//! G.711 (µ-law, A-law) and the 8 ↔ 16 kHz resampling between 8 kHz network audio (SIP peers' RTP, AudioSocket `slin`,
+//! Sarvam's telephony TTS) and the engine's slin16 frames.
+
+use crate::{FRAME_SIZE, Frame};
+
+/// 20 ms of 8 kHz s16le mono: a narrowband network frame.
+pub const NARROW_SIZE: usize = 320;
+pub type NarrowFrame = [u8; NARROW_SIZE];
 
 const fn ulaw_to_linear(u: u8) -> i16 {
     let u = !u;
@@ -138,6 +144,20 @@ impl Upsampler {
         }
         self.hist.copy_from_slice(&ext[320..]);
     }
+
+    /// `process` on byte frames: 20 ms of 8 kHz s16le in, a 16 kHz `Frame` out.
+    pub fn frame(&mut self, n: &NarrowFrame) -> Frame {
+        let (mut input, mut wide) = ([0i16; 160], [0i16; 320]);
+        for (s, b) in input.iter_mut().zip(n.chunks_exact(2)) {
+            *s = i16::from_le_bytes([b[0], b[1]]);
+        }
+        self.process(&input, &mut wide);
+        let mut f = [0u8; FRAME_SIZE];
+        for (b, s) in f.chunks_exact_mut(2).zip(wide) {
+            b.copy_from_slice(&s.to_le_bytes());
+        }
+        f
+    }
 }
 
 /// 16 → 8 kHz: the half-band filter, then every other sample. Keeps its history across frames.
@@ -160,6 +180,20 @@ impl Downsampler {
             *o = clamp(fir(&ext, HIST + 2 * k + 1));
         }
         self.hist.copy_from_slice(&ext[320..]);
+    }
+
+    /// `process` on byte frames: a 16 kHz `Frame` in, 20 ms of 8 kHz s16le out.
+    pub fn frame(&mut self, f: &Frame) -> NarrowFrame {
+        let (mut input, mut narrow) = ([0i16; 320], [0i16; 160]);
+        for (s, b) in input.iter_mut().zip(f.chunks_exact(2)) {
+            *s = i16::from_le_bytes([b[0], b[1]]);
+        }
+        self.process(&input, &mut narrow);
+        let mut n = [0u8; NARROW_SIZE];
+        for (b, s) in n.chunks_exact_mut(2).zip(narrow) {
+            b.copy_from_slice(&s.to_le_bytes());
+        }
+        n
     }
 }
 
@@ -228,5 +262,32 @@ mod tests {
             if i % 160 == 0 { edge = edge.max(step(i)) } else { inside = inside.max(step(i)) }
         }
         assert!(edge < 2 * inside, "edge {edge} inside {inside}");
+    }
+
+    fn bytes(x: &[i16]) -> Vec<u8> {
+        x.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn a_tone_keeps_its_level_through_frame_down_and_up() {
+        let wide = bytes(&tone(1000.0, 16000.0, 16000, 8000.0));
+        let (mut down, mut up) = (Downsampler::new(), Upsampler::new());
+        let out: Vec<u8> = wide.chunks_exact(crate::FRAME_SIZE).flat_map(|f| up.frame(&down.frame(f.try_into().unwrap()))).collect();
+        let db = 20.0 * (crate::rms(&out[3200..]) / crate::rms(&wide[3200..])).log10();
+        assert!(db.abs() < 0.5, "{db} dB");
+    }
+
+    #[test]
+    fn frame_helpers_are_byte_frames() {
+        let mut down = Downsampler::new();
+        assert_eq!(down.frame(&crate::SILENCE), [0u8; NARROW_SIZE]);
+        assert_eq!(Upsampler::new().frame(&[0u8; NARROW_SIZE]), crate::SILENCE);
+        // Little-endian samples: a constant 1000 at 8 kHz comes back as about 1000 at 16 kHz once the filter has settled.
+        let narrow: NarrowFrame = bytes(&[1000i16; 160]).try_into().unwrap();
+        let mut up = Upsampler::new();
+        up.frame(&narrow);
+        let f = up.frame(&narrow);
+        let s = i16::from_le_bytes([f[320], f[321]]);
+        assert!((s - 1000).abs() < 20, "{s}");
     }
 }

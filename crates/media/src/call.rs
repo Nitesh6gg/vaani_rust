@@ -657,7 +657,7 @@ impl<R> SocketSource<R> {
                     continue;
                 }
             }
-            let Some((inbound, used)) = audiosocket::parse(rest) else { break };
+            let Some((inbound, used)) = audiosocket::parse(rest, false) else { break };
             at += used;
             match inbound {
                 audiosocket::Inbound::Audio(f) => {
@@ -668,6 +668,7 @@ impl<R> SocketSource<R> {
                     out(f);
                 }
                 audiosocket::Inbound::BadAudio(n) => self.malformed(n),
+                audiosocket::Inbound::Audio8(_) => {} // only parsed on a narrowband call
                 audiosocket::Inbound::Hangup => {
                     hangup = true;
                     break;
@@ -778,7 +779,7 @@ async fn read_loop(
                 }
                 continue;
             }
-            r = audiosocket::read_frame(&mut rd) => r,
+            r = audiosocket::read_frame(&mut rd, false) => r,
         };
         let frame = match res {
             Err(e) => {
@@ -800,6 +801,7 @@ async fn read_loop(
                     stats.inbound_dropped.fetch_add(1, Relaxed); // consumer behind: drop, never block the reader
                 }
             }
+            audiosocket::Inbound::Audio8(_) => {} // only parsed on a narrowband call
             audiosocket::Inbound::BadAudio(n) => {
                 stats.malformed.fetch_add(1, Relaxed);
                 metrics::AUDIOSOCKET_MALFORMED.fetch_add(1, Relaxed);

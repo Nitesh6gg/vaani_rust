@@ -1226,7 +1226,7 @@ async fn receive_media(mut inbound: mpsc::Receiver<Frame>, outbound: mpsc::Sende
         }
     });
     tokio::spawn(async move {
-        while let Ok(frame) = audiosocket::read_frame(&mut rd).await {
+        while let Ok(frame) = audiosocket::read_frame(&mut rd, false).await {
             if let audiosocket::Inbound::Audio(f) = frame
                 && outbound.send(f).await.is_err()
             {
