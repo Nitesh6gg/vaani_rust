@@ -1214,8 +1214,14 @@ async fn receive_media(mut inbound: mpsc::Receiver<Frame>, outbound: mpsc::Sende
     let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let far = tokio::net::TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
     let (ours, _) = lis.accept().await.unwrap();
-    let media =
-        crate::media::call::spawn("t".into(), ours, Duration::ZERO, CancellationToken::new(), crate::media::call::MediaMode::Receive);
+    let media = crate::media::call::spawn(
+        "t".into(),
+        ours,
+        Duration::ZERO,
+        CancellationToken::new(),
+        crate::media::call::MediaMode::Receive,
+        false,
+    );
     let (mut rd, mut wr) = far.into_split();
     tokio::spawn(async move {
         let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];

@@ -539,7 +539,7 @@ mod tests {
         let mut far = tokio::net::TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
         let (ours, _) = lis.accept().await.unwrap();
         let cancel = CancellationToken::new();
-        let io = spawn("r".into(), ours, Duration::ZERO, cancel.clone(), MediaMode::Receive);
+        let io = spawn("r".into(), ours, Duration::ZERO, cancel.clone(), MediaMode::Receive, false);
         let shards = Shards::new(1);
         let call = MediaCall { id: "r".into(), io, cancel: cancel.clone(), heard: Arc::default() };
         let (s, c) = (shards.clone(), cancel.clone());
