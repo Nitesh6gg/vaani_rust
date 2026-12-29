@@ -83,7 +83,7 @@ impl Schedule {
     /// No schedule, no slots or an unknown timezone allow every time.
     pub fn allows(&self, now: Timestamp) -> bool {
         let (true, Some(tz), false) = (self.enabled, &self.tz, self.slots.is_empty()) else { return true };
-        let local = now.to_zoned(tz.clone());
+        let local = now.to_zoned_datetime(tz.clone());
         let (day, hm) = (local.weekday().to_monday_zero_offset() as u32, format!("{:02}:{:02}", local.hour(), local.minute()));
         self.slots.iter().any(|s| s.day == day && s.start <= hm && hm < s.end)
     }

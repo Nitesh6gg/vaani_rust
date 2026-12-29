@@ -55,7 +55,7 @@ fn builtin(path: &str, default_tz: &str, now: Timestamp) -> Option<String> {
     };
     // An unknown zone isn't a built-in (Dograh logs it and falls through to vars).
     let tz = if zone.is_empty() { TimeZone::UTC } else { TimeZone::get(zone).ok()? };
-    let t = now.to_zoned(tz);
+    let t = now.to_zoned_datetime(tz);
     Some(if weekday { t.strftime("%A").to_string() } else { t.strftime("%Y-%m-%d %H:%M:%S %Z").to_string() })
 }
 
