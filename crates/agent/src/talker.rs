@@ -60,6 +60,9 @@ impl Verdict {
 pub struct Talker {
     frames: VecDeque<(Instant, f32)>,
     learned: VecDeque<f32>,
+    /// Where `level` sorts a span's frame levels: asked on every frame while background speech runs over a reply, so it
+    /// must not allocate (invariant 3).
+    scratch: [f32; RING],
 }
 
 impl Default for Talker {
@@ -70,7 +73,7 @@ impl Default for Talker {
 
 impl Talker {
     pub fn new() -> Self {
-        Self { frames: VecDeque::with_capacity(RING), learned: VecDeque::with_capacity(LEARNED) }
+        Self { frames: VecDeque::with_capacity(RING), learned: VecDeque::with_capacity(LEARNED), scratch: [0.0; RING] }
     }
 
     /// One caller frame (every frame, in every state): its level goes into the ring; frames over 4 s old leave it.
@@ -84,9 +87,13 @@ impl Talker {
     }
 
     /// The span's level: the 90th percentile of its frames' levels (None with fewer than 5 frames).
-    pub fn level(&self, from: Instant, to: Instant) -> Option<f32> {
-        let mut v: Vec<f32> = self.frames.iter().filter(|(t, _)| *t >= from && *t <= to).map(|(_, d)| *d).collect();
-        span_level(&mut v)
+    pub fn level(&mut self, from: Instant, to: Instant) -> Option<f32> {
+        let mut n = 0;
+        for (slot, (_, d)) in self.scratch.iter_mut().zip(self.frames.iter().filter(|(t, _)| *t >= from && *t <= to)) {
+            *slot = *d;
+            n += 1;
+        }
+        span_level(&mut self.scratch[..n])
     }
 
     /// A caller turn's level, from a turn spoken while the agent was silent; the last 20 are kept.
@@ -380,6 +387,17 @@ mod tests {
     fn simulate_without_a_learned_turn_has_no_rows() {
         let pcm = audio(-28.0, 1_000);
         assert!(simulate(&pcm, &[span(0, 1_000, "tv", true)], &[12.0], &[50.0], &[0.0]).is_empty());
+    }
+
+    #[test]
+    fn a_level_allocates_nothing() {
+        // Asked on every frame while background speech runs over a reply (`speaking.rs`): invariant 3.
+        let (mut t, t0) = (Talker::new(), Instant::now());
+        feed(&mut t, t0, 0, RING as u32, -20.0);
+        let before = crate::alloc_count::allocations();
+        let l = t.level(t0, t0 + Duration::from_secs(10));
+        assert_eq!(crate::alloc_count::allocations(), before, "level() allocated");
+        assert!(l.is_some_and(|l| (l - -20.0).abs() < 0.5), "{l:?}");
     }
 
     #[test]

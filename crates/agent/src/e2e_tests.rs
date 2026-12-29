@@ -1490,8 +1490,8 @@ async fn a_tv_line_over_the_end_of_a_reply_is_not_answered_when_its_transcript_c
     // Sarvam's transcript lands ~0.7 s after the speech: a TV line that starts in the reply's last second arrives while
     // the agent is already listening. It began over the agent, so it is judged like one.
     let mut r = learned_rig(super::talker::GateMode::On).await; // ~0.5 s into a 3 s reply
-    tokio::time::sleep(Duration::from_millis(1900)).await;
-    speak_utterance(&r, 1500, 15).await; // starts ~0.6 s before the reply ends
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    speak_utterance(&r, 1500, 15).await; // starts ~1.2 s before the reply ends: clear of its last half second
     assert!(wait_for_pause(&mut r, Duration::from_millis(150), Duration::from_secs(3)).await, "the reply has ended");
     let asked = r.llm_reqs.lock().unwrap().len();
     r.stt_tx.send(r#"{"type":"data","data":{"transcript":"अगले दिन सुबह तक"}}"#.into()).unwrap();
@@ -1500,6 +1500,30 @@ async fn a_tv_line_over_the_end_of_a_reply_is_not_answered_when_its_transcript_c
     r.cancel.cancel();
     let (s, _) = r.done.await.unwrap();
     assert!(s.talker_ref_db.is_some_and(|d| d > -15.0), "nor learned as the caller's level: {:?}", s.talker_ref_db);
+}
+
+#[tokio::test]
+async fn a_soft_answer_begun_in_the_replys_last_moment_is_answered() {
+    // The caller starts answering as the agent says its last words, softly (phone held further away): the speech began
+    // over the agent, but within its last half second, and its transcript lands once the reply has ended. An answer, not
+    // a TV: dropping it left the agent silent while the caller waited to be answered (PR #3 review).
+    let before = talker_count("tail", "block");
+    let mut r = learned_rig(super::talker::GateMode::On).await; // 5 of the reply's 150 frames read
+    // Read up to ~0.3 s before the reply's end (the agent may be up to 5 frames ahead of what is read).
+    assert_eq!(collect_tone(&mut r, 150 - 5 - 15, Duration::from_secs(5)).await, 130);
+    speak_utterance(&r, 1500, 15).await; // 16 dB below the caller: the level a TV would have
+    assert!(wait_for_pause(&mut r, Duration::from_millis(150), Duration::from_secs(3)).await, "the reply has ended");
+    let asked = r.llm_reqs.lock().unwrap().len();
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"हाँ सोमवार ठीक है"}}"#.into()).unwrap();
+    let t = std::time::Instant::now();
+    while r.llm_reqs.lock().unwrap().len() == asked {
+        assert!(t.elapsed() < Duration::from_secs(2), "the answer was dropped");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(talker_count("tail", "block") > before, "counted apart: vaani_talker_gate_total{{at=\"tail\",verdict=\"block\"}}");
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert!(s.talker_ref_db.is_some_and(|d| d > -15.0), "begun over the agent: never learned as the caller's level: {:?}", s.talker_ref_db);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

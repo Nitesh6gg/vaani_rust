@@ -92,7 +92,7 @@ impl Agent {
 
     /// The level of the utterance a transcript belongs to: from 300 ms before the STT heard speech start (its signal
     /// comes late) to its speech end, or the last second when the STT sent no start.
-    pub(super) fn utterance_level(&self, speech_end: Option<Instant>) -> Option<f32> {
+    pub(super) fn utterance_level(&mut self, speech_end: Option<Instant>) -> Option<f32> {
         let now = Instant::now();
         let from = match self.utterance_start() {
             Some(s) => s.checked_sub(UTTERANCE_LEAD).unwrap_or(s),
@@ -140,12 +140,25 @@ impl Agent {
         // ~0.7 s after the speech, often once the reply has ended): it may be someone else, so it never teaches the
         // caller's level, and the talker gate judges it as speech over the agent.
         let began_over_agent = self.utterance_start().is_some_and(|s| s < self.agent_quiet_since);
-        let over_agent = self.paused || matches!(self.state, State::Speaking | State::Thinking) || began_over_agent;
+        let still_over_agent = self.paused || matches!(self.state, State::Speaking | State::Thinking);
+        let over_agent = still_over_agent || began_over_agent;
+        // Begun in the reply's last half second and arriving once it has ended: most likely the caller answering its last
+        // words. The gate doesn't drop it (a lost answer leaves the caller waiting in silence; a TV line answered is the
+        // milder mistake), but it still never teaches the caller's level, and it is counted apart (`at="tail"`).
+        let tail =
+            !still_over_agent && began_over_agent && self.utterance_start().is_some_and(|s| s + TAIL_OVERLAP >= self.agent_quiet_since);
         let level = self.cfg.talker_gate.and_then(|_| self.utterance_level(speech_end));
-        let talker = self.talker_verdict(if over_agent { "transcript" } else { "listening" }, level);
+        let at = if tail {
+            "tail"
+        } else if over_agent {
+            "transcript"
+        } else {
+            "listening"
+        };
+        let talker = self.talker_verdict(at, level);
         tracing::info!(call_id = %self.id, event = "stt.transcript", request_id = %request_id, text = %text,
             talker_level_db = level, talker_ref_db = self.talker.reference(), talker_gate = talker.map(|v| v.label()),
-            "transcript received");
+            talker_at = at, "transcript received");
         let ignore = |a: &Self, why: &str| {
             tracing::info!(call_id = %a.id, event = "stt.transcript.ignored", why, text = %text, "transcript ignored");
         };
@@ -156,6 +169,7 @@ impl Agent {
             return ignore(self, "hung_up");
         }
         if over_agent
+            && !tail
             && matches!(talker, Some(crate::talker::Verdict::Block { .. }))
             && self.cfg.talker_gate.is_some_and(|g| g.mode == crate::talker::GateMode::On)
         {

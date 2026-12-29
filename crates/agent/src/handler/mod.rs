@@ -85,6 +85,9 @@ const AUDIBLE_RMS: f64 = 3.3;
 const MAX_UTTERANCE_AGE: Duration = Duration::from_secs(60);
 /// Sarvam signals speech start a little after it begins: an utterance's level is measured from this much earlier.
 const UTTERANCE_LEAD: Duration = Duration::from_millis(300);
+/// A transcript whose speech began at most this long before the reply ended, and that arrives after it, is taken as an
+/// answer to the reply's last words: the talker gate doesn't drop it. By the STT's speech start, which comes ~0.3 s late.
+const TAIL_OVERLAP: Duration = Duration::from_millis(500);
 /// A barge-in's level is measured from this long before its speech run began (the VAD's votes lag the voice).
 const PAUSE_LEAD: Duration = Duration::from_millis(200);
 /// The talker gate judges a speech run over the agent on its most recent this-long.

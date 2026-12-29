@@ -268,10 +268,11 @@ pub static SHARD_SLOW_TICK_PART_US: [AtomicU64; 4] = [const { AtomicU64::new(0) 
 pub static SHARD_SLOW_STEPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `vaani_talker_gate_total{at, verdict}`: the talker gate's verdicts — at a barge-in pause, at a transcript said over
-/// the agent, at a transcript said while it listened — as no_ref, pass or block (`BARGE_IN_TALKER_GATE`).
-const TALKER_AT: [&str; 3] = ["pause", "transcript", "listening"];
+/// the agent, at one begun in the reply's last half second and arriving after it (`tail`: never dropped), at a transcript
+/// said while it listened — as no_ref, pass or block (`BARGE_IN_TALKER_GATE`).
+const TALKER_AT: [&str; 4] = ["pause", "transcript", "tail", "listening"];
 const TALKER_VERDICT: [&str; 3] = ["no_ref", "pass", "block"];
-static TALKER_GATE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static TALKER_GATE: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 pub fn talker_gate(at: &str, verdict: &str) {
     if let (Some(a), Some(v)) = (TALKER_AT.iter().position(|s| *s == at), TALKER_VERDICT.iter().position(|s| *s == verdict)) {

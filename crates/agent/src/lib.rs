@@ -18,6 +18,8 @@ pub mod vad;
 pub mod workflow;
 
 #[cfg(test)]
+pub(crate) mod alloc_count;
+#[cfg(test)]
 mod e2e_tests;
 #[cfg(test)]
 pub mod vadcal;
