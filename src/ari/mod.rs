@@ -250,8 +250,8 @@ impl Ari {
     /// An externalMedia channel over AudioSocket: Asterisk connects to
     /// `external_host` (we listen) and echoes `uuid` as the first frame. The
     /// `data` field is what chan_audiosocket rejects the request without
-    /// ("400 Bad Request: data can not be empty").
-    pub async fn external_media_audiosocket(&self, channel_id: &str, external_host: &str, uuid: &str) -> Result<()> {
+    /// ("400 Bad Request: data can not be empty"). `narrow` (`NARROWBAND=asterisk`) asks for 8 kHz `slin`, else `slin16`.
+    pub async fn external_media_audiosocket(&self, channel_id: &str, external_host: &str, uuid: &str, narrow: bool) -> Result<()> {
         let body = json!({
             "channelId": channel_id,
             "app": self.app,
@@ -259,7 +259,7 @@ impl Ari {
             "encapsulation": "audiosocket",
             "transport": "tcp",
             "connection_type": "client",
-            "format": "slin16",
+            "format": if narrow { "slin" } else { "slin16" },
             "direction": "both",
             "data": uuid,
         });

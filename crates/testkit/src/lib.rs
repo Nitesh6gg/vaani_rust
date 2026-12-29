@@ -28,15 +28,23 @@ pub fn tone_b64(frames: usize) -> String {
     STANDARD.encode(pcm)
 }
 
+/// `frames` 20 ms frames of the tone at 8 kHz μ-law (160 bytes each), base64.
+pub fn tone_mulaw_b64(frames: usize) -> String {
+    STANDARD.encode(vec![crate::media::g711::ulaw_encode(TONE); frames * 160])
+}
+
 #[derive(Default)]
 pub struct TtsLog {
     pub texts: Mutex<Vec<String>>,
     pub connections: AtomicUsize,
     pub closed: AtomicUsize,
+    /// The last connection's `config` message.
+    pub config: Mutex<Option<serde_json::Value>>,
 }
 
 /// Mock Sarvam TTS: every `text`+`flush` is answered with `frames` frames of
-/// tone, then a `final` event.
+/// tone, then a `final` event. A connection whose config asks `mulaw` at 8000
+/// (`NARROWBAND=tts`) gets the tone as 8 kHz μ-law, as Sarvam sends it.
 pub async fn mock_tts(frames: usize) -> (String, Arc<TtsLog>) {
     let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", lis.local_addr().unwrap());
@@ -49,15 +57,20 @@ pub async fn mock_tts(frames: usize) -> (String, Arc<TtsLog>) {
             tokio::spawn(async move {
                 let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
                 l.connections.fetch_add(1, SeqCst);
-                let mut pending = String::new();
+                let (mut pending, mut mulaw) = (String::new(), false);
                 while let Some(Ok(m)) = ws.next().await {
                     let Ws::Text(t) = m else { continue };
                     let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
                     match v["type"].as_str() {
+                        Some("config") => {
+                            mulaw = v["data"]["output_audio_codec"] == "mulaw" && v["data"]["speech_sample_rate"] == "8000";
+                            *l.config.lock().unwrap() = Some(v);
+                        }
                         Some("text") => pending = v["data"]["text"].as_str().unwrap().to_string(),
                         Some("flush") => {
                             l.texts.lock().unwrap().push(std::mem::take(&mut pending));
-                            let audio = format!(r#"{{"type":"audio","data":{{"audio":"{}"}}}}"#, tone_b64(frames));
+                            let b64 = if mulaw { tone_mulaw_b64(frames) } else { tone_b64(frames) };
+                            let audio = format!(r#"{{"type":"audio","data":{{"audio":"{b64}"}}}}"#);
                             let _ = ws.send(Ws::text(audio)).await;
                             let _ = ws.send(Ws::text(r#"{"type":"event","data":{"event_type":"final"}}"#)).await;
                         }

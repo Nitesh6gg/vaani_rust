@@ -16,6 +16,7 @@
 //! is always delivered before its Done.
 
 use super::{WsStream, request_id_in, urlenc, ws_connect};
+use crate::media::g711::{Upsampler, ulaw_decode};
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -40,6 +41,9 @@ pub struct TtsConfig {
     pub model: String,
     pub voice: String,
     pub language: String,
+    /// `NARROWBAND=tts`: ask for 8 kHz μ-law (Sarvam's telephony setting, a quarter of the bytes) and upsample it to
+    /// 16 kHz here, so the agent gets the same PCM as from `linear16` at 16 kHz.
+    pub narrowband: bool,
 }
 
 #[derive(Debug)]
@@ -152,9 +156,9 @@ impl TtsClient {
         let mut speech = serde_json::json!({
             "target_language_code": cfg.language,
             "speaker": cfg.voice,
-            "speech_sample_rate": "16000",
+            "speech_sample_rate": if cfg.narrowband { "8000" } else { "16000" },
             "enable_preprocessing": false,
-            "output_audio_codec": "linear16",
+            "output_audio_codec": if cfg.narrowband { "mulaw" } else { "linear16" },
             "pace": 1.0,
             "model": cfg.model,
         });
@@ -164,7 +168,8 @@ impl TtsClient {
         }
         let _ = out_tx.send(serde_json::json!({"type": "config", "data": speech}).to_string());
 
-        tokio::spawn(run(call_id.to_string(), cfg.model.clone(), ws, out_rx, book.clone(), ev_tx.clone(), cancel.clone()));
+        let narrow = cfg.narrowband.then(Narrow::new);
+        tokio::spawn(run(call_id.to_string(), cfg.model.clone(), ws, out_rx, book.clone(), ev_tx.clone(), cancel.clone(), narrow));
         Ok((Self { book, out: out_tx, events: ev_tx, cancel }, ev_rx))
     }
 
@@ -254,6 +259,47 @@ struct InboundData {
     request_id: String,
 }
 
+/// A narrowband connection's audio (`TtsConfig::narrowband`): 8 kHz μ-law in chunks of any length, out as 16 kHz s16le in
+/// whole 20 ms blocks. One per connection: a barge-in closes the connection, and the carry and filter history go with it.
+struct Narrow {
+    up: Upsampler,
+    carry: [i16; 160],
+    carried: usize,
+}
+
+impl Narrow {
+    fn new() -> Self {
+        Self { up: Upsampler::new(), carry: [0; 160], carried: 0 }
+    }
+
+    /// Decodes `mulaw` and appends every whole 160-sample block, upsampled (640 bytes), to `out`; the rest waits in `carry`.
+    fn push(&mut self, mulaw: &[u8], out: &mut Vec<u8>) {
+        for &b in mulaw {
+            self.carry[self.carried] = ulaw_decode(b);
+            self.carried += 1;
+            if self.carried == 160 {
+                self.block(out);
+            }
+        }
+    }
+
+    /// The carried tail, padded with silence to a block (at most 20 ms), at the end of a request.
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        if self.carried > 0 {
+            self.carry[self.carried..].fill(0);
+            self.block(out);
+        }
+    }
+
+    fn block(&mut self, out: &mut Vec<u8>) {
+        let mut wide = [0i16; 320];
+        self.up.process(&self.carry, &mut wide);
+        out.extend(wide.iter().flat_map(|s| s.to_le_bytes()));
+        self.carried = 0;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run(
     call_id: String,
     model: String,
@@ -262,6 +308,7 @@ async fn run(
     book: Arc<Mutex<Book>>,
     events: mpsc::UnboundedSender<TtsEvent>,
     cancel: CancellationToken,
+    mut narrow: Option<Narrow>,
 ) {
     let (mut sink, mut rd) = ws.split();
     let mut ping = tokio::time::interval(KEEPALIVE);
@@ -284,7 +331,7 @@ async fn run(
                         session_logged = true;
                         tracing::info!(call_id = %call_id, event = "tts.session", request_id = %id, "tts provider request id");
                     }
-                    handle(&call_id, &model, t.as_str(), &book, &events)
+                    handle(&call_id, &model, t.as_str(), &book, &events, narrow.as_mut())
                 }
                 Some(Ok(Ws::Close(f))) => {
                     if let Some(f) = f { close = format!("{} {}", u16::from(f.code), f.reason); }
@@ -309,8 +356,26 @@ async fn run(
 /// This client's provider, for the latency metrics' labels.
 pub const PROVIDER: &str = "sarvam";
 
-fn handle(call_id: &str, model: &str, text: &str, book: &Mutex<Book>, events: &mpsc::UnboundedSender<TtsEvent>) {
+/// One provider message. `narrow`: the connection's 8 kHz μ-law decoder, whose carried tail is emitted, still attributed to
+/// the request it belongs to, before a `final` or `error` pops that request.
+fn handle(
+    call_id: &str,
+    model: &str,
+    text: &str,
+    book: &Mutex<Book>,
+    events: &mpsc::UnboundedSender<TtsEvent>,
+    narrow: Option<&mut Narrow>,
+) {
     let Ok(m) = serde_json::from_str::<Inbound>(text) else { return };
+    let ends_request = matches!((m.kind.as_str(), m.data.event_type.as_str()), ("error", _) | ("event", "final"));
+    let mut narrow = narrow;
+    if ends_request && let Some(n) = narrow.as_deref_mut() {
+        let mut tail = Vec::new();
+        n.flush(&mut tail);
+        if !tail.is_empty() {
+            emit_audio(call_id, model, tail, book, events);
+        }
+    }
     match (m.kind.as_str(), m.data.event_type.as_str()) {
         ("error", _) => {
             // Sarvam sends error INSTEAD of final: popping resolves the slot
@@ -328,27 +393,42 @@ fn handle(call_id: &str, model: &str, text: &str, book: &Mutex<Book>, events: &m
             }
         }
         ("audio", _) if !m.data.audio.is_empty() => {
-            let Ok(pcm) = STANDARD.decode(m.data.audio) else { return };
-            let (p, took) = {
-                let mut b = book.lock().unwrap();
-                (b.attribute(), b.first_audio())
+            let Ok(raw) = STANDARD.decode(m.data.audio) else { return };
+            let pcm = match narrow {
+                Some(n) => {
+                    let mut pcm = Vec::with_capacity((raw.len() / 160 + 1) * 640);
+                    n.push(&raw, &mut pcm);
+                    pcm
+                }
+                None => raw,
             };
-            if let Some(d) = took {
-                crate::metrics::tts_synthesis(PROVIDER, model, d);
-                tracing::debug!(
-                    call_id,
-                    event = "tts.synthesis",
-                    provider = PROVIDER,
-                    model,
-                    latency_ms = d.as_millis() as u64,
-                    "tts first audio for a text"
-                );
+            if !pcm.is_empty() {
+                emit_audio(call_id, model, pcm, book, events);
             }
-            let (generation, req, text) = p.map(|p| (p.generation, p.req, p.text)).unwrap_or_default();
-            let _ = events.send(TtsEvent::Audio { pcm: Arc::new(pcm), generation, req, text, clip: false });
         }
         _ => {}
     }
+}
+
+/// Sends 16 kHz PCM as the current request's audio, timing the request's first audio.
+fn emit_audio(call_id: &str, model: &str, pcm: Vec<u8>, book: &Mutex<Book>, events: &mpsc::UnboundedSender<TtsEvent>) {
+    let (p, took) = {
+        let mut b = book.lock().unwrap();
+        (b.attribute(), b.first_audio())
+    };
+    if let Some(d) = took {
+        crate::metrics::tts_synthesis(PROVIDER, model, d);
+        tracing::debug!(
+            call_id,
+            event = "tts.synthesis",
+            provider = PROVIDER,
+            model,
+            latency_ms = d.as_millis() as u64,
+            "tts first audio for a text"
+        );
+    }
+    let (generation, req, text) = p.map(|p| (p.generation, p.req, p.text)).unwrap_or_default();
+    let _ = events.send(TtsEvent::Audio { pcm: Arc::new(pcm), generation, req, text, clip: false });
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -378,7 +458,14 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
         });
         let cancel = CancellationToken::new();
-        let cfg = TtsConfig { ws_url: url, api_key: "k".into(), model: "bulbul:v3".into(), voice: "v".into(), language: "hi-IN".into() };
+        let cfg = TtsConfig {
+            ws_url: url,
+            api_key: "k".into(),
+            model: "bulbul:v3".into(),
+            voice: "v".into(),
+            language: "hi-IN".into(),
+            narrowband: false,
+        };
         let (_tts, _events) = TtsClient::connect("cap-tts", cfg, &cancel).await.unwrap();
 
         assert_eq!(logs::wait_for("cap-tts", "tts.session").await["request_id"], "req-tts-1");
@@ -390,7 +477,7 @@ mod tests {
     }
 
     fn feed(book: &Mutex<Book>, tx: &mpsc::UnboundedSender<TtsEvent>, json: &str) {
-        handle("t", "bulbul:v3", json, book, tx);
+        handle("t", "bulbul:v3", json, book, tx, None);
     }
     fn speak(book: &Mutex<Book>, generation: u64, text: &str) {
         let mut b = book.lock().unwrap();
@@ -480,5 +567,127 @@ mod tests {
         feed(&book, &tx, r#"{"type":"event","data":{"event_type":"final"}}"#);
         assert!(rx.try_recv().is_err()); // LLM may still produce more text for generation 1
         assert_eq!(truncate("abcdef", 3), "abc…");
+    }
+
+    /// A 1 kHz tone at 8 kHz, amplitude 8000, sample `i`.
+    fn tone_sample(i: usize) -> i16 {
+        (8000.0 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 8000.0).sin()) as i16
+    }
+
+    fn samples(pcm: &[u8]) -> Vec<i16> {
+        pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
+    }
+
+    #[test]
+    fn narrow_turns_odd_mulaw_chunks_into_whole_16khz_blocks() {
+        use crate::media::g711::ulaw_encode;
+        let mulaw: Vec<u8> = (0..441).map(|i| ulaw_encode(tone_sample(i))).collect();
+        let (mut n, mut out) = (Narrow::new(), Vec::new());
+        for chunk in [&mulaw[..101], &mulaw[101..434], &mulaw[434..]] {
+            n.push(chunk, &mut out);
+        }
+        assert_eq!(out.len(), 2 * 640, "441 samples: 2 whole blocks, 121 carried");
+        n.flush(&mut out);
+        assert_eq!(out.len(), 3 * 640, "the carried tail padded to a block");
+        n.flush(&mut out);
+        assert_eq!(out.len(), 3 * 640, "nothing left to flush");
+        // No artefact at the chunk joins: past the filter's warm-up, no step between adjacent 16 kHz samples is bigger than a
+        // clean 1 kHz sine's largest step at 16 kHz (8000 * 2π * 1000 / 16000 ≈ 3142), with room for μ-law's error.
+        let s = samples(&out[..2 * 640]);
+        let biggest = s.windows(2).skip(32).map(|w| (w[1] as i32 - w[0] as i32).abs()).max().unwrap();
+        assert!(biggest < 3600, "a step of {biggest}");
+    }
+
+    #[test]
+    fn the_tail_is_flushed_with_its_own_request_on_final_and_on_error() {
+        use crate::media::g711::ulaw_encode;
+        let book = Mutex::new(Book::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        speak(&book, 1, "a");
+        speak(&book, 1, "b");
+        let mut n = Narrow::new();
+        let audio = |len: usize| {
+            let b: Vec<u8> = (0..len).map(|i| ulaw_encode(tone_sample(i))).collect();
+            format!(r#"{{"type":"audio","data":{{"audio":"{}"}}}}"#, STANDARD.encode(b))
+        };
+        handle("t", "bulbul:v3", &audio(200), &book, &tx, Some(&mut n));
+        handle("t", "bulbul:v3", r#"{"type":"event","data":{"event_type":"final"}}"#, &book, &tx, Some(&mut n));
+        handle("t", "bulbul:v3", &audio(50), &book, &tx, Some(&mut n));
+        handle("t", "bulbul:v3", r#"{"type":"error","data":{"message":"no"}}"#, &book, &tx, Some(&mut n));
+        let mut got = vec![];
+        while let Ok(TtsEvent::Audio { pcm, req, .. }) = rx.try_recv() {
+            got.push((pcm.len(), req));
+        }
+        assert_eq!(got, vec![(640, 1), (640, 1), (640, 2)], "a's block and tail, then b's tail before b is popped");
+        assert!(book.lock().unwrap().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn narrowband_tts_asks_for_8khz_mulaw_and_delivers_16khz() {
+        let (url, log) = crate::testkit::mock_tts(10).await;
+        let cancel = CancellationToken::new();
+        let cfg = TtsConfig {
+            ws_url: url,
+            api_key: "k".into(),
+            model: "bulbul:v3".into(),
+            voice: "v".into(),
+            language: "hi-IN".into(),
+            narrowband: true,
+        };
+        let (tts, mut events) = TtsClient::connect("t", cfg, &cancel).await.unwrap();
+        tts.speak("नमस्ते", 1).unwrap();
+        tts.end_generation(1);
+        let mut bytes = 0;
+        let mut tone = 0;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), events.recv()).await.unwrap().unwrap() {
+                TtsEvent::Audio { pcm, .. } => {
+                    bytes += pcm.len();
+                    tone += samples(&pcm).iter().filter(|s| (**s - crate::testkit::TONE).abs() < 50).count();
+                }
+                TtsEvent::Done(1) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(bytes, 10 * 640, "10 frames of 8 kHz come out as 10 frames of 16 kHz");
+        assert!(tone > 3000, "the tone survives, {tone} samples near it");
+        let config = log.config.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            (config["data"]["speech_sample_rate"].as_str(), config["data"]["output_audio_codec"].as_str()),
+            (Some("8000"), Some("mulaw"))
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn wideband_tts_config_is_unchanged() {
+        let (url, log) = crate::testkit::mock_tts(10).await;
+        let cancel = CancellationToken::new();
+        let cfg = TtsConfig {
+            ws_url: url,
+            api_key: "k".into(),
+            model: "bulbul:v3".into(),
+            voice: "v".into(),
+            language: "hi-IN".into(),
+            narrowband: false,
+        };
+        let (tts, mut events) = TtsClient::connect("t", cfg, &cancel).await.unwrap();
+        tts.speak("नमस्ते", 1).unwrap();
+        tts.end_generation(1);
+        let mut bytes = 0;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), events.recv()).await.unwrap().unwrap() {
+                TtsEvent::Audio { pcm, .. } => bytes += pcm.len(),
+                TtsEvent::Done(1) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(bytes, 10 * 640);
+        let config = log.config.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            (config["data"]["speech_sample_rate"].as_str(), config["data"]["output_audio_codec"].as_str()),
+            (Some("16000"), Some("linear16"))
+        );
+        cancel.cancel();
     }
 }

@@ -142,6 +142,9 @@ pub struct Config {
     /// SIP_DTMF=1: direct-SIP calls accept RFC 4733 telephone-event, and the caller's key presses are logged
     /// (`dtmf.key`). Default 0: the SDP answer and RTP handling as before.
     pub sip_dtmf: bool,
+    /// NARROWBAND: which network legs carry 8 kHz instead of 16 kHz (empty, the default: none). The engine stays 16 kHz
+    /// inside and resamples at the edge.
+    pub narrowband: Narrowband,
     /// BARGE_IN_TALKER_GATE: `None` (off, the default) or the talker gate, which judges speech over the agent and its
     /// transcript against this caller's own level (`agent::talker`).
     pub talker_gate: Option<TalkerGate>,
@@ -310,6 +313,7 @@ impl Config {
             ari_dtmf: parse_on(&get("ARI_DTMF", ARI_DTMF_DEFAULT)),
             sip_dtmf: parse_on(&get("SIP_DTMF", SIP_DTMF_DEFAULT)),
             record_caller_dir: get("RECORD_CALLER_DIR", ""),
+            narrowband: parse_narrowband(&get("NARROWBAND", ""))?,
             talker_gate: parse_talker_gate(
                 &get("BARGE_IN_TALKER_GATE", "off"),
                 get_num("BARGE_IN_TALKER_DB", 12.0)?,
@@ -463,6 +467,35 @@ fn parse_media_shards(v: &str, workers: Option<usize>, cpus: usize) -> Result<us
     }
 }
 
+/// NARROWBAND's legs (`docs/superpowers/specs/2026-12-29-narrowband-design.md`): `asterisk`, AudioSocket `slin` (8 kHz)
+/// instead of `slin16`; `tts`, Sarvam TTS at 8 kHz μ-law instead of 16 kHz linear16.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Narrowband {
+    pub asterisk: bool,
+    pub tts: bool,
+}
+
+impl std::fmt::Display for Narrowband {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let legs: Vec<&str> = [(self.asterisk, "asterisk"), (self.tts, "tts")].into_iter().filter(|l| l.0).map(|l| l.1).collect();
+        f.write_str(&legs.join(","))
+    }
+}
+
+/// NARROWBAND: empty or a comma list of `asterisk`, `tts`. `stt` (and `all`, which would include it) is Stage 2, not built.
+fn parse_narrowband(v: &str) -> Result<Narrowband> {
+    let mut n = Narrowband::default();
+    for leg in v.split(',').map(|l| l.trim().to_ascii_lowercase()).filter(|l| !l.is_empty()) {
+        match leg.as_str() {
+            "asterisk" => n.asterisk = true,
+            "tts" => n.tts = true,
+            "stt" | "all" => bail!("config: NARROWBAND={v:?}: the stt leg is Stage 2 and not built yet; use asterisk and/or tts"),
+            _ => bail!("config: NARROWBAND must list asterisk and/or tts, got {v:?}"),
+        }
+    }
+    Ok(n)
+}
+
 /// BARGE_IN_TALKER_GATE ("off", "shadow" or "on") with its offset and clamp (dB, dBFS).
 fn parse_talker_gate(mode: &str, offset_db: f32, floor_db: f32, ceiling_db: f32) -> Result<Option<TalkerGate>> {
     let mode = match mode.trim().to_ascii_lowercase().as_str() {
@@ -564,6 +597,7 @@ impl Config {
             rtp_measure: false,
             ari_dtmf: false,
             sip_dtmf: false,
+            narrowband: Narrowband::default(),
             talker_gate: None,
             record_caller_dir: String::new(),
         }
@@ -704,5 +738,19 @@ mod tests {
         (c.rtp_port_min, c.rtp_port_max) = (20000, 40000);
         c.sip_peer_invite_rate = 0;
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn narrowband_parses_the_stage_1_legs() {
+        assert_eq!(parse_narrowband("").unwrap(), Narrowband::default());
+        assert_eq!(parse_narrowband("asterisk").unwrap(), Narrowband { asterisk: true, tts: false });
+        assert_eq!(parse_narrowband(" tts , ASTERISK ").unwrap(), Narrowband { asterisk: true, tts: true });
+        assert_eq!(Narrowband { asterisk: true, tts: true }.to_string(), "asterisk,tts");
+        assert_eq!(Narrowband { asterisk: false, tts: true }.to_string(), "tts");
+        assert_eq!(Narrowband::default().to_string(), "");
+        for refused in ["stt", "all", "asterisk,stt"] {
+            assert!(parse_narrowband(refused).unwrap_err().to_string().contains("Stage 2"), "{refused}");
+        }
+        assert!(parse_narrowband("asterix").is_err());
     }
 }

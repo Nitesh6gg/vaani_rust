@@ -987,7 +987,7 @@ mod tests {
     }
 
     fn tts_cfg(ws_url: String) -> TtsConfig {
-        TtsConfig { ws_url, api_key: "k".into(), model: "bulbul:v3".into(), voice: "v".into(), language: "hi-IN".into() }
+        TtsConfig { ws_url, api_key: "k".into(), model: "bulbul:v3".into(), voice: "v".into(), language: "hi-IN".into(), narrowband: false }
     }
 
     /// One refused handshake is retried and the turn gets its TTS; two in a row are the turn's failure.

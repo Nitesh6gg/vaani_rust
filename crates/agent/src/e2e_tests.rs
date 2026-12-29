@@ -52,6 +52,8 @@ enum RigMedia {
     Run,
     Shards,
     Receive,
+    /// `Receive` with `NARROWBAND=asterisk,tts`: the far end speaks 8 kHz AudioSocket, and the TTS sends 8 kHz μ-law.
+    ReceiveNarrow,
 }
 
 /// `rig`, with the agent run through a media shard (`Shards::new(1)`) when `via_shards`.
@@ -102,8 +104,9 @@ async fn rig_full(
 
     let (in_tx, in_rx) = mpsc::channel(crate::media::call::INBOUND_QUEUE);
     let (out_tx, out_rx) = mpsc::channel(5);
-    let media = if via == RigMedia::Receive {
-        receive_media(in_rx, out_tx).await
+    let narrow = via == RigMedia::ReceiveNarrow;
+    let media = if via == RigMedia::Receive || narrow {
+        receive_media(in_rx, out_tx, narrow).await
     } else {
         MediaIo::new(Input::Queue(in_rx), Output::Queue(out_tx), CancellationToken::new(), Arc::new(MediaStats::default()), Duration::ZERO)
     };
@@ -114,7 +117,14 @@ async fn rig_full(
         call_id: "t".into(),
         workflow: Arc::new(wf),
         llm: LlmClient::new(&llm_url, "k", "m"),
-        tts: TtsConfig { ws_url: tts_url, api_key: "k".into(), model: "bulbul:v3".into(), voice: "v".into(), language: "hi-IN".into() },
+        tts: TtsConfig {
+            ws_url: tts_url,
+            api_key: "k".into(),
+            model: "bulbul:v3".into(),
+            voice: "v".into(),
+            language: "hi-IN".into(),
+            narrowband: narrow,
+        },
         // Fake hop verdict: loud samples are speech; tone (1000) is below.
         vad: Box::new(VoteDetector::new(Box::new(|h| h.iter().all(|s| s.abs() > 5000)))),
         barge_in_enabled: true,
@@ -150,8 +160,11 @@ async fn rig_full(
     Rig { inbound: in_tx, outbound: out_rx, stt_tx, stt_audio, stt_flushes, tts, llm_reqs, cancel, hangups, done }
 }
 
+/// The TTS mock's tone: exactly `TONE`, or within μ-law and resampling error of it on a narrowband rig. Read mid-frame: on a
+/// narrowband rig the resampling filters delay the audio by a few dozen samples, so a frame's first sample can still be the
+/// silence before the tone.
 fn is_tone(f: &Frame) -> bool {
-    f[..2] == TONE.to_le_bytes()
+    (i16::from_le_bytes([f[320], f[321]]) - TONE).abs() < 100
 }
 
 /// Drains outbound until `n` tone frames were seen (or `max` elapsed).
@@ -456,6 +469,7 @@ async fn bench_concurrent_agents() {
                 model: "bulbul:v3".into(),
                 voice: "v".into(),
                 language: "hi-IN".into(),
+                narrowband: false,
             },
             vad: Box::new(VoteDetector::earshot(Default::default(), 0.5)),
             barge_in_enabled: true,
@@ -1208,28 +1222,46 @@ async fn a_transcript_between_ticks_is_acted_on_in_shard_mode() {
 }
 
 /// A Receive-mode call's media over a real loopback AudioSocket connection, with the rig's `inbound` written to the far end
-/// as frames and the far end's audio frames read into `outbound`.
-async fn receive_media(mut inbound: mpsc::Receiver<Frame>, outbound: mpsc::Sender<Frame>) -> MediaIo {
+/// as frames and the far end's audio frames read into `outbound`. `narrow`: the far end speaks 8 kHz (kind 0x10, 320 bytes)
+/// as a `format: "slin"` Asterisk does, resampled to and from the rig's 16 kHz frames.
+async fn receive_media(mut inbound: mpsc::Receiver<Frame>, outbound: mpsc::Sender<Frame>, narrow: bool) -> MediaIo {
     use crate::media::audiosocket;
+    use crate::media::g711::{Downsampler, Upsampler};
     let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let far = tokio::net::TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
     let (ours, _) = lis.accept().await.unwrap();
-    let media =
-        crate::media::call::spawn("t".into(), ours, Duration::ZERO, CancellationToken::new(), crate::media::call::MediaMode::Receive);
+    let media = crate::media::call::spawn(
+        "t".into(),
+        ours,
+        Duration::ZERO,
+        CancellationToken::new(),
+        crate::media::call::MediaMode::Receive,
+        narrow,
+    );
     let (mut rd, mut wr) = far.into_split();
     tokio::spawn(async move {
         let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];
+        let mut down = Downsampler::new();
         while let Some(f) = inbound.recv().await {
-            if audiosocket::write_frame(&mut wr, &mut scratch, audiosocket::KIND_SLIN16, &f).await.is_err() {
+            let written = if narrow {
+                audiosocket::write_frame(&mut wr, &mut scratch, audiosocket::KIND_SLIN, &down.frame(&f)).await
+            } else {
+                audiosocket::write_frame(&mut wr, &mut scratch, audiosocket::KIND_SLIN16, &f).await
+            };
+            if written.is_err() {
                 return;
             }
         }
     });
     tokio::spawn(async move {
-        while let Ok(frame) = audiosocket::read_frame(&mut rd).await {
-            if let audiosocket::Inbound::Audio(f) = frame
-                && outbound.send(f).await.is_err()
-            {
+        let mut up = Upsampler::new();
+        while let Ok(frame) = audiosocket::read_frame(&mut rd, narrow).await {
+            let f = match frame {
+                audiosocket::Inbound::Audio(f) => f,
+                audiosocket::Inbound::Audio8(n) => up.frame(&n),
+                _ => continue,
+            };
+            if outbound.send(f).await.is_err() {
                 return;
             }
         }
@@ -1479,4 +1511,37 @@ async fn a_tv_line_over_the_end_of_a_reply_is_not_answered_when_its_transcript_c
     r.cancel.cancel();
     let (s, _) = r.done.await.unwrap();
     assert!(s.talker_ref_db.is_some_and(|d| d > -15.0), "nor learned as the caller's level: {:?}", s.talker_ref_db);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn narrowband_call_matches_a_wideband_one() {
+    // NARROWBAND=asterisk,tts: 8 kHz on the AudioSocket and from the TTS, the same call inside (spec §8).
+    let (wide, narrow) = tokio::join!(scripted_call(RigMedia::Receive), scripted_call(RigMedia::ReceiveNarrow));
+    assert_eq!(wide.end_reason, narrow.end_reason);
+    assert_eq!((wide.user_turns, wide.agent_replies, wide.barge_ins), (narrow.user_turns, narrow.agent_replies, narrow.barge_ins));
+    assert_eq!(wide.nodes_visited, narrow.nodes_visited);
+    let kinds = |s: &super::calllog::Summary| s.events.iter().map(|e| e.kind.clone()).collect::<Vec<_>>();
+    assert_eq!(kinds(&wide), kinds(&narrow), "the same events in the same order");
+    let offsets = |s: &super::calllog::Summary| {
+        let t0 = s.events.iter().map(super::calllog::event_sort_time).min().unwrap_or(0);
+        s.events.iter().map(|e| super::calllog::event_sort_time(e) - t0).collect::<Vec<_>>()
+    };
+    for (i, (a, b)) in offsets(&wide).iter().zip(offsets(&narrow)).enumerate() {
+        assert!((a - b).abs() <= 40, "event {i} ({}) at {a} ms wideband, {b} ms narrowband", wide.events[i].kind);
+    }
+    let wav = narrow.recording.into_wav();
+    assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16000, "the recording stays 16 kHz");
+}
+
+#[tokio::test]
+async fn a_narrowband_caller_can_barge_in() {
+    // The caller's speech crosses two resamplers (8 kHz on the wire, 16 kHz to the VAD) and still pauses, then cuts, the reply.
+    let mut r = rig_media(200, true, "Hello caller.", RigMedia::ReceiveNarrow).await;
+    assert!(collect_tone(&mut r, 5, Duration::from_secs(5)).await >= 5, "the opening plays");
+    assert!(pause_by_talking(&mut r).await, "talking over the reply pauses it");
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"ruko ek minute"}}"#.into()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+    assert!(s.barge_ins >= 1, "the transcript confirmed the barge-in: {}", s.barge_ins);
 }

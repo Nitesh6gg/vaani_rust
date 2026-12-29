@@ -11,7 +11,7 @@ A Cargo workspace. `crates/` holds the libraries, in one-way layers: `metrics`, 
 The crate roots alias their neighbours (`use vaani_media as media;`), so paths read `crate::media::Frame` everywhere.
 - `src/ari/` — events WebSocket + REST (`mod.rs`; its REST client has a 30 s TCP keepalive, its events WebSocket a 30 s ping), per-call lifecycle (`manager/`: `mod.rs` the
   event dispatcher and shutdown, `answer.rs` ringing → answered, `call.rs` bridge + agent + backstop, `teardown.rs`, `transfer.rs`; tests by topic in `manager/tests/`)
-- `crates/media/src/` — AudioSocket codec, per-call reader/writer tasks + pacer (`call.rs`), port pool, `conntrack.rs` (logs on the first
+- `crates/media/src/` — AudioSocket codec, per-call reader/writer tasks + pacer (`call.rs`), port pool, `g711.rs` (G.711 and the 8 ↔ 16 kHz resampler, used by direct SIP and `NARROWBAND`), `conntrack.rs` (logs on the first
   call whether the kernel's conntrack tracks the audio; RUNBOOK "Connection tracking for audio")
 - `crates/ai/src/` — `stt.rs`, `tts.rs`, `llm.rs`, `chunker.rs`
 - `crates/agent/src/` — `handler/` (the per-call state machine: `mod.rs` the tick and events, `listening.rs`, `speaking.rs`,
@@ -24,7 +24,7 @@ The crate roots alias their neighbours (`use vaani_media as media;`), so paths r
 - `src/campaign/` — outbound campaigns (`docs/architecture/OUTBOUND.md`): `runner.rs` the dialer, `limiter.rs` Redis counters, `testcall.rs`;
   `src/ari/outbound.rs` is `Manager::dial` (ARI only); `src/dograh/campaign.rs`/`outbound.rs` its tables
 - `src/sip/` — direct SIP outbound (`TELEPHONY=sip`, no Asterisk; `docs/operations/RUNBOOK.md`): `mod.rs` the rsipstack endpoint, `dial.rs`
-  the `SipPlacer` (INVITE → agent → BYE), `invite.rs` INVITE/SDP, `media.rs` RTP ↔ 640-byte frames, `arrival.rs` how the RTP arrived (jitter, loss, lateness; measured only, `RTP_MEASURE=1`), `g711.rs`, `status.rs`, `peers.rs`
+  the `SipPlacer` (INVITE → agent → BYE), `invite.rs` INVITE/SDP, `media.rs` RTP ↔ 640-byte frames, `arrival.rs` how the RTP arrived (jitter, loss, lateness; measured only, `RTP_MEASURE=1`), `status.rs`, `peers.rs`
 - `src/load.rs` — CPU guard (`LOAD_SHED_CPU_PERCENT`): refuse *new* calls while the machine is over the limit; `src/ari/sweep.rs` —
   hangs up channels of our Stasis app that nothing tracks (`ORPHAN_SWEEP_SECONDS`)
 - `crates/telemetry/` — OTLP logs and traces (`OTEL_EXPORTER_OTLP_ENDPOINT`): a `call` span per call (the call's trace id is the `trace_id`
@@ -52,7 +52,7 @@ The crate roots alias their neighbours (`use vaani_media as media;`), so paths r
    the queue, cancel the turn (LLM), close the TTS connection, flush the queue; STT stays fed always. A
    detected interruption only *pauses* (`paused`); no transcript + 1.2s quiet (`FALSE_INTERRUPTION`) resumes from the sentence start, and a bare
    acknowledgement ("जी", "ok") arriving over a paused reply resumes it at once.
-8. **slin16 end to end.** 9. **One media socket per call, bound BEFORE Asterisk is told the address**
+8. **slin16 inside the engine.** With `NARROWBAND` a network leg carries 8 kHz, resampled at the edge (`crates/media/src/g711.rs`). 9. **One media socket per call, bound BEFORE Asterisk is told the address**
    (`Manager::setup`; the manager test connects immediately after the externalMedia request returns).
 10. n/a (RTP). 11. **AudioSocket frame = ONE write** (`audiosocket::write_frame`, 643-byte buffer).
 

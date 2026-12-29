@@ -1,4 +1,4 @@
-//! Media plane: AudioSocket over TCP (Asterisk externalMedia), a 20ms pacer,
+//! Media plane: AudioSocket over TCP (Asterisk externalMedia), a 20ms pacer, G.711 and the 8/16 kHz resampler,
 //! and a managed port pool. slin16 (16kHz s16le mono) end to end.
 
 // The workspace's other crates, under the module names the code uses (`crate::media::Frame`).
@@ -7,6 +7,7 @@ use vaani_metrics as metrics;
 pub mod audiosocket;
 pub mod call;
 pub mod conntrack;
+pub mod g711;
 pub mod ports;
 
 use std::time::Duration;

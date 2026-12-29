@@ -3,6 +3,71 @@
 use super::*;
 
 #[tokio::test]
+async fn a_narrowband_call_asks_for_slin_and_carries_8khz_both_ways() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tts_url, _tts) = mock_tts(10).await;
+    let (stt_url, _stt_tx, stt_audio, _) = mock_stt().await;
+    let (llm_url, _) = mock_llm(|_| sse("Namaste, how can I help?")).await;
+    let (ari_url, _, mut ext_req) = mock_ari().await;
+    let Some((store, db_url)) = Store::for_test("t_manager_narrow", &workflow_sql(&llm_url)).await else {
+        eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        return;
+    };
+    let mut cfg = Config::for_test(&db_url);
+    cfg.ari_url = ari_url.clone();
+    cfg.stt_ws_url = stt_url;
+    cfg.tts_ws_url = tts_url;
+    cfg.narrowband.asterisk = true;
+    let mgr = Manager::new(Ari::new(&ari_url, "u", "p", "vaani"), Arc::new(cfg), store);
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn(mgr.clone().run(ev_rx, cancel.clone()));
+
+    ev_tx.send(Event::StasisStart { channel: channel("caller-n"), args: vec![] }).unwrap();
+    let ext = tokio::time::timeout(Duration::from_secs(5), ext_req.recv()).await.unwrap().unwrap();
+    assert_eq!(ext["format"], "slin", "8 kHz slin asked of Asterisk");
+    let mut asterisk = TcpStream::connect(ext["external_host"].as_str().unwrap()).await.unwrap();
+    let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];
+    audiosocket::write_frame(&mut asterisk, &mut scratch, 0x01, ext["data"].as_str().unwrap().as_bytes()).await.unwrap();
+    ev_tx.send(Event::StasisStart { channel: channel(ext["channelId"].as_str().unwrap()), args: vec![] }).unwrap();
+    let (mut rd, mut wr) = asterisk.into_split();
+    tokio::spawn(async move {
+        let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];
+        let mut tick = media_call::new_ticker();
+        loop {
+            tick.tick().await;
+            if audiosocket::write_frame(&mut wr, &mut scratch, audiosocket::KIND_SLIN, &[0u8; 320]).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // The agent's tone (a constant TONE at 16 kHz) arrives as 8 kHz frames: kind 0x10, 320 bytes, about TONE once settled.
+    let mut tone = 0;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Ok(frame) = audiosocket::read_frame(&mut rd, true).await {
+            let audiosocket::Inbound::Audio8(f) = frame else { panic!("not an 8 kHz frame: {frame:?}") };
+            if (i16::from_le_bytes([f[160], f[161]]) - TONE).abs() < 50 {
+                tone += 1;
+            }
+            if tone >= 5 {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tone, 5, "the agent's reply plays over 8 kHz AudioSocket");
+    assert!(stt_audio.load(SeqCst) > 0, "the 8 kHz caller audio reaches the STT");
+
+    ev_tx.send(Event::StasisEnd { channel: channel("caller-n") }).unwrap();
+    ev_tx.send(Event::StasisEnd { channel: channel(ext["channelId"].as_str().unwrap()) }).unwrap();
+    wait_for("the port to be freed", || mgr.ports.in_use() == 0).await;
+    cancel.cancel();
+    let _ = run.await;
+}
+
+#[tokio::test]
 async fn a_call_from_stasis_start_to_agent_audio_to_teardown() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -66,7 +131,7 @@ async fn a_call_from_stasis_start_to_agent_audio_to_teardown() {
     // 4. The agent speaks: tone frames arrive on the AudioSocket.
     let mut tone = 0;
     tokio::time::timeout(Duration::from_secs(8), async {
-        while let Ok(audiosocket::Inbound::Audio(f)) = audiosocket::read_frame(&mut rd).await {
+        while let Ok(audiosocket::Inbound::Audio(f)) = audiosocket::read_frame(&mut rd, false).await {
             if f[..2] == TONE.to_le_bytes() {
                 tone += 1;
             }

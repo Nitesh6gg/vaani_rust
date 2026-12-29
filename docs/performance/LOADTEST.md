@@ -27,6 +27,12 @@ clumps does; the engine must still hear every frame (`vaani_media_inbound_droppe
 Not simulated: outbound dialing, transfers, barge-in (the caller's audio is silence), TLS to the providers,
 Dograh's real workflow (one node, no tools, no recorded clips: the clip-loading path is covered by a unit test).
 
+`NARROWBAND`: start the engine with `NARROWBAND=asterisk,tts` and the generator follows it, with no flag of its own: its
+fake Asterisk speaks 8 kHz `slin` (320-byte frames) when the externalMedia request asks for `slin`, and its mock TTS
+answers in 8 kHz μ-law when the config asks for `mulaw`. `agent audio` and `gaps` read the same either way.
+Use a release build: in a debug build the resampling filter is unoptimised and a 20-call run showed 72 gaps that the
+release build doesn't have (20 calls, sandbox, Dec 29: 0 gaps both ways).
+
 ## Running it
 
 ```sh

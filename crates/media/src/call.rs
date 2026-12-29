@@ -11,6 +11,7 @@
 //! (invariants #1/#7). Ticks use a coalescing interval: after a stall the
 //! missed ticks are skipped, not replayed in a burst.
 
+use super::g711::{Downsampler, NARROW_SIZE, Upsampler};
 use super::{FRAME_INTERVAL, FRAME_SIZE, Frame, SILENCE, audiosocket};
 use crate::metrics;
 use std::{
@@ -374,7 +375,18 @@ pub fn new_ticker() -> time::Interval {
 ///   which also runs the dead check (`MediaIo::check_dead`). The reader task stays.
 /// - `Receive`: no task at all. The connection leaves tokio's epoll (`into_std`); the shard reads it (`SocketSource`) and
 ///   writes it (`SocketSink`) on its tick, both on the same socket. Dropping the `MediaIo` closes the connection.
-pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: CancellationToken, mode: MediaMode) -> MediaIo {
+///
+/// `narrow` (`NARROWBAND=asterisk`, externalMedia `format: "slin"`): the wire carries 8 kHz. Each caller frame is upsampled
+/// to a 16 kHz `Frame` as it is read and each agent frame downsampled as it is written (kind 0x10, 320 bytes), by one
+/// resampler per call and direction, in every mode; everything past the edge is the usual 16 kHz.
+pub fn spawn(
+    call_id: String,
+    stream: TcpStream,
+    dead_after: Duration,
+    cancel: CancellationToken,
+    mode: MediaMode,
+    narrow: bool,
+) -> MediaIo {
     let _ = stream.set_nodelay(true);
     super::conntrack::check_first(&call_id, &stream);
     let closed = CancellationToken::new();
@@ -398,6 +410,7 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
             len: 0,
             skip: 0,
             stats: stats.clone(),
+            up: narrow.then(Upsampler::new),
         };
         let sink = SocketSink {
             call_id,
@@ -407,6 +420,7 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
             closed: closed.clone(),
             scratch: [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
             stats: stats.clone(),
+            down: narrow.then(Downsampler::new),
         };
         return MediaIo::new(Input::Direct(Box::new(source)), Output::Direct(Box::new(sink)), closed, stats, dead_after);
     }
@@ -425,7 +439,7 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
         };
         let (rd, wr) = stream.into_split();
         // No dead check in the reader: the shard's tick runs `MediaIo::check_dead` every 20 ms, and the sink never blocks.
-        tokio::spawn(read_loop(call_id.clone(), rd, in_tx, Duration::ZERO, cancel, closed.clone(), stats.clone()));
+        tokio::spawn(read_loop(call_id.clone(), rd, in_tx, Duration::ZERO, cancel, closed.clone(), stats.clone(), narrow));
         let sink = SocketSink {
             call_id,
             socket,
@@ -434,6 +448,7 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
             closed: closed.clone(),
             scratch: [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
             stats: stats.clone(),
+            down: narrow.then(Downsampler::new),
         };
         return MediaIo::new(Input::Queue(in_rx), Output::Direct(Box::new(sink)), closed, stats, dead_after);
     }
@@ -441,12 +456,13 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
     let (rd, mut wr) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<Frame>(QUEUE);
 
-    tokio::spawn(read_loop(call_id.clone(), rd, in_tx, dead_after, cancel.clone(), closed.clone(), stats.clone()));
+    tokio::spawn(read_loop(call_id.clone(), rd, in_tx, dead_after, cancel.clone(), closed.clone(), stats.clone(), narrow));
 
     let (closed_w, stats_w) = (closed.clone(), stats.clone());
     tokio::spawn(async move {
         let mut tick = new_ticker();
         let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE]; // reused: no per-frame alloc
+        let mut down = narrow.then(Downsampler::new);
         let mut last_tick: Option<time::Instant> = None;
         let mut last_send: Option<std::time::Instant> = None;
         let cancelled = cancel.cancelled();
@@ -479,7 +495,11 @@ pub fn spawn(call_id: String, stream: TcpStream, dead_after: Duration, cancel: C
             };
             // One write per frame (invariant #11). A failed write leaves the
             // framed stream misaligned, so it ends the call's media.
-            if let Err(e) = audiosocket::write_frame(&mut wr, &mut scratch, audiosocket::KIND_SLIN16, &frame).await {
+            let written = match down.as_mut() {
+                Some(d) => audiosocket::write_frame(&mut wr, &mut scratch, audiosocket::KIND_SLIN, &d.frame(&frame)).await,
+                None => audiosocket::write_frame(&mut wr, &mut scratch, audiosocket::KIND_SLIN16, &frame).await,
+            };
+            if let Err(e) = written {
                 if !closed_w.is_cancelled() {
                     tracing::error!(call_id = %call_id, error = %e, "media write failed; closing (framed stream can no longer be trusted)");
                 }
@@ -529,6 +549,8 @@ struct SocketSink<W, F> {
     closed: CancellationToken,
     scratch: [u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
     stats: Arc<MediaStats>,
+    /// A narrowband call's resampler: frames go out at 8 kHz (kind 0x10, 320 bytes).
+    down: Option<Downsampler>,
 }
 
 /// A whole AudioSocket frame's bytes, on the stack.
@@ -595,6 +617,8 @@ struct SocketSource<R> {
     /// Bytes still to skip of a frame too big for `buf`.
     skip: usize,
     stats: Arc<MediaStats>,
+    /// A narrowband call's resampler: caller frames arrive at 8 kHz.
+    up: Option<Upsampler>,
 }
 
 impl<R: std::io::Read + Send> FrameSource for SocketSource<R> {
@@ -648,6 +672,9 @@ impl<R> SocketSource<R> {
                     match kind {
                         audiosocket::KIND_HANGUP => hangup = true,
                         audiosocket::KIND_SLIN16 => self.malformed(size - audiosocket::HEADER_SIZE),
+                        audiosocket::KIND_SLIN | audiosocket::KIND_SLIN12 if self.up.is_some() => {
+                            self.malformed(size - audiosocket::HEADER_SIZE)
+                        }
                         _ => tracing::debug!(call_id = %self.call_id, kind, size, "audiosocket control frame too big to read; skipped"),
                     }
                     if hangup {
@@ -657,17 +684,19 @@ impl<R> SocketSource<R> {
                     continue;
                 }
             }
-            let Some((inbound, used)) = audiosocket::parse(rest) else { break };
+            let Some((inbound, used)) = audiosocket::parse(rest, self.up.is_some()) else { break };
             at += used;
+            let (inbound, wire) = widen(inbound, self.up.as_mut());
             match inbound {
                 audiosocket::Inbound::Audio(f) => {
                     self.stats.packets_in.fetch_add(1, Relaxed);
                     self.stats.caller_frame();
                     metrics::AUDIOSOCKET_FRAMES_IN.fetch_add(1, Relaxed);
-                    metrics::AUDIOSOCKET_BYTES_IN.fetch_add(FRAME_SIZE as u64, Relaxed);
+                    metrics::AUDIOSOCKET_BYTES_IN.fetch_add(wire, Relaxed);
                     out(f);
                 }
                 audiosocket::Inbound::BadAudio(n) => self.malformed(n),
+                audiosocket::Inbound::Audio8(_) => {} // widened above: parsed only with an upsampler
                 audiosocket::Inbound::Hangup => {
                     hangup = true;
                     break;
@@ -697,7 +726,11 @@ where
         if self.flushing.load(Acquire) {
             return SinkResult::Dropped;
         }
-        let framed = match audiosocket::encode_into(&mut self.scratch, audiosocket::KIND_SLIN16, frame) {
+        let encoded = match self.down.as_mut() {
+            Some(d) => audiosocket::encode_into(&mut self.scratch, audiosocket::KIND_SLIN, &d.frame(frame)),
+            None => audiosocket::encode_into(&mut self.scratch, audiosocket::KIND_SLIN16, frame),
+        };
+        let framed = match encoded {
             Ok(f) => f,
             Err(_) => return SinkResult::Dropped, // can't happen: the scratch fits a frame
         };
@@ -749,6 +782,16 @@ where
     }
 }
 
+/// A narrowband call's 8 kHz caller frame as the engine hears it, a 16 kHz `Frame`, and the payload bytes it took on the
+/// wire (for `vaani_audiosocket_bytes_in_total`). Anything else passes through.
+fn widen(inbound: audiosocket::Inbound, up: Option<&mut Upsampler>) -> (audiosocket::Inbound, u64) {
+    match (inbound, up) {
+        (audiosocket::Inbound::Audio8(n), Some(up)) => (audiosocket::Inbound::Audio(up.frame(&n)), NARROW_SIZE as u64),
+        (inbound, _) => (inbound, FRAME_SIZE as u64),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn read_loop(
     call_id: String,
     mut rd: OwnedReadHalf,
@@ -757,7 +800,9 @@ async fn read_loop(
     cancel: CancellationToken,
     closed: CancellationToken,
     stats: Arc<MediaStats>,
+    narrow: bool,
 ) {
+    let mut up = narrow.then(Upsampler::new);
     let cancelled = cancel.cancelled();
     let closed_fut = closed.cancelled();
     tokio::pin!(cancelled);
@@ -778,7 +823,7 @@ async fn read_loop(
                 }
                 continue;
             }
-            r = audiosocket::read_frame(&mut rd) => r,
+            r = audiosocket::read_frame(&mut rd, narrow) => r,
         };
         let frame = match res {
             Err(e) => {
@@ -789,17 +834,19 @@ async fn read_loop(
             }
             Ok(f) => f,
         };
+        let (frame, wire) = widen(frame, up.as_mut());
         match frame {
             audiosocket::Inbound::Audio(f) => {
                 stats.packets_in.fetch_add(1, Relaxed);
                 stats.caller_frame();
                 metrics::AUDIOSOCKET_FRAMES_IN.fetch_add(1, Relaxed);
-                metrics::AUDIOSOCKET_BYTES_IN.fetch_add(FRAME_SIZE as u64, Relaxed);
+                metrics::AUDIOSOCKET_BYTES_IN.fetch_add(wire, Relaxed);
                 if tx.try_send(f).is_err() {
                     metrics::MEDIA_INBOUND_DROPPED.fetch_add(1, Relaxed);
                     stats.inbound_dropped.fetch_add(1, Relaxed); // consumer behind: drop, never block the reader
                 }
             }
+            audiosocket::Inbound::Audio8(_) => {} // widened above: parsed only with an upsampler
             audiosocket::Inbound::BadAudio(n) => {
                 stats.malformed.fetch_add(1, Relaxed);
                 metrics::AUDIOSOCKET_MALFORMED.fetch_add(1, Relaxed);
@@ -955,7 +1002,7 @@ mod tests {
         });
         let (srv, _) = lis.accept().await.unwrap();
         let cancel = CancellationToken::new();
-        let mut io = spawn("t".into(), srv, Duration::from_secs(5), cancel.clone(), MediaMode::Tasks);
+        let mut io = spawn("t".into(), srv, Duration::from_secs(5), cancel.clone(), MediaMode::Tasks, false);
 
         let f = queue(&mut io).recv().await.unwrap();
         assert_eq!(f[0], 42);
@@ -980,7 +1027,7 @@ mod tests {
         let client = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
         let (srv, _) = lis.accept().await.unwrap();
         let cancel = CancellationToken::new();
-        (spawn("t".into(), srv, dead_after, cancel.clone(), MediaMode::Tasks), client, cancel)
+        (spawn("t".into(), srv, dead_after, cancel.clone(), MediaMode::Tasks, false), client, cancel)
     }
 
     #[tokio::test]
@@ -1007,7 +1054,7 @@ mod tests {
         let _client = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
         let (srv, _) = lis.accept().await.unwrap();
         let cancel = CancellationToken::new();
-        let mut io = spawn("t".into(), srv, Duration::from_millis(60), cancel.clone(), MediaMode::Direct);
+        let mut io = spawn("t".into(), srv, Duration::from_millis(60), cancel.clone(), MediaMode::Direct, false);
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(!io.closed.is_cancelled(), "the reader declared the media dead itself: it still runs its own dead-media timer");
         assert!(io.check_dead("t"), "the shard's check declares the silent peer dead");
@@ -1043,7 +1090,7 @@ mod tests {
         let ours = csock.connect(lis.local_addr().unwrap()).await.unwrap();
         let (_frozen, _) = lis.accept().await.unwrap();
         let cancel = CancellationToken::new();
-        let io = spawn("t".into(), ours, Duration::from_secs(2), cancel.clone(), MediaMode::Tasks);
+        let io = spawn("t".into(), ours, Duration::from_secs(2), cancel.clone(), MediaMode::Tasks, false);
         let t = std::time::Instant::now();
         while !io.closed.is_cancelled() && t.elapsed() < Duration::from_secs(4) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1092,7 +1139,7 @@ mod tests {
         let ours = csock.connect(lis.local_addr().unwrap()).await.unwrap();
         let (peer, _) = lis.accept().await.unwrap();
         let cancel = CancellationToken::new();
-        (spawn("t".into(), ours, Duration::ZERO, cancel.clone(), mode), peer, cancel)
+        (spawn("t".into(), ours, Duration::ZERO, cancel.clone(), mode, false), peer, cancel)
     }
 
     #[tokio::test]
@@ -1203,7 +1250,7 @@ mod tests {
     }
 
     /// A direct-output `MediaIo` whose AudioSocket sink writes to the scripted socket and flushes to `FlushWire`.
-    fn scripted_io(script: Vec<Step>, stall: bool) -> (MediaIo, Arc<std::sync::Mutex<Vec<u8>>>) {
+    fn scripted_io(script: Vec<Step>, stall: bool, narrow: bool) -> (MediaIo, Arc<std::sync::Mutex<Vec<u8>>>) {
         let wire = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (closed, stats) = (CancellationToken::new(), Arc::new(MediaStats::default()));
         let sink = SocketSink {
@@ -1214,6 +1261,7 @@ mod tests {
             closed: closed.clone(),
             stats: stats.clone(),
             scratch: [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
+            down: narrow.then(Downsampler::new),
         };
         let (_tx, rx) = mpsc::channel(1);
         (MediaIo::new(Input::Queue(rx), Output::Direct(Box::new(sink)), closed, stats, Duration::ZERO), wire)
@@ -1229,7 +1277,7 @@ mod tests {
     async fn a_partial_write_is_finished_before_any_later_frame() {
         // Review Focus 4: frame 1 goes out only 100 bytes; its rest must follow at once and before anything else, frame 2
         // (sent while the rest is on its way) is dropped, and frame 3 goes out whole after it. The call lives.
-        let (mut io, wire) = scripted_io(vec![Step::Take(643), Step::Take(100)], false);
+        let (mut io, wire) = scripted_io(vec![Step::Take(643), Step::Take(100)], false, false);
         let partial_before = metrics::AUDIOSOCKET_PARTIAL_WRITES.load(Relaxed);
         assert!(io.emit(Some(indexed(0))));
         assert!(io.emit(Some(indexed(1))), "a partly written frame counts as sent: its rest is on its way");
@@ -1255,7 +1303,7 @@ mod tests {
     #[tokio::test]
     async fn a_flush_that_stalls_closes_the_media_after_20_ms() {
         // The peer stopped reading mid-frame: the rest never goes out, so the framed stream can't be trusted any more.
-        let (mut io, wire) = scripted_io(vec![Step::Take(100)], true);
+        let (mut io, wire) = scripted_io(vec![Step::Take(100)], true, false);
         assert!(io.emit(Some(indexed(0))));
         let t = std::time::Instant::now();
         while !io.closed.is_cancelled() {
@@ -1270,7 +1318,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_socket_drops_the_frame_and_a_write_error_closes_the_media() {
-        let (mut io, wire) = scripted_io(vec![Step::WouldBlock, Step::Fail], false);
+        let (mut io, wire) = scripted_io(vec![Step::WouldBlock, Step::Fail], false, false);
         let dropped_before = metrics::MEDIA_QUEUE_DROPPED.load(Relaxed);
         assert!(!io.emit(Some(indexed(0))));
         assert!(!io.closed.is_cancelled(), "a full socket loses this 20 ms, not the call");
@@ -1383,7 +1431,7 @@ mod tests {
         let addr = lis.local_addr().unwrap();
         let c = TcpStream::connect(addr).await.unwrap();
         let (srv, _) = lis.accept().await.unwrap();
-        let io = spawn("t".into(), srv, Duration::ZERO, CancellationToken::new(), MediaMode::Tasks);
+        let io = spawn("t".into(), srv, Duration::ZERO, CancellationToken::new(), MediaMode::Tasks, false);
         drop(c);
         tokio::time::timeout(Duration::from_secs(2), io.closed.cancelled()).await.unwrap();
     }
@@ -1398,7 +1446,7 @@ mod tests {
         let (ours, _) = lis.accept().await.unwrap();
         let std = ours.into_std().unwrap();
         let peek = std.try_clone().unwrap();
-        let io = spawn("t".into(), TcpStream::from_std(std).unwrap(), Duration::ZERO, CancellationToken::new(), MediaMode::Receive);
+        let io = spawn("t".into(), TcpStream::from_std(std).unwrap(), Duration::ZERO, CancellationToken::new(), MediaMode::Receive, false);
         (io, far, peek)
     }
 
@@ -1433,7 +1481,7 @@ mod tests {
         let _far = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
         let (ours, _) = lis.accept().await.unwrap();
         let before = tokio::runtime::Handle::current().metrics().num_alive_tasks();
-        let io = spawn("t".into(), ours, Duration::ZERO, CancellationToken::new(), MediaMode::Receive);
+        let io = spawn("t".into(), ours, Duration::ZERO, CancellationToken::new(), MediaMode::Receive, false);
         assert_eq!(tokio::runtime::Handle::current().metrics().num_alive_tasks(), before, "no reader or writer task");
         assert!(matches!(io.input, Input::Direct(_)) && matches!(io.output, Output::Direct(_)));
     }
@@ -1544,6 +1592,7 @@ mod tests {
             closed: closed.clone(),
             stats: stats.clone(),
             scratch: [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE],
+            down: None,
         };
         let mut io = MediaIo::new(Input::Queue(mpsc::channel(1).1), Output::Direct(Box::new(sink)), closed, stats, Duration::ZERO);
         io.emit(Some(indexed(0)));
@@ -1564,5 +1613,120 @@ mod tests {
         assert!(!io.closed.is_cancelled(), "the flush went out: the call lives");
         let seen = assert_whole_frames_in_order(&wire);
         assert_eq!(seen.first(), Some(&0), "the half-written frame arrived whole first");
+    }
+
+    /// 20 ms frames of a 1 kHz tone at `rate` (8000 or 16000), amplitude 8000, continuous across frames.
+    fn tone_frames(rate: usize, n: usize) -> Vec<Vec<u8>> {
+        let per = rate / 50;
+        (0..n)
+            .map(|k| {
+                (0..per)
+                    .flat_map(|i| {
+                        let t = (k * per + i) as f64 / rate as f64;
+                        ((8000.0 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()) as i16).to_le_bytes()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_narrow_call_hears_8khz_frames_as_16khz_and_sends_8khz() {
+        for mode in [MediaMode::Tasks, MediaMode::Direct, MediaMode::Receive] {
+            let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut far = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
+            let (ours, _) = lis.accept().await.unwrap();
+            let mut io = spawn("t".into(), ours, Duration::ZERO, CancellationToken::new(), mode, true);
+            let mut wire = Vec::new();
+            for f in tone_frames(8000, 10) {
+                wire.extend(framed(audiosocket::KIND_SLIN, &f));
+            }
+            far.write_all(&wire).await.unwrap();
+            let mut heard = Vec::new();
+            let t = std::time::Instant::now();
+            while heard.len() < 10 {
+                assert!(t.elapsed() < Duration::from_secs(2), "{mode:?}: heard {} of 10 frames", heard.len());
+                io.read_frames(&mut |f| heard.push(f));
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let level = heard[3..].iter().map(|f| crate::rms(f)).sum::<f64>() / 7.0;
+            let db = 20.0 * (level / (8000.0 / 2f64.sqrt())).log10();
+            assert!(db.abs() < 1.0, "{mode:?}: heard at {db} dB from the 8 kHz tone");
+
+            let tone: Vec<Frame> = tone_frames(16000, 5).into_iter().map(|f| f.try_into().unwrap()).collect();
+            for f in &tone {
+                assert!(io.emit(Some(*f)), "{mode:?}: frame not sent");
+            }
+            let mut voiced = 0;
+            for _ in 0..50 {
+                let mut buf = [0u8; 323];
+                far.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf[..3], &[0x10, 0x01, 0x40], "{mode:?}: an 8 kHz slin frame");
+                if crate::rms(&buf[3..]) > 1000.0 {
+                    voiced += 1;
+                }
+                if voiced == 5 {
+                    break;
+                }
+            }
+            assert_eq!(voiced, 5, "{mode:?}: the agent's 5 frames went out at 8 kHz");
+        }
+    }
+
+    #[tokio::test]
+    async fn narrow_frames_count_as_caller_audio() {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
+        let (srv, _) = lis.accept().await.unwrap();
+        let cancel = CancellationToken::new();
+        let io = spawn("t".into(), srv, Duration::from_millis(100), cancel.clone(), MediaMode::Tasks, true);
+        let mut scratch = [0u8; audiosocket::HEADER_SIZE + FRAME_SIZE];
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_millis(500) {
+            audiosocket::write_frame(&mut client, &mut scratch, audiosocket::KIND_SLIN, &[1u8; 320]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!io.closed.is_cancelled(), "a peer sending 8 kHz audio is alive");
+        assert!(io.stats.packets_in.load(Relaxed) >= 15, "{}", io.stats.packets_in.load(Relaxed));
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_narrow_call_still_hears_640_byte_frames() {
+        // An Asterisk that ignored `format: "slin"` and sends 16 kHz: heard unchanged, not dropped.
+        let (mut io, mut far, peek) = receive_pair_narrow().await;
+        far.write_all(&framed(audiosocket::KIND_SLIN16, &indexed(9))).await.unwrap();
+        waiting(&peek, 643).await;
+        let mut got = vec![];
+        io.read_frames(&mut |f| got.push(f));
+        assert_eq!(got, vec![indexed(9)]);
+        assert_eq!(io.stats.malformed.load(Relaxed), 0);
+    }
+
+    async fn receive_pair_narrow() -> (MediaIo, TcpStream, std::net::TcpStream) {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let far = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
+        let (ours, _) = lis.accept().await.unwrap();
+        let std = ours.into_std().unwrap();
+        let peek = std.try_clone().unwrap();
+        let io = spawn("t".into(), TcpStream::from_std(std).unwrap(), Duration::ZERO, CancellationToken::new(), MediaMode::Receive, true);
+        (io, far, peek)
+    }
+
+    #[tokio::test]
+    async fn a_partial_write_of_a_narrow_frame_flushes_the_rest_of_323_bytes() {
+        let (mut io, wire) = scripted_io(vec![Step::Take(323), Step::Take(100)], false, true);
+        assert!(io.emit(Some(SILENCE)));
+        assert!(io.emit(Some(SILENCE)));
+        let t = std::time::Instant::now();
+        while wire.lock().unwrap().len() < 2 * 323 {
+            assert!(t.elapsed() < Duration::from_secs(1), "the rest of the narrow frame never went out");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let w = wire.lock().unwrap().clone();
+        assert_eq!(w.len(), 2 * 323, "the rest is 223 bytes, not a 643-byte frame's");
+        assert_eq!(audiosocket::parse(&w, true), Some((audiosocket::Inbound::Audio8([0u8; 320]), 323)));
+        assert_eq!(audiosocket::parse(&w[323..], true), Some((audiosocket::Inbound::Audio8([0u8; 320]), 323)));
+        assert!(!io.closed.is_cancelled());
     }
 }
