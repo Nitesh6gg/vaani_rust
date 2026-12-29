@@ -114,36 +114,66 @@ const TAPS: [f32; 31] = [
 ];
 const HIST: usize = TAPS.len() - 1;
 
-/// Filters `ext` (HIST samples of history, then the new ones) at output position `n` (index of the newest sample in `ext`).
-fn fir(ext: &[f32], n: usize) -> f32 {
-    TAPS.iter().enumerate().map(|(j, h)| h * ext[n - j]).sum()
-}
+// A half-band filter's taps are zero at every odd distance from the centre: only the 16 even taps and the centre (15) are
+// not. The filters below multiply only those, and only by samples that aren't the upsampler's stuffed zeros, in the same
+// order as the full sum (adding a zero never changes an f32 sum), so their output is the full filter's exactly
+// (`tests::the_*_matches_the_reference_sample_for_sample`): a quarter of the multiplies going up, about half going down.
 
-fn clamp(x: f32) -> i16 {
-    x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+/// TAPS[0], TAPS[2], .. TAPS[30].
+const EVEN: [f32; 16] = {
+    let mut e = [0.0; 16];
+    let mut t = 0;
+    while t < 16 {
+        e[t] = TAPS[2 * t];
+        t += 1;
+    }
+    e
+};
+const MID: f32 = TAPS[15];
+
+/// `x.round()` (half away from zero) clamped to i16, without the libm call `round` is on baseline x86-64: the truncation
+/// is one instruction and the fraction `x - t` is exact at these magnitudes. Clamping first gives the same result, since
+/// the bounds are whole numbers.
+fn to_i16(x: f32) -> i16 {
+    let x = x.clamp(i16::MIN as f32, i16::MAX as f32);
+    let t = x as i32;
+    let f = x - t as f32;
+    (t + (f >= 0.5) as i32 - (f <= -0.5) as i32) as i16
 }
 
 /// 8 → 16 kHz: zero-stuff, then the half-band filter (gain 2). Keeps its history across frames.
+///
+/// With zeros stuffed between the samples, an even output takes the 16 even taps on 16 real samples and an odd output
+/// only the centre tap on one, so the history is just the last 15 real samples.
 #[derive(Default)]
 pub struct Upsampler {
-    hist: [f32; HIST],
+    hist: [f32; 15],
 }
 
 impl Upsampler {
     pub fn new() -> Self {
-        Self { hist: [0.0; HIST] }
+        Self { hist: [0.0; 15] }
     }
 
     pub fn process(&mut self, input: &[i16; 160], out: &mut [i16; 320]) {
-        let mut ext = [0f32; HIST + 320];
-        ext[..HIST].copy_from_slice(&self.hist);
-        for (i, &s) in input.iter().enumerate() {
-            ext[HIST + 2 * i] = s as f32;
+        // xs[15 + i] is input sample i; xs[..15] the previous frame's last 15.
+        let mut xs = [0f32; 15 + 160];
+        xs[..15].copy_from_slice(&self.hist);
+        for (x, &s) in xs[15..].iter_mut().zip(input) {
+            *x = s as f32;
         }
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = clamp(2.0 * fir(&ext, HIST + k));
+        // Tap by tap across all outputs (vectorises; each output still sums its taps in order).
+        let mut acc = [0f32; 160];
+        for (t, h) in EVEN.iter().enumerate() {
+            for (a, x) in acc.iter_mut().zip(&xs[15 - t..15 - t + 160]) {
+                *a += h * x;
+            }
         }
-        self.hist.copy_from_slice(&ext[320..]);
+        for (m, pair) in out.chunks_exact_mut(2).enumerate() {
+            pair[0] = to_i16(2.0 * acc[m]);
+            pair[1] = to_i16(2.0 * (MID * xs[8 + m]));
+        }
+        self.hist.copy_from_slice(&xs[160..]);
     }
 
     /// `process` on byte frames: 20 ms of 8 kHz s16le in, a 16 kHz `Frame` out.
@@ -173,15 +203,35 @@ impl Downsampler {
     }
 
     pub fn process(&mut self, input: &[i16; 320], out: &mut [i16; 160]) {
-        let mut ext = [0f32; HIST + 320];
-        ext[..HIST].copy_from_slice(&self.hist);
-        for (e, &s) in ext[HIST..].iter_mut().zip(input) {
-            *e = s as f32;
+        // The history and the frame split by parity: output k is sample 31 + 2k of the history-plus-frame, so an even tap
+        // j reads odd samples (odd[15 - j/2 + k]) and the centre tap even ones (even[8 + k]).
+        let (mut even, mut odd) = ([0f32; 15 + 160], [0f32; 15 + 160]);
+        for (q, pair) in self.hist.chunks_exact(2).enumerate() {
+            (even[q], odd[q]) = (pair[0], pair[1]);
         }
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = clamp(fir(&ext, HIST + 2 * k + 1));
+        for (q, pair) in input.chunks_exact(2).enumerate() {
+            (even[15 + q], odd[15 + q]) = (pair[0] as f32, pair[1] as f32);
         }
-        self.hist.copy_from_slice(&ext[320..]);
+        let mut acc = [0f32; 160];
+        let mut tap = |h: f32, xs: &[f32]| {
+            for (a, x) in acc.iter_mut().zip(xs) {
+                *a += h * x;
+            }
+        };
+        // In the full sum's order: taps 0, 2, .. 14, then the centre, then 16, .. 30.
+        for (t, &h) in EVEN.iter().enumerate().take(8) {
+            tap(h, &odd[15 - t..]);
+        }
+        tap(MID, &even[8..]);
+        for (t, &h) in EVEN.iter().enumerate().skip(8) {
+            tap(h, &odd[15 - t..]);
+        }
+        for (o, a) in out.iter_mut().zip(acc) {
+            *o = to_i16(a);
+        }
+        for (pair, (e, o)) in self.hist.chunks_exact_mut(2).zip(even[160..].iter().zip(&odd[160..])) {
+            (pair[0], pair[1]) = (*e, *o);
+        }
     }
 
     /// `process` on byte frames: a 16 kHz `Frame` in, 20 ms of 8 kHz s16le out.
@@ -209,6 +259,127 @@ mod tests {
 
     fn tone(hz: f64, rate: f64, n: usize, amp: f64) -> Vec<i16> {
         (0..n).map(|i| (amp * (2.0 * std::f64::consts::PI * hz * i as f64 / rate).sin()) as i16).collect()
+    }
+
+    /// The filters as first written (every tap on every sample, `f32::round`): the reference the faster ones must match
+    /// sample for sample.
+    mod reference {
+        use super::super::{HIST, TAPS};
+
+        fn fir(ext: &[f32], n: usize) -> f32 {
+            TAPS.iter().enumerate().map(|(j, h)| h * ext[n - j]).sum()
+        }
+
+        fn clamp(x: f32) -> i16 {
+            x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+        }
+
+        pub struct Up([f32; HIST]);
+        impl Up {
+            pub fn new() -> Self {
+                Self([0.0; HIST])
+            }
+            pub fn process(&mut self, input: &[i16; 160], out: &mut [i16; 320]) {
+                let mut ext = [0f32; HIST + 320];
+                ext[..HIST].copy_from_slice(&self.0);
+                for (i, &s) in input.iter().enumerate() {
+                    ext[HIST + 2 * i] = s as f32;
+                }
+                for (k, o) in out.iter_mut().enumerate() {
+                    *o = clamp(2.0 * fir(&ext, HIST + k));
+                }
+                self.0.copy_from_slice(&ext[320..]);
+            }
+        }
+
+        pub struct Down([f32; HIST]);
+        impl Down {
+            pub fn new() -> Self {
+                Self([0.0; HIST])
+            }
+            pub fn process(&mut self, input: &[i16; 320], out: &mut [i16; 160]) {
+                let mut ext = [0f32; HIST + 320];
+                ext[..HIST].copy_from_slice(&self.0);
+                for (e, &s) in ext[HIST..].iter_mut().zip(input) {
+                    *e = s as f32;
+                }
+                for (k, o) in out.iter_mut().enumerate() {
+                    *o = clamp(fir(&ext, HIST + 2 * k + 1));
+                }
+                self.0.copy_from_slice(&ext[320..]);
+            }
+        }
+    }
+
+    /// Noise, full-scale square bursts (clipping), silence and a tone, 200 frames: the filters keep their history across
+    /// frames, so every frame edge is checked too.
+    fn hard_signal(n: usize) -> Vec<i16> {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        (0..n)
+            .map(|i| match (i / 1600) % 4 {
+                0 => {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 48) as i16
+                }
+                1 => {
+                    if (i / 7) % 2 == 0 {
+                        i16::MAX
+                    } else {
+                        i16::MIN
+                    }
+                }
+                2 => 0,
+                _ => (12000.0 * (i as f64 * 0.37).sin()) as i16,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_upsampler_matches_the_reference_sample_for_sample() {
+        let (mut fast, mut slow) = (Upsampler::new(), reference::Up::new());
+        let (mut a, mut b) = ([0i16; 320], [0i16; 320]);
+        for (n, block) in hard_signal(160 * 200).chunks_exact(160).enumerate() {
+            fast.process(block.try_into().unwrap(), &mut a);
+            slow.process(block.try_into().unwrap(), &mut b);
+            assert_eq!(a, b, "frame {n}");
+        }
+    }
+
+    #[test]
+    fn the_downsampler_matches_the_reference_sample_for_sample() {
+        let (mut fast, mut slow) = (Downsampler::new(), reference::Down::new());
+        let (mut a, mut b) = ([0i16; 160], [0i16; 160]);
+        for (n, block) in hard_signal(320 * 200).chunks_exact(320).enumerate() {
+            fast.process(block.try_into().unwrap(), &mut a);
+            slow.process(block.try_into().unwrap(), &mut b);
+            assert_eq!(a, b, "frame {n}");
+        }
+    }
+
+    #[test]
+    fn rounding_matches_f32_round_and_clamps() {
+        for x in [
+            0.0f32,
+            0.49999997,
+            0.5,
+            1.5,
+            2.5,
+            -0.5,
+            -1.5,
+            -2.5,
+            -0.49999997,
+            32766.5,
+            32767.4,
+            32767.6,
+            40000.0,
+            -32768.4,
+            -32768.6,
+            -40000.0,
+        ] {
+            assert_eq!(to_i16(x), x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16, "{x}");
+        }
     }
 
     #[test]

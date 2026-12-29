@@ -1245,6 +1245,12 @@ is a libm call per sample on the baseline x86-64 target. `tts::Narrow::push` is 
 The microbenchmark in the first numbers above (3.5 µs per call per 20 ms) is 7–8× below what the engine pays (~27 µs).
 Stage 1 stays off until the resampler is fixed and Gate B is rerun.
 
+**Resampler rewrite (Dec 29, after Gate B):** the filters now multiply only the 17 non-zero taps of the 31 and, going up,
+skip the stuffed zeros (16 multiplies for an even output, 1 for an odd one, against 31 each); rounding no longer calls
+libm. Output is identical, sample for sample, to the old filters (tests against a copy of them: noise, full-scale clipping,
+silence, a tone, 200 frames). Down + up per 20 ms frame, release, sandbox: 3.4–4.2 µs before, 1.55–1.70 µs after
+(**2.2–2.5×**). Built for x86-64-v3 (AVX2, not what we ship) both are faster: 1.9 µs and 1.0–1.3 µs. Gate B to rerun with it.
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
