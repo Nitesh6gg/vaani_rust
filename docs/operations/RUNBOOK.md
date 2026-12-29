@@ -289,6 +289,21 @@ engine can't set this (it needs root and Docker owns the same firewall), so it i
    Then `systemctl daemon-reload && systemctl enable --now vaani-notrack`. After a reinstall, the engine's
    `media.conntrack_tracked` warning on the first call says the rule is gone.
 
+## Narrowband legs (`NARROWBAND`)
+`NARROWBAND=asterisk,tts` carries 8 kHz instead of 16 kHz on two network legs (the callers are 8 kHz G.711 anyway; design
+`docs/superpowers/specs/2026-12-29-narrowband-design.md`). Default empty: off.
+- `asterisk`: the externalMedia request asks `format: "slin"`; each AudioSocket frame is 3 + 320 bytes (kind 0x10) instead
+  of 3 + 640, resampled to and from 16 kHz at the edge. ARI only (direct SIP is already G.711 on the wire).
+- `tts`: Sarvam TTS is asked for `speech_sample_rate=8000`, `output_audio_codec=mulaw` (a quarter of the bytes) and
+  upsampled to 16 kHz before the agent.
+- The engine inside (VAD, talker gate, recorder, clips) is unchanged. `stt` is Stage 2 and refused at start.
+
+Checking a running engine: the `media.mode` line at start says `narrowband="asterisk,tts"`; on the box,
+`tcpdump -i any -c 5 -nn tcp port <a media port>` shows 323-byte AudioSocket payloads (643 when off);
+`vaani_audiosocket_bytes_in_total` grows half as fast per call. Turning it off: unset it and restart.
+Before it goes on in production: Stage 0's facts on .88 (what Asterisk sends for `slin`, and that Sarvam accepts 8 kHz
+μ-law for the bulbul models in use), Gate B (load) and Gate C (20 real calls listened to), per the design.
+
 ## Known limits (see `docs/architecture/TECH_DEBT.md`, `docs/architecture/SYSTEM_DESIGN.md`)
 
 - No drain mode; a stop drops live calls.

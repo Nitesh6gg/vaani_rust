@@ -1197,6 +1197,20 @@ The release build at `3f05ac3` as a test engine on .88 (production untouched), t
 
 Raw on .88: `~/sr-call{1,2,2b}.log` (mode 600), `.metrics`, `.samples`; the launcher `~/srcall.sh`.
 
+## Narrowband (`NARROWBAND=asterisk,tts`), first numbers (Dec 29, development sandbox, not production)
+- Resampler cost, release build: 16 → 8 kHz 0.99 µs and 8 → 16 kHz 1.64 µs per 20 ms frame (31-tap f32 half-band FIR,
+  `crates/media/src/g711.rs`). A narrowband call does one of each per 20 ms on the AudioSocket, plus one up while the
+  agent speaks (TTS): about 3.5 µs per 20 ms, ~1.75 cores at 10,000 calls before what it saves (Asterisk's resampling,
+  a quarter of the TTS base64 and JSON). If Gate B shows it, the FIR does twice the work it needs: half its taps are zero,
+  and a polyphase upsampler skips the zero-stuffed inputs.
+- loadgen, 20 calls x 45 s, release, loopback: `NARROWBAND` empty and `asterisk,tts` both 0 gaps, 1.00 frames per frame
+  sent, every call set up.
+
+### Gate B (to fill, on .82 → .88, per the design §7)
+Interleaved `NARROWBAND` empty against `asterisk,tts`, `STT_SPEECH_ONLY=1` both sides, 2,000 and 3,500 calls. Record: bytes
+per call on the engine's NIC between it and the fake Asterisk (pass ≤ 60% of today), TTS bytes per call (≤ 35%), engine CPU
+per call (≤ +10%), `vaani_send_spacing_ms`, Asterisk CPU per call (real Asterisk only).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
