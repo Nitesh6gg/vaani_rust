@@ -161,6 +161,28 @@ listener that logs each AudioSocket header and plays back test frames, `websocat
    If μ-law is refused there, `linear16` at 8000 (half today's bytes instead of a quarter) is the fallback, and the design
    changes only in 5.5's decode step.
 
+**Stage 0 results (Dec 29, after Stage 1 was merged; both match what Stage 1 assumes, so no change):**
+- Item 1, production Asterisk 20.19 (192.168.26.249), one temporary mixing bridge with two externalMedia AudioSocket
+  channels to a listener on .88, under its own Stasis app (`stage0probe`, so the engine's app saw nothing), all deleted after:
+  - `format=slin`: Asterisk sends **kind 0x10, 320 bytes**, 50 frames a second (525 frames in 10.5 s, no other kind or size).
+    `format=slin16`: kind 0x12, 640 bytes, as today.
+  - It **plays our 0x10 / 320-byte frames**: a 1 kHz tone at amplitude 8000 sent on the `slin` channel came out of the
+    `slin16` one at 997 Hz, RMS 5,639 (a full-level tone is 5,657). A stock sound played into the bridge reached both
+    channels at the same level (RMS 3,469 at 8 kHz, 3,470 at 16 kHz).
+- Item 2 (Stage 2 only): not run.
+- Item 3, Sarvam TTS WebSocket, one Hindi sentence per case, the engine's own config message:
+
+  | Model (voice) | 16000 linear16 (today) | 8000 mulaw | 8000 linear16 |
+  |---|---|---|---|
+  | `bulbul:v3` (simran) | accepted, 143,000 B, first audio 262 ms | **accepted**, 42,900 B, 252 ms | accepted, 68,200 B, 249 ms |
+  | `bulbul:v4-flash` (simran_hi_sales) | accepted, 129,800 B, 174 ms | **accepted**, 34,100 B, 162 ms | accepted, 70,400 B, 110 ms |
+
+  - μ-law chunks are **raw bytes**: `content_type` `audio/mulaw`, no `RIFF` header, the first bytes `ff` (μ-law
+    silence). Chunk sizes are multiples of 1,100 bytes, not of a 20 ms frame (160), which the decoder's carry handles. Every
+    request ended with `final`, no errors.
+  - 8 kHz μ-law is 8,000 bytes per second of speech against 32,000 today (a quarter). Each case was synthesised
+    separately, so the durations differ (4.1–5.4 s); compare per second. The level matched 16 kHz on both models.
+
 **Stage 1: build the `asterisk` and `tts` legs** (one PR, `NARROWBAND` empty by default; `stt` parses but is refused at
 start with "not built yet" until Stage 2), with the tests in §8.
 
