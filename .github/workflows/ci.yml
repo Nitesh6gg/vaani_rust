@@ -28,7 +28,7 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Pinned: a new stable release can add lints that fail `-D warnings`; bump it on purpose.
       - uses: dtolnay/rust-toolchain@master
         with:
