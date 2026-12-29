@@ -1,6 +1,6 @@
 # 8 kHz call recordings — design (short)
 
-Status: design, for the owner's approval. Asked for on Dec 29, after the question "is our recording stored in 16 kHz?".
+Status: approach approved Dec 29 (8 kHz WAV now; Opus later as a separate job, not in the engine). Asked for on Dec 29, after the question "is our recording stored in 16 kHz?".
 
 ## Why
 
@@ -16,8 +16,9 @@ is real 16 kHz only when the TTS leg is 16 kHz, and with `NARROWBAND=tts` it isn
 - **Goal:** behind `RECORDING_SAMPLE_RATE=8000` (default `16000`, today), each call's recording is an 8 kHz WAV:
   half the bytes stored and uploaded. The file is still `recordings/<run id>.wav`, `audio/wav`.
 - **Non-goals:**
-  - compressed formats (MP3/Opus): about a tenth of the size, but they need ffmpeg after every call and a check that
-    Dograh and whatever reads the files accept them. A later design if half isn't enough;
+  - compressed formats: Opus at 16 kbps is 1/17 the size (0.33 MB for 3 minutes, sandbox) but cost 0.9–1.4 s of CPU per
+    3-minute call (≈50–75 sandbox cores at 10,000 calls). Decided: **later, as a separate job** off the engine boxes that
+    converts finished recordings and updates `recording_url`, after checking Dograh's player and downloads take `.ogg`;
   - the caller-only lab recordings (`RECORD_CALLER_DIR`): they stay 16 kHz, because `examples/talker_sim.rs` and the
     narrowband Stage 2 STT A/B read them at 16 kHz;
   - the recorder's memory during the call (`vaani_recording_bytes`): unchanged (see Approaches).
