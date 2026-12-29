@@ -129,6 +129,7 @@ impl Prepared {
                 model: s.tts.model.clone(),
                 voice: s.tts.voice.clone(),
                 language: s.tts.language.clone(),
+                narrowband: cfg.narrowband.tts,
             },
             vad: Box::new(VoteDetector::earshot(cfg.vad_model, cfg.vad_threshold).with_loudness(cfg.vad_loudness)),
             barge_in_enabled: cfg.barge_in_enabled,

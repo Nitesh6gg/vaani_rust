@@ -114,7 +114,14 @@ async fn rig_full(
         call_id: "t".into(),
         workflow: Arc::new(wf),
         llm: LlmClient::new(&llm_url, "k", "m"),
-        tts: TtsConfig { ws_url: tts_url, api_key: "k".into(), model: "bulbul:v3".into(), voice: "v".into(), language: "hi-IN".into() },
+        tts: TtsConfig {
+            ws_url: tts_url,
+            api_key: "k".into(),
+            model: "bulbul:v3".into(),
+            voice: "v".into(),
+            language: "hi-IN".into(),
+            narrowband: false,
+        },
         // Fake hop verdict: loud samples are speech; tone (1000) is below.
         vad: Box::new(VoteDetector::new(Box::new(|h| h.iter().all(|s| s.abs() > 5000)))),
         barge_in_enabled: true,
@@ -456,6 +463,7 @@ async fn bench_concurrent_agents() {
                 model: "bulbul:v3".into(),
                 voice: "v".into(),
                 language: "hi-IN".into(),
+                narrowband: false,
             },
             vad: Box::new(VoteDetector::earshot(Default::default(), 0.5)),
             barge_in_enabled: true,
