@@ -124,6 +124,7 @@ fn clamp(x: f32) -> i16 {
 }
 
 /// 8 → 16 kHz: zero-stuff, then the half-band filter (gain 2). Keeps its history across frames.
+#[derive(Default)]
 pub struct Upsampler {
     hist: [f32; HIST],
 }
@@ -161,6 +162,7 @@ impl Upsampler {
 }
 
 /// 16 → 8 kHz: the half-band filter, then every other sample. Keeps its history across frames.
+#[derive(Default)]
 pub struct Downsampler {
     hist: [f32; HIST],
 }
