@@ -92,6 +92,7 @@ async fn run(alt_timer: bool) -> Result<()> {
         ari_dtmf = cfg.ari_dtmf,
         sip_dtmf = cfg.sip_dtmf,
         narrowband = %cfg.narrowband,
+        recording_sample_rate = cfg.recording_sample_rate,
         "call media"
     );
     let cancel = CancellationToken::new();
