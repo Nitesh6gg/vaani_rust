@@ -1129,15 +1129,21 @@ mod tests {
         r.cancel.cancel();
         r.task.await.unwrap();
 
-        // The organization's dial rate is shared by the workers: 5 a second in all, not per worker.
+        // The organization's dial rate is shared by the workers: 5 a second in all, not per worker. The window slides
+        // over one second, so in t seconds from the start at most 5·⌈t⌉ calls go out, however slowly the workers ramp
+        // up (each starts the next after its first dial, so a busy CI machine can take most of a second to reach 5).
         let rate = "UPDATE organization_configurations SET value = '{\"value\": 5}' WHERE key = 'DIAL_RATE_LIMIT_PER_SECOND';";
+        let start = Instant::now();
         let Some(r) =
             rig_with("t_runner_workers_rate", &refs, "{}", "{}", rate, Some(100), Duration::from_millis(5), |c| c.workers = 10).await
         else {
             return;
         };
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(r.placer.count(), 5, "within one rate window");
+        wait_for("5 calls", || r.placer.count() >= 5).await;
+        // Room for a per-worker rate to show itself: ten workers at 5 a second each would be far past 5 by now.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (placed, secs) = (r.placer.count(), start.elapsed().as_secs_f64().ceil() as usize);
+        assert!(placed <= 5 * secs, "{placed} calls in under {secs} s: the rate is per worker, not per organization");
         r.cancel.cancel();
         r.task.await.unwrap();
     }
