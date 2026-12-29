@@ -111,3 +111,23 @@ async fn shutdown_gives_up_after_the_configured_wait() {
         started.elapsed()
     );
 }
+
+/// RECORDING_SAMPLE_RATE=8000 uploads the recording as an 8 kHz WAV of half the audio; the default uploads the recorder's
+/// own 16 kHz file, byte for byte.
+#[tokio::test]
+async fn the_recording_is_uploaded_at_the_configured_sample_rate() {
+    for (schema, rate, size) in [("t_recording_16k", 16000u32, 44 + 640), ("t_recording_8k", 8000, 44 + 320)] {
+        let Some((mgr, puts, _)) = post_call_mgr(schema, 0, |c| c.recording_sample_rate = rate).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let expected16 = call_end(1).summary.recording.into_wav();
+        mgr.post.record("c1", call_end(1)).await;
+        let puts = puts.lock().unwrap().clone();
+        let (_, wav) = puts.iter().find(|(p, _)| p == "/voice-audio/recordings/1.wav").expect("the recording upload");
+        assert_eq!(wav.len(), size, "{rate}");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), rate);
+        if rate == 16000 {
+            assert_eq!(wav, &expected16, "the default is today's file");
+        }
+    }
+}

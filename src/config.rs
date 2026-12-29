@@ -148,6 +148,18 @@ pub struct Config {
     /// RECORD_CALLER_DIR: also save each call's caller-only audio there as `<call_id>-caller.wav` (for the lab; empty =
     /// off, the default).
     pub record_caller_dir: String,
+    /// RECORDING_SAMPLE_RATE: 16000 (the default) or 8000, the call recording uploaded to MinIO. 8000 halves its size;
+    /// the callers are 8 kHz phone audio. The recorder itself and the caller-only lab track stay 16 kHz.
+    pub recording_sample_rate: u32,
+}
+
+/// RECORDING_SAMPLE_RATE: 16000 (unset) or 8000.
+fn parse_recording_rate(v: &str) -> Result<u32> {
+    match v.trim() {
+        "" | "16000" => Ok(16000),
+        "8000" => Ok(8000),
+        other => bail!("config: RECORDING_SAMPLE_RATE must be 16000 or 8000, got {other:?}"),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +322,7 @@ impl Config {
             ari_dtmf: parse_on(&get("ARI_DTMF", ARI_DTMF_DEFAULT)),
             sip_dtmf: parse_on(&get("SIP_DTMF", SIP_DTMF_DEFAULT)),
             record_caller_dir: get("RECORD_CALLER_DIR", ""),
+            recording_sample_rate: parse_recording_rate(&get("RECORDING_SAMPLE_RATE", ""))?,
             talker_gate: parse_talker_gate(
                 &get("BARGE_IN_TALKER_GATE", "off"),
                 get_num("BARGE_IN_TALKER_DB", 12.0)?,
@@ -566,6 +579,7 @@ impl Config {
             sip_dtmf: false,
             talker_gate: None,
             record_caller_dir: String::new(),
+            recording_sample_rate: 16000,
         }
     }
 }
@@ -583,6 +597,15 @@ mod tests {
         assert!(!parse_on(ARI_DTMF_DEFAULT) && !parse_on(SIP_DTMF_DEFAULT), "unset: off");
         assert!(parse_on("1") && parse_on(" 1 "));
         assert!(!parse_on("0") && !parse_on("yes"));
+    }
+
+    #[test]
+    fn recording_sample_rate_takes_16000_or_8000() {
+        assert_eq!(parse_recording_rate("").unwrap(), 16000, "unset: today's 16 kHz");
+        assert_eq!(parse_recording_rate("16000").unwrap(), 16000);
+        assert_eq!(parse_recording_rate(" 8000 ").unwrap(), 8000);
+        assert!(parse_recording_rate("44100").is_err());
+        assert!(parse_recording_rate("abc").is_err());
     }
 
     #[test]
