@@ -114,7 +114,7 @@ impl Manager {
             self.cfg.media_dead_timeout,
             call.media_cancel.child_token(),
             self.runner.media_mode(),
-            false,
+            self.cfg.narrowband.asterisk,
         );
         tracing::info!(call_id = %id, component = "media", event = "media.started", "audiosocket connected, media plane running");
         let stats = media.stats.clone();

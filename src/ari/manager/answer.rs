@@ -170,7 +170,12 @@ impl Manager {
 
         call.res.lock().unwrap().external_requested = true;
         self.ari
-            .external_media_audiosocket(&call.external_id, &format!("{}:{port}", self.cfg.media_ip), &uuid_v4())
+            .external_media_audiosocket(
+                &call.external_id,
+                &format!("{}:{port}", self.cfg.media_ip),
+                &uuid_v4(),
+                self.cfg.narrowband.asterisk,
+            )
             .await
             .context("externalMedia")?;
 
