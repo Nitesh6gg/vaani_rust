@@ -514,7 +514,12 @@ mod tests {
         };
         r.caller.invite(r.engine, Offer::Codecs("0 101")).await;
         assert_eq!(r.caller.final_code().await, 200);
-        assert!(r.caller.answer_sdp().contains(" RTP/AVP 0\r\n") && !r.caller.answer_sdp().contains("101"), "{}", r.caller.answer_sdp());
+        // Not a bare "101": the o= line's random session id can contain it (CI, Dec 30: o=Vaani 101201637 ...).
+        let sdp = r.caller.answer_sdp();
+        assert!(
+            sdp.contains(" RTP/AVP 0\r\n") && !sdp.contains("rtpmap:101") && !sdp.contains("fmtp:101") && !sdp.contains("telephone-event"),
+            "{sdp}"
+        );
         assert_eq!(r.caller.bye().await, 200);
         r.assert_released().await;
     }
