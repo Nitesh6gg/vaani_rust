@@ -4,6 +4,7 @@ use vaani_media as media;
 use vaani_metrics as metrics;
 #[cfg(test)]
 use vaani_testkit as testkit;
+pub mod amd;
 pub mod backchannel;
 pub mod calllog;
 pub mod extract;

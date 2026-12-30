@@ -3,14 +3,14 @@
 
 use crate::ai::chunker::{is_digit, is_letter, is_mark};
 
-const HELLO: &[&str] = &["hello", "helo", "hallo", "hullo", "hellow", "हेलो", "हैलो", "हलो", "हल्लो", "हेल्लो", "हालो"];
+pub(crate) const HELLO: &[&str] = &["hello", "helo", "hallo", "hullo", "hellow", "हेलो", "हैलो", "हलो", "हल्लो", "हेल्लो", "हालो"];
 /// "voice" / "audible" (Devanagari without the nukta: `words` drops it), and "not".
 const VOICE: &[&str] = &["आवाज", "awaaz", "awaz", "aawaz", "aawaaz", "avaaz", "awaj", "सुनाई", "sunai", "sunaai"];
 const NOT: &[&str] = &["नहीं", "नही", "nahi", "nahin", "nhi"];
 const ENGLISH: &[&str] = &["can't hear", "cant hear", "cannot hear", "can not hear", "not audible"];
 
 /// Lower-case words, punctuation (the danda included) between them, the nukta dropped (Sarvam writes आवाज़ and आवाज).
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
         .replace('\u{093C}', "")
         .split(|c: char| c.is_whitespace() || !(is_letter(c) || is_mark(c) || is_digit(c)))
