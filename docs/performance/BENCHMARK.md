@@ -1257,6 +1257,40 @@ silence, a tone; a step is 1/32768 of full scale, about -90 dBFS), at most 9 by 
 overflow (bound checked in a test, and a worst-case input run in a debug build). Down + up per frame, same run: original
 2.66–2.70 µs, integer 0.65 µs (**4.1×**). Gate B to rerun with it.
 
+### Gate B rerun at `6b24f1a` (Dec 29, 20:19–20:37, .82 → .88): every gate passes
+Neon `6b24f1a` (the integer resampler), release, Rust 1.97.0; engine on .88 (`~/vaani_dl`), loadgen of the same build on
+.82. The first Gate B's setup and method: 8 workers × 2,000 calls and 16 × 3,500, `MEDIA_SHARDS=auto`, `SHARD_RECEIVE=1`,
+`TOKIO_ALT_TIMER=1`, `STT_SPEECH_ONLY=1`, ramp 100/s, 60 s calls, each step `NARROWBAND` empty / `asterisk,tts` / empty /
+`asterisk,tts`; CPU and timing over a 60 s steady window, wire bytes over a 10 s window inside it (`ss -tin`, payload + 66
+bytes per segment), per call-second. Production had no calls; no setup failures, engine hangups, lost media or dropped
+frames in any run; agent audio 1.00 throughout.
+
+| Run | Engine cores | Sends > 33 ms | Pacer > 13 ms late | Shard tick mean | Gaps > 60 ms | AudioSocket wire B/s | TTS wire B/s | NIC B/s per call |
+|---|---|---|---|---|---|---|---|---|
+| 2,000 off | 3.40 | 0.055% | 0.091% | 1.71 ms | 0 | 71,163 | 19,876 | 174,623 |
+| 2,000 on | **3.45** | 0.065% | 0.108% | 1.79 ms | 0 | 38,989 | 4,162 | 124,928 |
+| 2,000 off | 3.37 | 0.044% | 0.076% | 1.70 ms | 0 | 71,175 | 17,508 | 176,044 |
+| 2,000 on | **3.44** | 0.037% | 0.071% | 1.78 ms | 0 | 39,003 | 4,831 | 123,157 |
+| 3,500 off | 6.28 | 0.071% | 0.125% | 1.58 ms | 0 | 70,844 | 19,372 | 145,202 |
+| 3,500 on | **6.58** | 0.065% | 0.122% | 1.70 ms | 0 | 39,106 | 5,147 | 93,259 |
+| 3,500 off | 6.36 | 0.092% | 0.159% | 1.61 ms | 0 | 70,990 | 20,874 | 143,142 |
+| 3,500 on | **6.59** | 0.076% | 0.136% | 1.71 ms | 0 | 39,065 | 5,481 | 97,016 |
+
+Against the design's gates:
+- **Engine CPU: +1.8% (2,000) and +4.2% (3,500): pass** (≤ +10%; +76% and +80% at `4696942`).
+- AudioSocket bytes on the wire **55%** of today (pass, ≤ 60%); TTS bytes **25%** pooled over the four runs of each kind
+  (pass, ≤ 35%); NIC total per call 71% (2,000) and 66% (3,500).
+- Timing the same with it on and off: sends over 33 ms apart 0.04–0.09% both ways, pacer over 13 ms late 0.07–0.16%,
+  shard ticks +0.1 ms. **No gaps** in any run (3–318 in the 8 kHz runs at `4696942`).
+- Asterisk CPU per call: not measured (the fake Asterisk); Gate C or a real-Asterisk run.
+
+**Profile** (`perf record -g`, 30 s, one 2,000-call run with `asterisk,tts`, 8 workers): `g711::Upsampler::process` **4.17%**
+and `g711::Downsampler::process` **3.47%** of the engine's CPU (self), **7.6%** together, against 37% for `g711::fir` and
+`roundf` at `4696942`. `tts::Narrow::push` is under 1% self (below the report's cut-off) and isn't in the 30 largest
+with-children entries (the 30th is 9.0%), so under 9% with the upsampling it calls, against 12.9% before; its exact
+with-children share wasn't read (the link to .88 dropped before that query). The largest self entries are now the VAD
+(earshot preprocess 5.5%, predict 4.3%), the resampler, and `Stepper::play` (3.5%).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
