@@ -1089,6 +1089,39 @@ async fn say(r: &mut Rig, text: &str) {
     drain_until(r, Duration::from_millis(150), |_| false).await;
 }
 
+/// The LLM's own `end_call` with a voicemail reason (Dograh's tool description suggests "voicemail_detected") is recorded
+/// as `voicemail_detected`, for the dialer to retry under `retry_on_voicemail`; any other reason stays `end_call_tool`.
+#[tokio::test]
+async fn an_end_call_for_voicemail_is_recorded_as_voicemail_detected() {
+    for (reason, expected) in [("voicemail_detected", super::calllog::VOICEMAIL), ("issue_resolved", super::calllog::END_CALL_TOOL)] {
+        let tool = Tool {
+            def: FunctionDef { name: "end_call".into(), description: "end".into(), parameters: None },
+            kind: ToolKind::EndCall,
+            message: String::new(),
+            message_clip: None,
+        };
+        let wf = Workflow { start: 0, nodes: vec![Node { tools: vec![tool], ..start_node() }] };
+        let args = serde_json::json!({ "reason": reason }).to_string();
+        let mut r = rig_tuned(
+            wf,
+            10,
+            move |_| {
+                format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"e1","function":{"name":"end_call","arguments":args}}]}}]})
+                )
+            },
+            |_| {},
+        )
+        .await;
+        say(&mut r, "आपका कॉल रिकॉर्ड किया जा रहा है").await;
+        assert!(drain_until(&mut r, Duration::from_secs(3), |r| r.hangups.load(SeqCst) == 1).await, "{reason}: the call ends");
+        r.cancel.cancel();
+        let (s, _) = r.done.await.unwrap();
+        assert_eq!(s.end_reason, Some(expected), "{reason}");
+    }
+}
+
 /// E3: "hello? hello? hello?" after the agent has really spoken (2.4 s of audible greeting here) is a caller who
 /// can't hear it: the call ends, as `caller_cannot_hear`, whatever the agent was doing.
 #[tokio::test]

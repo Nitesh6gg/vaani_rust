@@ -456,7 +456,10 @@ async fn run_tool(c: &TurnCtx, tts: &TtsClient, node: usize, call: &ToolCall) ->
                 .and_then(|v| v.get("reason")?.as_str().map(String::from))
                 .unwrap_or_default();
             tracing::info!(call_id = %c.call_id, event = "tool.end_call", reason, "end call requested");
-            let _ = c.ev.send(Event::Closing { generation: c.generation, reason: calllog::END_CALL_TOOL }); // no interrupting the goodbye
+            // The LLM judged it a voicemail (Dograh's tool description suggests "voicemail_detected"): recorded as such, so the
+            // dialer retries the contact under retry_on_voicemail.
+            let ending = if reason.to_lowercase().contains("voicemail") { calllog::VOICEMAIL } else { calllog::END_CALL_TOOL };
+            let _ = c.ev.send(Event::Closing { generation: c.generation, reason: ending }); // no interrupting the goodbye
             (r#"{"status":"success","action":"ending_call"}"#.to_string(), Action::EndCall)
         }
         ToolKind::Transfer { destination, timeout } => transfer(c, t, destination, *timeout).await,

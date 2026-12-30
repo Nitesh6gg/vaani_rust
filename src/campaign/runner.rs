@@ -606,11 +606,21 @@ impl Runner {
     async fn finish_call(&self, c: &Campaign, q: &QueuedRun, run_id: i64, out: Outcome) {
         if out.connected {
             metrics::campaign_outcome("connected");
-            self.log(c, "campaign.finished", "campaign call finished");
+            tracing::info!(
+                component = "campaign",
+                event = "campaign.finished",
+                campaign_id = c.id,
+                org_id = c.organization_id,
+                end_status = out.status,
+                "campaign call finished"
+            );
             self.record_outcome(c, false).await;
-            // Connected but dead air (`calllog::dead_air`, kept as the status): no conversation took place, so the
-            // contact is retried as Dograh retries an unanswered call. The agent's own record completes the run.
-            if !out.status.is_empty() {
+            // Connected but no conversation (kept as the status): a voicemail is retried under retry_on_voicemail; dead air
+            // and a carrier's announcement (`calllog::dead_air`) as Dograh retries an unanswered call. The agent's own
+            // record completes the run.
+            if out.status == crate::agent::calllog::VOICEMAIL {
+                self.retry(c, q, "voicemail").await;
+            } else if !out.status.is_empty() {
                 self.retry(c, q, "no_answer").await;
             }
             return;
@@ -1368,5 +1378,22 @@ mod tests {
         wait_for("the retry to be dialed", || r.placer.count() == 2).await;
         let placed = r.placer.placed.lock().unwrap();
         assert_eq!((&placed[1].5["is_retry"], &placed[1].5["retry_reason"]), (&json!(true), &json!("no_answer")));
+    }
+
+    /// A connected call that reached a voicemail is retried under `retry_on_voicemail`; one that reached a carrier's
+    /// announcement, as an unanswered call (`retry_on_no_answer`).
+    #[tokio::test]
+    async fn a_machine_call_is_retried_for_its_kind() {
+        for (status, reason) in [("voicemail_detected", "voicemail"), ("carrier_announcement", "no_answer")] {
+            let retry = r#"{"max_retries": 1, "retry_delay_seconds": 1}"#;
+            let Some(r) = rig(&format!("t_runner_{reason}"), &["+911"], retry, "{}", "", Some(5)).await else {
+                return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
+            };
+            wait_for("the call", || r.placer.count() == 1).await;
+            r.placer.end(0, out(true, status, 0));
+            wait_for("the retry to be dialed", || r.placer.count() == 2).await;
+            let placed = r.placer.placed.lock().unwrap();
+            assert_eq!((&placed[1].5["is_retry"], &placed[1].5["retry_reason"]), (&json!(true), &json!(reason)), "{status}");
+        }
     }
 }

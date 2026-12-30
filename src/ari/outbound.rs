@@ -50,10 +50,11 @@ impl Outcome {
         Self { connected: true, status: "", cause: 0, sip_code: 0, detail: "" }
     }
 
-    /// A connected call the agent ran, which ended for `end_reason`: a dead-air ending (`calllog::dead_air`) is kept as
-    /// the status, for the dialer to retry the contact.
+    /// A connected call the agent ran, which ended for `end_reason`: a dead-air ending (`calllog::dead_air`) or a
+    /// voicemail is kept as the status, for the dialer to retry the contact.
     pub fn after(end_reason: Option<&'static str>) -> Self {
-        Self { status: end_reason.filter(|r| crate::agent::calllog::dead_air(r)).unwrap_or(""), ..Self::connected() }
+        use crate::agent::calllog::{VOICEMAIL, dead_air};
+        Self { status: end_reason.filter(|r| dead_air(r) || *r == VOICEMAIL).unwrap_or(""), ..Self::connected() }
     }
 }
 
@@ -259,7 +260,21 @@ impl Manager {
 
 #[cfg(test)]
 mod tests {
-    use super::plain_number;
+    use super::{Outcome, plain_number};
+    use crate::agent::calllog;
+
+    /// A connected call keeps its end reason as the status only when the dialer must retry it: dead air, a voicemail or
+    /// a carrier announcement. Any other ending is a conversation that happened.
+    #[test]
+    fn a_connected_call_keeps_only_the_endings_the_dialer_retries() {
+        for r in [calllog::NO_CALLER_AUDIO, calllog::CALLER_CANNOT_HEAR, calllog::VOICEMAIL, calllog::CARRIER_ANNOUNCEMENT] {
+            assert_eq!(Outcome::after(Some(r)).status, r);
+        }
+        for r in [Some(calllog::END_CALL_TOOL), Some(calllog::END_NODE), None] {
+            assert_eq!(Outcome::after(r).status, "", "{r:?}");
+        }
+        assert!(Outcome::after(Some(calllog::VOICEMAIL)).connected);
+    }
 
     /// The display name sent to Asterisk never reaches the call's record.
     #[test]

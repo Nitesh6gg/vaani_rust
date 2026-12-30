@@ -19,12 +19,15 @@ pub const TRANSFER: &str = "transfer_call"; // handed over to a transfer destina
 pub const LLM_DOWN: &str = "llm_unavailable"; // the LLM failed several turns in a row
 pub const NO_CALLER_AUDIO: &str = "no_caller_audio"; // not one sound from the caller since the answer
 pub const CALLER_CANNOT_HEAR: &str = "caller_cannot_hear"; // "hello? hello? hello?", or "आवाज़ नहीं आ रही"
+pub const VOICEMAIL: &str = "voicemail_detected"; // a voicemail greeting answered (the LLM's end_call, or AMD)
+pub const CARRIER_ANNOUNCEMENT: &str = "carrier_announcement"; // a carrier's recorded announcement answered (AMD)
 pub const AGENT_ERROR: &str = "agent_error"; // the agent failed (it panicked): the call was ended
 pub const USER_HANGUP: &str = "user_hangup"; // none of the above: the caller hung up
 
 /// An ending with no conversation in it although the call connected: the dialer retries the contact as unanswered.
+/// A carrier's announcement counts (no one was reached); a voicemail does not (Dograh retries it under its own rule).
 pub fn dead_air(reason: &str) -> bool {
-    reason == NO_CALLER_AUDIO || reason == CALLER_CANNOT_HEAR
+    reason == NO_CALLER_AUDIO || reason == CALLER_CANNOT_HEAR || reason == CARRIER_ANNOUNCEMENT
 }
 
 /// Dograh's realtime feedback event types, as its run page reads them.
