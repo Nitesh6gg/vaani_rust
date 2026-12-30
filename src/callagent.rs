@@ -136,6 +136,7 @@ impl Prepared {
             barge_in_min_speech: cfg.barge_in_min_speech,
             barge_in_guard: cfg.barge_in_guard,
             talker_gate: cfg.talker_gate,
+            amd: None,
             record_caller: !cfg.record_caller_dir.is_empty(),
             post_cut_silence: cfg.post_cut_silence,
             stt_flush_after: cfg.stt_flush_after,

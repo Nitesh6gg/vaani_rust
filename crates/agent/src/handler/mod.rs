@@ -57,6 +57,7 @@ use tokio_util::sync::CancellationToken;
 
 mod interrupt;
 mod listening;
+pub use listening::junk_transcript;
 mod speaking;
 mod timers;
 mod turn;
@@ -132,6 +133,8 @@ pub struct AgentConfig {
     pub stt_gate: Option<GateConfig>,
     /// `Some`: judge speech over the agent and its transcript against this caller's own level (`talker`).
     pub talker_gate: Option<crate::talker::TalkerGate>,
+    /// `Some`: answering-machine detection on this outbound call (`AMD`; `amd.rs`).
+    pub amd: Option<crate::amd::Amd>,
     /// Keep a caller-only recording too (`RECORD_CALLER_DIR`).
     pub record_caller: bool,
     pub ack_filter: bool,
@@ -206,6 +209,12 @@ enum Event {
     MaxDuration,
     /// end_call ran in a turn that an interruption then cancelled: the call must still end.
     EndCallTool,
+    /// The AMD classifier's answer (`llm_answer`: its raw label; "timeout" / "error" when there was none).
+    Amd {
+        kind: crate::amd::Kind,
+        llm_answer: String,
+        llm_ms: u64,
+    },
 }
 
 enum HoldCmd {
@@ -364,6 +373,8 @@ struct Agent {
     talker: crate::talker::Talker,
     /// The current speech run over the agent was judged background (logged once per run).
     talker_blocked_run: bool,
+    /// Answering-machine detection (`AgentConfig.amd`).
+    amd: Option<crate::amd::Detector>,
 
     // caller timing
     caller_speaking: bool,
@@ -589,7 +600,10 @@ impl Stepper {
         a.stt_frames_to_log();
         // Dograh extracts the last node's variables as the call ends, after any still
         // running from earlier nodes: handed back, to run after teardown.
-        let last = a.node().extraction.clone().map(|x| (a.node().name.clone(), (*x).clone(), std::mem::take(&mut a.history)));
+        // A machine answered: nothing to extract (and an extracted disposition must not mask the verdict).
+        let machine = a.amd.as_ref().is_some_and(|d| d.acted());
+        let last =
+            a.node().extraction.clone().filter(|_| !machine).map(|x| (a.node().name.clone(), (*x).clone(), std::mem::take(&mut a.history)));
         let finisher = Finisher { call_id: a.id.clone(), llm: a.cfg.llm.clone(), pending: std::mem::take(&mut a.extracting), last };
         let truncated = a.recorder.truncated;
         if truncated {
@@ -598,6 +612,7 @@ impl Stepper {
         let mut summary = a.log.into_summary();
         summary.recording_truncated = truncated;
         summary.talker_ref_db = a.talker.reference();
+        summary.amd = a.amd.as_ref().and_then(|d| d.finish(&a.id));
         summary.caller_recording = a.recorder.finish_caller();
         summary.recording = a.recorder.finish();
         (summary, finisher)
@@ -608,6 +623,7 @@ impl Agent {
     fn new(cfg: AgentConfig, ev_tx: UnboundedSender<Event>, stt: SttClient, cancel: CancellationToken) -> Agent {
         let now = Instant::now();
         let node = cfg.workflow.start;
+        let amd = cfg.amd.clone().map(|a| crate::amd::Detector::new(a, now));
         let gate = cfg.stt_gate.map(|g| SttGate::new(g, now));
         let llm_usage_key = format!("LLM|||{}", cfg.llm.model);
         Agent {
@@ -673,6 +689,7 @@ impl Agent {
             held: vec![],
             talker: crate::talker::Talker::new(),
             talker_blocked_run: false,
+            amd,
             caller_speaking: false,
             utt_start: None,
             speech_end_at: None,
@@ -753,6 +770,7 @@ impl Agent {
     /// (None = nothing to play; the writer sends silence).
     fn process_frame(&mut self, pcm: &Frame) -> Option<Frame> {
         self.listen_for_caller(pcm);
+        self.amd_tick();
         // The caller's audio always reaches the STT, whatever the agent is
         // doing: feeding only while listening clipped the first syllable of
         // answers given over the agent. What to do with each transcript is
@@ -864,6 +882,12 @@ impl Agent {
                 }
             }
             Event::EndCallTool => self.end_call("end_call"),
+            Event::Amd { kind, llm_answer, llm_ms } => {
+                if let Some(d) = self.amd.as_mut() {
+                    let step = d.on_answer(kind, Instant::now());
+                    self.amd_step(step, "", Some((llm_ms, &llm_answer)));
+                }
+            }
         }
     }
 

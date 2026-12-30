@@ -279,6 +279,26 @@ pub fn talker_gate(at: &str, verdict: &str) {
         TALKER_GATE[a * 3 + v].fetch_add(1, Relaxed);
     }
 }
+/// `vaani_amd_verdicts_total{stage, kind, acted}`: answering-machine detection's verdicts (`AMD`).
+const AMD_STAGE: [&str; 3] = ["human_first", "phrase", "llm"];
+const AMD_KIND: [&str; 4] = ["human", "voicemail", "announcement", "ivr"];
+static AMD_VERDICTS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+/// `vaani_amd_llm_total{result}`: the AMD classifier's requests (`AMD_LLM`).
+const AMD_LLM_RESULT: [&str; 3] = ["ok", "timeout", "error"];
+static AMD_LLM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub fn amd_verdict(stage: &str, kind: &str, acted: bool) {
+    if let (Some(s), Some(k)) = (AMD_STAGE.iter().position(|x| *x == stage), AMD_KIND.iter().position(|x| *x == kind)) {
+        AMD_VERDICTS[(s * 4 + k) * 2 + acted as usize].fetch_add(1, Relaxed);
+    }
+}
+
+pub fn amd_llm(result: &str) {
+    if let Some(i) = AMD_LLM_RESULT.iter().position(|x| *x == result) {
+        AMD_LLM[i].fetch_add(1, Relaxed);
+    }
+}
+
 /// `vaani_shard_calls{shard}`: calls on each media shard, after its latest tick.
 static SHARD_CALLS: std::sync::OnceLock<Vec<AtomicU64>> = std::sync::OnceLock::new();
 
@@ -633,6 +653,19 @@ vaani_redis_errors_total {}
                 TALKER_GATE[a * 3 + v].load(Relaxed)
             ));
         }
+    }
+    out.push_str("# TYPE vaani_amd_verdicts_total counter\n");
+    for (si, stage) in AMD_STAGE.iter().enumerate() {
+        for (ki, kind) in AMD_KIND.iter().enumerate() {
+            for acted in [false, true] {
+                let n = AMD_VERDICTS[(si * 4 + ki) * 2 + acted as usize].load(Relaxed);
+                out.push_str(&format!("vaani_amd_verdicts_total{{stage=\"{stage}\",kind=\"{kind}\",acted=\"{acted}\"}} {n}\n"));
+            }
+        }
+    }
+    out.push_str("# TYPE vaani_amd_llm_total counter\n");
+    for (result, n) in AMD_LLM_RESULT.iter().zip(&AMD_LLM) {
+        out.push_str(&format!("vaani_amd_llm_total{{result=\"{result}\"}} {}\n", n.load(Relaxed)));
     }
     if let Some(shards) = SHARD_CALLS.get() {
         out.push_str("# TYPE vaani_shard_calls gauge\n");

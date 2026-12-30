@@ -4,7 +4,8 @@
 //! `AMD_LLM=on`, a small classifier judges what neither decided (`messages`, `parse_answer`). Doubt is always a person.
 
 use crate::ai::llm::Message;
-use std::time::Duration;
+use serde::Serialize;
+use std::time::{Duration, Instant};
 
 /// `AMD`: `Shadow` only logs; `On` ends the call on a machine verdict (where the workflow's Dograh toggle is on).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -250,9 +251,216 @@ pub fn parse_answer(reply: &str) -> Kind {
     }
 }
 
+/// Stage 3 is asked at most this many times a call (LiveKit's `max_uncertain_turns`).
+pub const MAX_LLM_CALLS: u8 = 3;
+
+/// The call's verdict: `Summary.amd`, in `call.summary` and Dograh's `gathered_context.amd`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Verdict {
+    /// `human_first`, `phrase` or `llm`.
+    pub stage: &'static str,
+    pub kind: &'static str,
+    /// From the agent's start.
+    pub after_ms: u64,
+    /// It ended the call (`On`, the toggle on, a machine).
+    pub acted: bool,
+}
+
+/// What the stages made of a final, or of the classifier's answer.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    Nothing,
+    /// A new verdict: log it; end the call when it acted.
+    Decided(Kind, Verdict),
+    /// Ask the classifier, in the background (`Detector::request`).
+    Ask,
+}
+
+/// The caller's speech over the window, from the VAD once per tick: what a timing model would learn from (logged only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Timing {
+    /// The first speech, from the agent's start.
+    pub onset_ms: Option<u64>,
+    pub longest_ms: u64,
+    pub speech_ms: u64,
+    pub runs: u32,
+    #[serde(skip)]
+    run_ms: u64,
+    #[serde(skip)]
+    speaking: bool,
+}
+
+impl Timing {
+    fn tick(&mut self, after_ms: u64, speech: bool) {
+        if speech {
+            if !self.speaking {
+                self.runs += 1;
+                self.run_ms = 0;
+                self.onset_ms.get_or_insert(after_ms);
+            }
+            self.run_ms += 20;
+            self.speech_ms += 20;
+            self.longest_ms = self.longest_ms.max(self.run_ms);
+        }
+        self.speaking = speech;
+    }
+}
+
+/// One call's detector: owned by its agent, fed its finals (never its frames, but for `Timing`).
+pub struct Detector {
+    pub cfg: Amd,
+    started: Instant,
+    verdict: Option<(Kind, Verdict)>,
+    finals: Vec<String>,
+    llm_calls: u8,
+    llm_in_flight: bool,
+    timing: Timing,
+}
+
+impl Detector {
+    pub fn new(cfg: Amd, started: Instant) -> Self {
+        Detector { cfg, started, verdict: None, finals: vec![], llm_calls: 0, llm_in_flight: false, timing: Timing::default() }
+    }
+
+    fn after_ms(&self, now: Instant) -> u64 {
+        now.duration_since(self.started).as_millis() as u64
+    }
+
+    fn in_window(&self, now: Instant) -> bool {
+        now.duration_since(self.started) < self.cfg.window
+    }
+
+    fn machine(&self) -> bool {
+        self.verdict.is_some_and(|(k, _)| k.is_machine())
+    }
+
+    /// A machine verdict ended the call.
+    pub fn acted(&self) -> bool {
+        self.verdict.is_some_and(|(_, v)| v.acted)
+    }
+
+    /// A first verdict, or a machine over an earlier person or menu (a split greeting); nothing after a machine.
+    fn decide(&mut self, kind: Kind, stage: &'static str, now: Instant) -> Step {
+        if self.verdict.is_some() && (self.machine() || !kind.is_machine()) {
+            return Step::Nothing;
+        }
+        let acted = self.cfg.mode == AmdMode::On && self.cfg.act && kind.is_machine();
+        let v = Verdict { stage, kind: kind.label(), after_ms: self.after_ms(now), acted };
+        self.verdict = Some((kind, v));
+        Step::Decided(kind, v)
+    }
+
+    /// A final transcript in the window: stage 2 on the window's finals so far, stage 1 on this one, then whether to
+    /// ask stage 3 (nothing decided yet, under `MAX_LLM_CALLS`, none in flight).
+    pub fn on_final(&mut self, text: &str, now: Instant) -> Step {
+        if self.machine() || !self.in_window(now) || crate::handler::junk_transcript(text) {
+            return Step::Nothing;
+        }
+        self.finals.push(text.to_string());
+        if let Some(kind) = classify(&self.finals.join("\n")) {
+            return self.decide(kind, "phrase", now);
+        }
+        if plain_short(text) {
+            return self.decide(Kind::Human, "human_first", now);
+        }
+        if self.cfg.llm.is_some() && self.verdict.is_none() && self.llm_calls < MAX_LLM_CALLS && !self.llm_in_flight {
+            self.llm_calls += 1;
+            self.llm_in_flight = true;
+            return Step::Ask;
+        }
+        Step::Nothing
+    }
+
+    /// Stage 3's request for what was said so far, and its deadline.
+    pub fn request(&self) -> Option<(Vec<Message>, Duration)> {
+        let l = self.cfg.llm.as_ref()?;
+        Some((messages(&self.finals, l.prompt.as_deref()), l.timeout))
+    }
+
+    /// Stage 3's answer (uncertain for a timeout or an error): a verdict, or nothing and the next final may ask again.
+    pub fn on_answer(&mut self, kind: Kind, now: Instant) -> Step {
+        self.llm_in_flight = false;
+        if kind == Kind::Uncertain {
+            return Step::Nothing;
+        }
+        self.decide(kind, "llm", now)
+    }
+
+    /// Once per tick: whether the VAD heard the caller in it (its last speech hop is this tick's).
+    pub fn tick(&mut self, now: Instant, last_speech: Option<Instant>) {
+        if self.in_window(now) {
+            let speech = last_speech.is_some_and(|t| now.duration_since(t) <= Duration::from_millis(20));
+            self.timing.tick(self.after_ms(now), speech);
+        }
+    }
+
+    /// The call is over: its `amd.window` line, and its verdict for the summary.
+    pub fn finish(&self, call_id: &str) -> Option<Verdict> {
+        let outcome = self.verdict.map_or("undecided", |(_, v)| v.kind);
+        let t = &self.timing;
+        let (finals, llm_calls) = (self.finals.len(), self.llm_calls);
+        if self.cfg.mode == AmdMode::Shadow {
+            tracing::info!(
+                call_id,
+                event = "amd.window",
+                outcome,
+                finals,
+                llm_calls,
+                onset_ms = t.onset_ms,
+                longest_ms = t.longest_ms,
+                speech_ms = t.speech_ms,
+                runs = t.runs,
+                "who answered, as the detector saw it"
+            );
+        } else {
+            tracing::debug!(
+                call_id,
+                event = "amd.window",
+                outcome,
+                finals,
+                llm_calls,
+                onset_ms = t.onset_ms,
+                longest_ms = t.longest_ms,
+                speech_ms = t.speech_ms,
+                runs = t.runs,
+                "who answered, as the detector saw it"
+            );
+        }
+        self.verdict.map(|(_, v)| v)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_classifier_has_one_request_in_flight_and_junk_is_never_sent() {
+        let t0 = Instant::now();
+        let cfg = Amd {
+            mode: AmdMode::On,
+            window: Duration::from_secs(12),
+            act: true,
+            llm: Some(AmdLlm { timeout: Duration::from_secs(2), prompt: None }),
+        };
+        let mut d = Detector::new(cfg, t0);
+        assert_eq!(d.on_final("ह", t0), Step::Nothing, "a lone letter is not asked about");
+        assert_eq!(d.on_final("रवि अभी फ़ोन नहीं उठा सकते", t0), Step::Ask);
+        assert_eq!(d.on_final("बाद में कॉल करें", t0), Step::Nothing, "one request at a time");
+        assert_eq!(d.on_answer(Kind::Uncertain, t0), Step::Nothing);
+        assert_eq!(d.on_final("धन्यवाद", t0), Step::Ask, "uncertain: the next final asks again");
+        assert_eq!(d.request().unwrap().0[1].content, "रवि अभी फ़ोन नहीं उठा सकते\nबाद में कॉल करें\nधन्यवाद");
+        assert_eq!(d.on_final("आप जिस नंबर पर कॉल कर रहे हैं वह अभी बंद है", t0 + Duration::from_secs(13)), Step::Nothing, "past the window");
+    }
+
+    #[test]
+    fn timing_counts_runs_and_the_longest() {
+        let mut t = Timing::default();
+        for (i, s) in [false, true, true, false, true, true, true, false].into_iter().enumerate() {
+            t.tick(i as u64 * 20, s);
+        }
+        assert_eq!((t.onset_ms, t.longest_ms, t.speech_ms, t.runs), (Some(20), 60, 100, 2));
+    }
 
     #[test]
     fn plain_short_answers_are_people() {

@@ -131,6 +131,7 @@ async fn rig_full(
         barge_in_min_speech: Duration::ZERO,
         barge_in_guard: Duration::ZERO,
         talker_gate: None,
+        amd: None,
         record_caller: false,
         post_cut_silence: Duration::from_millis(100),
         stt_flush_after: Duration::ZERO,
@@ -465,6 +466,7 @@ async fn bench_concurrent_agents() {
             barge_in_min_speech: Duration::from_millis(200),
             barge_in_guard: Duration::from_millis(300),
             talker_gate: None,
+            amd: None,
             record_caller: false,
             post_cut_silence: Duration::from_millis(1200),
             stt_flush_after: Duration::ZERO,
@@ -1590,4 +1592,164 @@ async fn a_narrowband_caller_can_barge_in() {
     r.cancel.cancel();
     let (s, _) = r.done.await.unwrap();
     assert!(s.barge_ins >= 1, "the transcript confirmed the barge-in: {}", s.barge_ins);
+}
+
+// ------------------------------------------------------------------ AMD ---
+
+use super::amd::{Amd, AmdLlm, AmdMode};
+
+const ANNOUNCEMENT: &str = "आप जिस नंबर पर कॉल कर रहे हैं वह अभी बंद है";
+const VOICEMAIL_GREETING: &str = "कृपया बीप के बाद अपना संदेश रिकॉर्ड करें";
+const DOUBTFUL: &str = "रवि अभी फ़ोन नहीं उठा सकते";
+
+/// Whether an LLM request is the detector's classifier (its prompt), not a turn.
+fn is_classifier(req: &serde_json::Value) -> bool {
+    req["messages"][0]["content"].as_str().is_some_and(|c| c.contains("Decide who answered"))
+}
+
+fn classifier_requests(r: &Rig) -> usize {
+    r.llm_reqs.lock().unwrap().iter().filter(|q| is_classifier(q)).count()
+}
+
+fn turn_requests(r: &Rig) -> usize {
+    r.llm_reqs.lock().unwrap().iter().filter(|q| !is_classifier(q)).count()
+}
+
+fn amd(mode: AmdMode, act: bool, llm: Option<Duration>) -> Amd {
+    Amd { mode, window: Duration::from_secs(12), act, llm: llm.map(|timeout| AmdLlm { timeout, prompt: None }) }
+}
+
+/// A greeting (no LLM request to start), an extraction on the node (to see it skipped), and the detector `a`. The
+/// classifier answers `classifier`; a turn, "Ji, boliye." Returns once the greeting has played.
+async fn amd_rig(a: Amd, classifier: &'static str) -> Rig {
+    let wf = Workflow { start: 0, nodes: vec![Node { greeting: "Namaste.".into(), extraction: extraction("name"), ..start_node() }] };
+    let mut r = rig_tuned(
+        wf,
+        10,
+        move |req| if is_classifier(req) { sse(&format!(r#"{{"answer": "{classifier}"}}"#)) } else { sse("Ji, boliye.") },
+        move |c| c.amd = Some(a),
+    )
+    .await;
+    // The greeting plays out first: what the callee says then is a turn of its own.
+    assert_eq!(collect_tone(&mut r, 10, Duration::from_secs(3)).await, 10, "the greeting plays");
+    r
+}
+
+async fn ended(mut r: Rig) -> (super::calllog::Summary, super::extract::Finisher) {
+    drain_until(&mut r, Duration::from_millis(300), |_| false).await;
+    r.cancel.cancel();
+    r.done.await.unwrap()
+}
+
+#[tokio::test]
+async fn a_carrier_announcement_ends_the_call_with_no_llm_request_and_no_extraction() {
+    let key = "vaani_amd_verdicts_total{stage=\"phrase\",kind=\"announcement\",acted=\"true\"} ";
+    let count = || crate::metrics::render().lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<f64>().ok()).unwrap_or(0.0);
+    let before = count();
+    let mut r = amd_rig(amd(AmdMode::On, true, None), "uncertain").await;
+    say(&mut r, ANNOUNCEMENT).await;
+    assert!(drain_until(&mut r, Duration::from_secs(2), |r| r.hangups.load(SeqCst) == 1).await, "the announcement ends the call");
+    assert_eq!(r.llm_reqs.lock().unwrap().len(), 0, "decided before the transcript became a turn");
+    let (s, f) = ended(r).await;
+    assert_eq!(s.end_reason, Some(super::calllog::CARRIER_ANNOUNCEMENT));
+    let v = s.amd.unwrap();
+    assert_eq!((v.stage, v.kind, v.acted), ("phrase", "announcement", true));
+    assert!(f.last.is_none(), "no end-of-call extraction after a machine");
+    assert!(count() > before, "counted: {key}");
+}
+
+#[tokio::test]
+async fn a_voicemail_after_a_hello_ends_the_call_as_voicemail_detected() {
+    let mut r = amd_rig(amd(AmdMode::On, true, None), "uncertain").await;
+    say(&mut r, "Hello!").await;
+    say(&mut r, VOICEMAIL_GREETING).await;
+    assert!(drain_until(&mut r, Duration::from_secs(2), |r| r.hangups.load(SeqCst) == 1).await, "the split greeting is caught");
+    let (s, _) = ended(r).await;
+    assert_eq!(s.end_reason, Some(super::calllog::VOICEMAIL));
+    assert_eq!(s.amd.map(|v| (v.stage, v.kind)), Some(("phrase", "voicemail")));
+}
+
+#[tokio::test]
+async fn a_menu_is_logged_and_the_call_goes_on() {
+    let mut r = amd_rig(amd(AmdMode::On, true, None), "uncertain").await;
+    say(&mut r, "हिंदी के लिए 2 दबाएं").await;
+    assert!(drain_until(&mut r, Duration::from_secs(2), |r| turn_requests(r) == 1).await, "the transcript becomes a turn");
+    let (s, _) = ended(r).await;
+    assert_eq!(s.end_reason, None);
+    assert_eq!(s.amd.map(|v| (v.kind, v.acted)), Some(("ivr", false)));
+}
+
+#[tokio::test]
+async fn shadow_or_the_toggle_off_only_logs_a_verdict() {
+    for a in [amd(AmdMode::Shadow, true, None), amd(AmdMode::On, false, None)] {
+        let mut r = amd_rig(a.clone(), "uncertain").await;
+        say(&mut r, ANNOUNCEMENT).await;
+        assert!(drain_until(&mut r, Duration::from_secs(2), |r| turn_requests(r) == 1).await, "{a:?}: answered as today");
+        assert_eq!(r.hangups.load(SeqCst), 0, "{a:?}");
+        let (s, f) = ended(r).await;
+        assert_eq!(s.end_reason, None, "{a:?}");
+        assert_eq!(s.amd.map(|v| (v.kind, v.acted)), Some(("announcement", false)), "{a:?}");
+        assert!(f.last.is_some(), "{a:?}: the extraction still runs");
+    }
+}
+
+#[tokio::test]
+async fn a_phrase_after_the_window_is_not_classified() {
+    let mut a = amd(AmdMode::On, true, None);
+    a.window = Duration::from_millis(200);
+    let mut r = amd_rig(a, "uncertain").await;
+    drain_until(&mut r, Duration::from_millis(400), |_| false).await;
+    say(&mut r, ANNOUNCEMENT).await;
+    assert!(drain_until(&mut r, Duration::from_secs(2), |r| turn_requests(r) == 1).await);
+    let (s, _) = ended(r).await;
+    assert_eq!((s.end_reason, s.amd), (None, None));
+}
+
+#[tokio::test]
+async fn the_classifier_ends_a_call_it_judges_voicemail() {
+    let mut r = amd_rig(amd(AmdMode::On, true, Some(Duration::from_secs(2))), "voicemail").await;
+    say(&mut r, DOUBTFUL).await;
+    assert!(drain_until(&mut r, Duration::from_secs(3), |r| r.hangups.load(SeqCst) == 1).await, "the classifier's verdict acts");
+    assert_eq!(classifier_requests(&r), 1);
+    let (s, _) = ended(r).await;
+    assert_eq!(s.end_reason, Some(super::calllog::VOICEMAIL));
+    assert_eq!(s.amd.map(|v| (v.stage, v.kind, v.acted)), Some(("llm", "voicemail", true)));
+}
+
+/// Uncertain, garbage, or no answer in time: the call goes on, and the person's turn is answered meanwhile (the
+/// agent never waits for the classifier).
+#[tokio::test]
+async fn a_doubtful_classifier_leaves_the_call_alone() {
+    for (answer, timeout) in [("uncertain", 2000), ("machine", 2000), ("voicemail", 0)] {
+        let mut r = amd_rig(amd(AmdMode::On, true, Some(Duration::from_millis(timeout))), answer).await;
+        say(&mut r, DOUBTFUL).await;
+        assert!(drain_until(&mut r, Duration::from_secs(2), |r| turn_requests(r) == 1).await, "{answer}: the turn is answered");
+        assert_eq!(r.hangups.load(SeqCst), 0, "{answer}/{timeout}");
+        let (s, _) = ended(r).await;
+        assert_eq!((s.end_reason, s.amd), (None, None), "{answer}/{timeout}");
+    }
+}
+
+#[tokio::test]
+async fn a_plain_hello_means_the_classifier_is_never_asked() {
+    let mut r = amd_rig(amd(AmdMode::On, true, Some(Duration::from_secs(2))), "voicemail").await;
+    say(&mut r, "हेलो").await;
+    say(&mut r, DOUBTFUL).await;
+    assert!(drain_until(&mut r, Duration::from_secs(2), |r| turn_requests(r) >= 1).await);
+    assert_eq!(classifier_requests(&r), 0);
+    let (s, _) = ended(r).await;
+    assert_eq!(s.end_reason, None);
+    assert_eq!(s.amd.map(|v| (v.stage, v.kind)), Some(("human_first", "human")));
+}
+
+#[tokio::test]
+async fn the_classifier_is_asked_at_most_three_times_a_call() {
+    let mut r = amd_rig(amd(AmdMode::On, true, Some(Duration::from_secs(2))), "uncertain").await;
+    for _ in 0..5 {
+        say(&mut r, DOUBTFUL).await;
+        drain_until(&mut r, Duration::from_millis(200), |_| false).await;
+    }
+    assert_eq!(classifier_requests(&r), 3);
+    let (s, _) = ended(r).await;
+    assert_eq!(s.end_reason, None);
 }

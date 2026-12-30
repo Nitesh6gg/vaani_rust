@@ -127,6 +127,8 @@ pub struct Summary {
     pub stt_gated: bool,
     /// The caller's learned speech level (dBFS) at the end of the call, with the talker gate set.
     pub talker_ref_db: Option<f32>,
+    /// Answering-machine detection's verdict (`AMD`), shadow ones included.
+    pub amd: Option<crate::amd::Verdict>,
     /// The caller-only recording (`RECORD_CALLER_DIR`).
     pub caller_recording: Option<crate::recorder::Recording>,
     /// Every variable extraction's result merged, later ones winning (`None`: none

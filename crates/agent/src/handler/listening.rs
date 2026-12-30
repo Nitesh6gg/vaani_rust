@@ -168,6 +168,9 @@ impl Agent {
             // yet. No new turns: on Dec 2 one such call went on for 14 more replies after its goodbye.
             return ignore(self, "hung_up");
         }
+        if self.amd_final(&text) {
+            return; // a machine answered: the call is ending
+        }
         if over_agent
             && !tail
             && matches!(talker, Some(crate::talker::Verdict::Block { .. }))
@@ -350,6 +353,75 @@ impl Agent {
         self.end_call(calllog::CALLER_CANNOT_HEAR);
         self.hangup();
         true
+    }
+
+    /// AMD: the detector's stages on a final transcript (before the talker gate, which could drop a machine's voice as
+    /// background). True when its verdict ended the call. The transcript otherwise goes on as today: the agent never
+    /// waits for the detector.
+    fn amd_final(&mut self, text: &str) -> bool {
+        let Some(d) = self.amd.as_mut() else { return false };
+        if self.ending {
+            return false;
+        }
+        let step = d.on_final(text, Instant::now());
+        self.amd_step(step, text, None)
+    }
+
+    /// Acts on what the detector decided: logs a verdict, ends the call on an acting machine, or asks the classifier.
+    pub(super) fn amd_step(&mut self, step: crate::amd::Step, text: &str, llm: Option<(u64, &str)>) -> bool {
+        use crate::amd::{Kind, Step};
+        match step {
+            Step::Nothing => false,
+            Step::Ask => {
+                self.amd_ask();
+                false
+            }
+            Step::Decided(kind, v) => {
+                let mode = self.amd.as_ref().map_or("", |d| if d.cfg.mode == crate::amd::AmdMode::On { "on" } else { "shadow" });
+                tracing::info!(call_id = %self.id, event = "amd.verdict", stage = v.stage, kind = v.kind, text = %text, after_ms = v.after_ms,
+                    mode, acted = v.acted, llm_ms = llm.map(|l| l.0), llm_answer = llm.map(|l| l.1), "who answered");
+                crate::metrics::amd_verdict(v.stage, v.kind, v.acted);
+                if !v.acted || self.ending {
+                    return false;
+                }
+                let reason = if kind == Kind::Voicemail { calllog::VOICEMAIL } else { calllog::CARRIER_ANNOUNCEMENT };
+                self.log.ending(reason);
+                self.end_call(reason);
+                self.hangup();
+                true
+            }
+        }
+    }
+
+    /// Asks the classifier in the background with the call's own LLM, under its deadline; the answer comes back as
+    /// `Event::Amd`. Its tokens count as the call's.
+    fn amd_ask(&mut self) {
+        let Some((messages, timeout)) = self.amd.as_ref().and_then(|d| d.request()) else { return };
+        let (tx, llm, cancel) = (self.ev_tx.clone(), self.cfg.llm.clone(), self.cancel.child_token());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let mut reply = String::new();
+            let res = tokio::time::timeout(timeout, llm.stream(&cancel, &messages, &[], &mut |t| reply.push_str(t))).await;
+            let (kind, answer, result) = match res {
+                Ok(Ok(out)) => {
+                    if let Some(u) = out.usage {
+                        let _ = tx.send(Event::LlmUsage(u));
+                    }
+                    (crate::amd::parse_answer(&reply), reply.chars().take(80).collect(), "ok")
+                }
+                Ok(Err(_)) => (crate::amd::Kind::Uncertain, "error".into(), "error"),
+                Err(_) => (crate::amd::Kind::Uncertain, "timeout".into(), "timeout"),
+            };
+            crate::metrics::amd_llm(result);
+            let _ = tx.send(Event::Amd { kind, llm_answer: answer, llm_ms: started.elapsed().as_millis() as u64 });
+        });
+    }
+
+    /// Once per tick: the detector's timing features, from the VAD's last speech.
+    pub(super) fn amd_tick(&mut self) {
+        if let Some(d) = self.amd.as_mut() {
+            d.tick(Instant::now(), self.cfg.vad.last_speech_at());
+        }
     }
 
     // ------------------------------------------------------------- ending ---
