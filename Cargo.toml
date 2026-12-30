@@ -13,7 +13,7 @@ edition = "2024"
 anyhow = "1"
 base64 = "0.23"
 bytes = "1"
-deadpool-postgres = "0.14"
+deadpool-postgres = "0.15"
 earshot = "2"
 # The VAD before Dec 9, selectable with VAD_MODEL=earshot12.
 earshot1 = { package = "earshot", version = "1.2" }

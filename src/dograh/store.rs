@@ -123,6 +123,10 @@ impl Store {
     /// connections is noticed. A few connections are opened up front. ponytail: no TLS to Postgres
     /// (Dograh's DB is on the private network); add tokio-postgres-rustls if not.
     pub async fn open_with(url: &str, max_conns: usize, wait: Duration) -> Result<Self> {
+        // Without a database name tokio-postgres connects to one named after the user: the ping passes there and every
+        // call fails on missing tables. deadpool-postgres refused it until 0.15; we still do.
+        let pg: tokio_postgres::Config = url.parse().context("dograh: database address")?;
+        anyhow::ensure!(pg.get_dbname().is_some_and(|d| !d.is_empty()), "dograh: the database address has no database name");
         let mut cfg = deadpool_postgres::Config::new();
         cfg.url = Some(url.to_string());
         cfg.keepalives_idle = Some(Duration::from_secs(30));
@@ -315,6 +319,18 @@ mod tests {
         let (i, _, w) = call_limits("{nope");
         assert_eq!(i, DEFAULT_IDLE_TIMEOUT);
         assert!(w.unwrap().contains("unreadable"));
+    }
+
+    #[tokio::test]
+    async fn an_address_without_a_database_name_is_refused_at_startup() {
+        // deadpool-postgres 0.15 would connect to a database named after the user instead, start, and fail every call.
+        let err = Store::open("postgres://dograh@127.0.0.1:1", 1).await.err().expect("refused");
+        assert!(format!("{err:#}").contains("no database name"), "{err:#}");
+        let err = Store::open("postgres://dograh@127.0.0.1:1/", 1).await.err().expect("refused");
+        assert!(format!("{err:#}").contains("no database name"), "{err:#}");
+        // Named, it gets past the check (and fails only to connect).
+        let err = Store::open("postgres://dograh@127.0.0.1:1/dograh", 1).await.err().expect("nothing listens");
+        assert!(!format!("{err:#}").contains("no database name"), "{err:#}");
     }
 
     #[test]
