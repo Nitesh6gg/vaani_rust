@@ -398,8 +398,8 @@ pub(super) struct AgentEnv {
     pub stt_url: String,
     pub tts_url: String,
     pub llm_reqs: Arc<Mutex<Vec<serde_json::Value>>>,
-    /// The mock STT's transcript sender, kept so its connection stays served.
-    _stt: mpsc::UnboundedSender<String>,
+    /// The mock STT's transcript sender (kept, too, so its connection stays served).
+    pub stt: mpsc::UnboundedSender<String>,
     _tts: Arc<TtsLog>,
 }
 
@@ -432,7 +432,7 @@ pub(super) async fn agent_env(schema: &str, tts_frames: usize, wf_config: &str) 
         ),
     )
     .await?;
-    Some(AgentEnv { store, db_url, stt_url, tts_url, llm_reqs, _stt: stt, _tts: tts })
+    Some(AgentEnv { store, db_url, stt_url, tts_url, llm_reqs, stt, _tts: tts })
 }
 
 /// A WebSocket URL that reaches `ws_url`'s server only `delay` after each connection is made (a slow Sarvam handshake;

@@ -18,6 +18,8 @@ The crate roots alias their neighbours (`use vaani_media as media;`), so paths r
   `interrupt.rs`, `timers.rs`, `turn.rs`), `vad.rs` (Earshot), `workflow.rs`, `backchannel.rs`,
   `calllog.rs` (Dograh's call-history events + summary), `recorder.rs` (mono mix + WAV), `recordings.rs` (`●`/`▸` reply router),
   `shards.rs` (media shards, `MEDIA_SHARDS`: N tasks with one 20 ms clock each stepping their calls; `Runner` picks shards or a task per call, and the `MediaMode`: with `SHARD_RECEIVE=1` the shard also reads each call's socket),
+  `amd.rs` (answering-machine detection on outbound calls, `AMD`/`AMD_LLM`: phrases, plain answers, an optional LLM classifier; acts only where
+  the workflow's Dograh "Voicemail Detection" is on),
   `talker.rs` (the talker gate, `BARGE_IN_TALKER_GATE`: this caller's own speech level, against which background voices are judged; `examples/talker_sim.rs` replays it on labelled `RECORD_CALLER_DIR` recordings)
 - `src/dograh/` — Postgres reads: `store.rs`, `workflow.rs`, `services.rs`, `tools.rs`, `template.rs`;
   writes: `run.rs` (`workflow_runs`); MinIO: `storage.rs` (SigV4), `recordings.rs` (clips via ffmpeg)

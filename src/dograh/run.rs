@@ -408,6 +408,9 @@ pub fn gathered_context(
         }
     }
     g.insert("call_tags".into(), Value::Array(tags));
+    if let Some(a) = &sum.amd {
+        g.insert("amd".into(), json!(a));
+    }
     (g, mapped)
 }
 
@@ -460,6 +463,16 @@ mod tests {
 
     fn map(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap()
+    }
+
+    /// AMD's verdict (shadow ones too) is kept in gathered_context, for the lab to find in Postgres.
+    #[test]
+    fn gathered_context_keeps_the_amd_verdict() {
+        let v = crate::agent::amd::Verdict { stage: "phrase", kind: "announcement", after_ms: 2400, acted: false };
+        let sum = Summary { amd: Some(v), ..Default::default() };
+        let (g, _) = gathered_context(&sum, None, &[], &|d| d.to_string());
+        assert_eq!(g["amd"], json!({"stage": "phrase", "kind": "announcement", "after_ms": 2400, "acted": false}));
+        assert!(!gathered_context(&Summary::default(), None, &[], &|d| d.to_string()).0.contains_key("amd"));
     }
 
     #[test]

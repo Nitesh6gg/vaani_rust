@@ -4,6 +4,7 @@
 
 use crate::{
     agent::{
+        amd::Amd,
         calllog, extract,
         handler::{AgentConfig, AgentIo, TransferFn},
         sttgate::GateConfig,
@@ -50,6 +51,8 @@ pub struct CallInfo {
 /// Everything a call needs before its media connection exists.
 pub struct Prepared {
     wf: LoadedWorkflow,
+    /// A call Vaani dialed: the only kind AMD runs on.
+    outbound: bool,
     stt: SttClient,
     stt_events: UnboundedReceiver<SttEvent>,
 }
@@ -88,7 +91,7 @@ pub async fn prepare(cfg: &Config, store: &Store, info: &CallInfo, cancel: &Canc
         cancel.clone(),
     )
     .await?;
-    Ok(Prepared { wf, stt, stt_events })
+    Ok(Prepared { wf, outbound: info.direction == "outbound", stt, stt_events })
 }
 
 impl Prepared {
@@ -112,7 +115,7 @@ impl Prepared {
         hangup: Arc<dyn Fn() + Send + Sync>,
         transfer: Option<TransferFn>,
     ) -> (AgentConfig, AgentIo) {
-        let Prepared { wf, stt, stt_events } = self;
+        let Prepared { wf, outbound, stt, stt_events } = self;
         let s = &wf.services;
         let mut llm = LlmClient::new(&s.llm.base_url, &s.llm.api_key, &s.llm.model);
         llm.retries = cfg.llm_retries;
@@ -136,7 +139,7 @@ impl Prepared {
             barge_in_min_speech: cfg.barge_in_min_speech,
             barge_in_guard: cfg.barge_in_guard,
             talker_gate: cfg.talker_gate,
-            amd: None,
+            amd: call_amd(cfg.amd.as_ref(), outbound, &wf.voicemail),
             record_caller: !cfg.record_caller_dir.is_empty(),
             post_cut_silence: cfg.post_cut_silence,
             stt_flush_after: cfg.stt_flush_after,
@@ -159,6 +162,17 @@ impl Prepared {
         };
         (agent, AgentIo { media, stt, stt_events })
     }
+}
+
+/// This call's AMD (`AMD`): outbound calls only; it may act where the workflow's Dograh "Voicemail Detection" is on,
+/// and that setting's prompt, if any, replaces the classifier's own.
+fn call_amd(amd: Option<&Amd>, outbound: bool, vd: &crate::dograh::VoicemailDetection) -> Option<Amd> {
+    let mut a = amd.filter(|_| outbound)?.clone();
+    a.act = vd.enabled;
+    if let Some(l) = a.llm.as_mut() {
+        l.prompt = vd.system_prompt.clone();
+    }
+    Some(a)
 }
 
 /// What a finished call hands to `PostCall::record`.
@@ -192,7 +206,7 @@ pub fn log_summary(id: &str, duration: Duration, s: &calllog::Summary, stats: &M
     tracing::info!(call_id = %id, component = "agent", event = "call.summary", duration_s = duration.as_secs_f64().round() as u64,
         disposition = s.end_reason.unwrap_or(calllog::USER_HANGUP), user_turns = s.user_turns, agent_replies = s.agent_replies,
         bargeins = s.barge_ins, pauses = s.pauses, false_interruptions = s.false_interruptions,
-        talker_ref_db = s.talker_ref_db,
+        talker_ref_db = s.talker_ref_db, amd = s.amd.and_then(|v| serde_json::to_string(&v).ok()),
         held_speech = s.held_speech, held_delivered = s.held_delivered, nodes = ?s.nodes_visited,
         recording_bytes = s.recording.pcm_len(), stt_audio_s = (s.stt_seconds * 10.0).round() / 10.0,
         reply_latency_p50_ms = p50, reply_latency_p95_ms = p95,
@@ -330,6 +344,23 @@ fn wav_to_8k(mut wav: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod caller_recording_tests {
     use super::*;
+
+    /// AMD runs only on outbound calls; Dograh's toggle decides whether it may act, and its prompt replaces ours.
+    #[test]
+    fn amd_is_outbound_only_and_acts_where_dograh_says() {
+        use crate::agent::amd::{Amd, AmdLlm, AmdMode};
+        use crate::dograh::VoicemailDetection;
+        let llm = Some(AmdLlm { timeout: Duration::from_secs(2), prompt: None });
+        let base = Amd { mode: AmdMode::On, window: Duration::from_secs(12), act: false, llm };
+        let on = VoicemailDetection { enabled: true, system_prompt: Some("Answer VOICEMAIL or CONVERSATION.".into()) };
+        assert_eq!(call_amd(Some(&base), false, &on), None, "inbound: never");
+        assert_eq!(call_amd(None, true, &on), None, "AMD=off");
+        let a = call_amd(Some(&base), true, &on).unwrap();
+        assert!(a.act);
+        assert_eq!(a.llm.unwrap().prompt.as_deref(), Some("Answer VOICEMAIL or CONVERSATION."));
+        let a = call_amd(Some(&base), true, &VoicemailDetection::default()).unwrap();
+        assert!(!a.act, "toggle off: logs only");
+    }
 
     #[tokio::test]
     async fn the_caller_recording_is_saved_under_the_call_id() {

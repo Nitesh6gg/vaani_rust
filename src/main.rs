@@ -95,6 +95,10 @@ async fn run(alt_timer: bool) -> Result<()> {
         recording_sample_rate = cfg.recording_sample_rate,
         "call media"
     );
+    if let Some(a) = &cfg.amd {
+        tracing::info!(event = "amd.config", mode = ?a.mode, window_s = a.window.as_secs(), llm = a.llm.is_some(),
+            llm_timeout_ms = a.llm.as_ref().map(|l| l.timeout.as_millis() as u64), "answering-machine detection on outbound calls");
+    }
     let cancel = CancellationToken::new();
 
     let mut store = dograh::Store::open_with(&cfg.dograh_db_url, cfg.dograh_db_max_conns, cfg.dograh_db_wait).await?;

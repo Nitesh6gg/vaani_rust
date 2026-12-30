@@ -45,6 +45,8 @@ pub struct LoadedWorkflow {
     /// From the workflow's settings; zero disables.
     pub idle_timeout: Duration,
     pub max_duration: Duration,
+    /// Dograh's "Voicemail Detection" setting: where AMD may act (`amd.rs`).
+    pub voicemail: VoicemailDetection,
     pub warnings: Vec<String>,
 }
 
@@ -200,8 +202,20 @@ impl Store {
         warnings.extend(w);
         let (idle_timeout, max_duration, w) = call_limits(&def_config);
         warnings.extend(w);
+        let (voicemail, w) = voicemail_detection(&def_config);
+        warnings.extend(w);
 
-        Ok(LoadedWorkflow { id: workflow_id, definition_id: def_id, org_id, workflow, services, idle_timeout, max_duration, warnings })
+        Ok(LoadedWorkflow {
+            id: workflow_id,
+            definition_id: def_id,
+            org_id,
+            workflow,
+            services,
+            idle_timeout,
+            max_duration,
+            voicemail,
+            warnings,
+        })
     }
 
     /// A store whose database is never reached (a pool that connects on first use, to nowhere), for tests of code that
@@ -298,6 +312,29 @@ pub fn call_limits(config_json: &str) -> (Duration, Duration, Option<String>) {
     (idle, max, None)
 }
 
+/// Dograh's "Voicemail Detection" setting (`workflow_configurations.voicemail_detection`). Only the two fields every
+/// Dograh version has are read; the rest (provider, model, windows, action) differ between versions.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct VoicemailDetection {
+    pub enabled: bool,
+    /// The classifier's prompt written in Dograh, in place of ours (blank: none).
+    pub system_prompt: Option<String>,
+}
+
+/// The setting from workflow_configurations; missing or unreadable is off. `use_workflow_llm: false` is warned about:
+/// the classifier always uses the workflow's own LLM.
+pub fn voicemail_detection(config_json: &str) -> (VoicemailDetection, Option<String>) {
+    let v = serde_json::from_str::<Value>(config_json).ok();
+    let Some(vd) = v.as_ref().and_then(|v| v.get("voicemail_detection")).filter(|vd| vd.is_object()) else {
+        return (VoicemailDetection::default(), None);
+    };
+    let enabled = vd.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let system_prompt = vd.get("system_prompt").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).map(String::from);
+    let warning = (enabled && vd.get("use_workflow_llm").and_then(Value::as_bool) == Some(false))
+        .then(|| "voicemail_detection.use_workflow_llm is false: Vaani's detector uses the workflow's own LLM all the same".to_string());
+    (VoicemailDetection { enabled, system_prompt }, warning)
+}
+
 /// A template_context_variables JSON object; anything else (empty, null,
 /// malformed) is no variables.
 fn template_vars(s: &str) -> Map<String, Value> {
@@ -319,6 +356,32 @@ mod tests {
         let (i, _, w) = call_limits("{nope");
         assert_eq!(i, DEFAULT_IDLE_TIMEOUT);
         assert!(w.unwrap().contains("unreadable"));
+    }
+
+    /// Only `enabled` and `system_prompt` are read, in both Dograh shapes (the `nitesh` branch's and upstream's); a
+    /// missing or unreadable setting is off.
+    #[test]
+    fn voicemail_detection_in_both_dograh_shapes() {
+        let nitesh = r#"{"max_call_duration": 300, "voicemail_detection": {"enabled": true, "use_workflow_llm": true, "provider": "openai",
+            "model": "gpt-4.1", "system_prompt": "Answer CONVERSATION or VOICEMAIL.", "long_speech_timeout": 8}}"#;
+        let (v, w) = voicemail_detection(nitesh);
+        assert_eq!((v.enabled, v.system_prompt.as_deref(), w), (true, Some("Answer CONVERSATION or VOICEMAIL."), None));
+        let upstream = r#"{"voicemail_detection": {"enabled": true, "listening_window_ms": 1200, "classify_budget_ms": 3000,
+            "voicemail_action": "hangup"}}"#;
+        assert_eq!(voicemail_detection(upstream).0, VoicemailDetection { enabled: true, system_prompt: None });
+        for off in [
+            "",
+            "{nope",
+            "{}",
+            r#"{"voicemail_detection": 5}"#,
+            r#"{"voicemail_detection": {"enabled": "yes"}}"#,
+            r#"{"voicemail_detection": {"enabled": false, "system_prompt": "x"}}"#,
+        ] {
+            assert!(!voicemail_detection(off).0.enabled, "{off}");
+        }
+        assert_eq!(voicemail_detection(r#"{"voicemail_detection": {"enabled": true, "system_prompt": "  "}}"#).0.system_prompt, None);
+        let (v, w) = voicemail_detection(r#"{"voicemail_detection": {"enabled": true, "use_workflow_llm": false, "model": "x"}}"#);
+        assert!(v.enabled && w.unwrap().contains("use_workflow_llm"));
     }
 
     #[tokio::test]

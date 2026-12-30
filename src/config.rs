@@ -2,6 +2,7 @@
 //! any parent is loaded first; real env vars win). Same variable names as the
 //! Go server. Model/provider settings are NOT here: they come from Dograh.
 
+use crate::agent::amd::{Amd, AmdLlm, AmdMode};
 use crate::agent::talker::{GateMode, TalkerGate};
 use crate::agent::vad::{Loudness, VadModel};
 use anyhow::{Context, Result, bail};
@@ -148,6 +149,9 @@ pub struct Config {
     /// BARGE_IN_TALKER_GATE: `None` (off, the default) or the talker gate, which judges speech over the agent and its
     /// transcript against this caller's own level (`agent::talker`).
     pub talker_gate: Option<TalkerGate>,
+    /// AMD (+ AMD_LLM, AMD_WINDOW_SECONDS, AMD_LLM_TIMEOUT_MS): answering-machine detection on outbound calls; `None` (off,
+    /// the default). Its `act` and classifier prompt are each workflow's, from Dograh (`callagent`).
+    pub amd: Option<Amd>,
     /// RECORD_CALLER_DIR: also save each call's caller-only audio there as `<call_id>-caller.wav` (for the lab; empty =
     /// off, the default).
     pub record_caller_dir: String,
@@ -332,6 +336,12 @@ impl Config {
                 get_num("BARGE_IN_TALKER_DB", 12.0)?,
                 get_num("BARGE_IN_TALKER_FLOOR_DBFS", -38.0)?,
                 get_num("BARGE_IN_TALKER_CEILING_DBFS", -22.0)?,
+            )?,
+            amd: parse_amd(
+                &get("AMD", "off"),
+                &get("AMD_LLM", "off"),
+                get_num("AMD_WINDOW_SECONDS", 12)?,
+                get_num("AMD_LLM_TIMEOUT_MS", 2000)?,
             )?,
         };
         c.validate()?;
@@ -523,6 +533,30 @@ fn parse_talker_gate(mode: &str, offset_db: f32, floor_db: f32, ceiling_db: f32)
     Ok(Some(TalkerGate { mode, offset_db, floor_db, ceiling_db }))
 }
 
+/// AMD ("off", "shadow" or "on"), AMD_LLM ("off" or "on": the classifier), AMD_WINDOW_SECONDS (4-30) and
+/// AMD_LLM_TIMEOUT_MS (500-5000).
+fn parse_amd(mode: &str, llm: &str, window_secs: u64, timeout_ms: u64) -> Result<Option<Amd>> {
+    let mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => return Ok(None),
+        "shadow" => AmdMode::Shadow,
+        "on" => AmdMode::On,
+        _ => bail!("config: AMD must be off, shadow or on, got {mode:?}"),
+    };
+    let llm = match llm.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => false,
+        "on" => true,
+        _ => bail!("config: AMD_LLM must be off or on, got {llm:?}"),
+    };
+    if !(4..=30).contains(&window_secs) {
+        bail!("config: AMD_WINDOW_SECONDS must be 4 to 30, got {window_secs}");
+    }
+    if !(500..=5000).contains(&timeout_ms) {
+        bail!("config: AMD_LLM_TIMEOUT_MS must be 500 to 5000, got {timeout_ms}");
+    }
+    let llm = llm.then_some(AmdLlm { timeout: Duration::from_millis(timeout_ms), prompt: None });
+    Ok(Some(Amd { mode, window: Duration::from_secs(window_secs), act: false, llm }))
+}
+
 /// TOKIO_WORKER_THREADS as tokio reads it (unset or not a number: tokio's default).
 fn worker_threads() -> Option<usize> {
     env::var("TOKIO_WORKER_THREADS").ok().and_then(|v| v.trim().parse().ok())
@@ -612,6 +646,7 @@ impl Config {
             sip_dtmf: false,
             narrowband: Narrowband::default(),
             talker_gate: None,
+            amd: None,
             record_caller_dir: String::new(),
             recording_sample_rate: 16000,
         }
@@ -655,6 +690,26 @@ mod tests {
         assert!(parse_shard_receive("1"));
         assert!(!parse_shard_receive("0"));
         assert!(parse_shard_receive(" 1 "));
+    }
+
+    #[test]
+    fn amd_parses_its_four_settings() {
+        assert_eq!(parse_amd("off", "on", 12, 2000).unwrap(), None);
+        assert_eq!(parse_amd("", "", 12, 2000).unwrap(), None);
+        let a = parse_amd(" Shadow ", "off", 12, 2000).unwrap().unwrap();
+        assert_eq!((a.mode, a.window, a.act, a.llm), (AmdMode::Shadow, Duration::from_secs(12), false, None));
+        let a = parse_amd("on", "ON", 20, 1500).unwrap().unwrap();
+        assert_eq!((a.mode, a.llm.map(|l| l.timeout)), (AmdMode::On, Some(Duration::from_millis(1500))));
+        for (m, l, w, t) in [
+            ("x", "off", 12, 2000),
+            ("on", "yes", 12, 2000),
+            ("on", "off", 3, 2000),
+            ("on", "off", 31, 2000),
+            ("on", "on", 12, 499),
+            ("on", "on", 12, 5001),
+        ] {
+            assert!(parse_amd(m, l, w, t).is_err(), "{m} {l} {w} {t}");
+        }
     }
 
     #[test]

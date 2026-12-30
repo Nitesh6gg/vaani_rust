@@ -177,15 +177,48 @@ async fn an_answered_outbound_call_runs_the_agent_on_the_dialers_run() {
 /// before the agent has returned.
 #[tokio::test]
 async fn a_dead_air_outbound_call_reports_its_end_reason() {
-    use crate::ari::outbound::Outcome;
+    let out = agent_ended_outbound("t_outbound_dead_air", "{}", |c| c.no_caller_audio = Duration::from_millis(300), None).await;
+    let Some(out) = out else { return eprintln!("skipped: DOGRAH_TEST_DB_URL not set") };
+    assert_eq!(out, crate::ari::outbound::Outcome { status: "no_caller_audio", ..crate::ari::outbound::Outcome::connected() });
+}
+
+/// AMD on, and the workflow's Dograh "Voicemail Detection" on: a carrier's announcement ends the call, reported with
+/// its status for the dialer to retry as unanswered.
+#[tokio::test]
+async fn a_carrier_announcement_on_an_outbound_call_reports_its_status() {
+    use crate::agent::amd::{Amd, AmdMode};
+    let amd = Amd { mode: AmdMode::On, window: Duration::from_secs(12), act: false, llm: None };
+    let out = agent_ended_outbound(
+        "t_outbound_amd",
+        r#"{"voicemail_detection": {"enabled": true}}"#,
+        move |c| {
+            c.no_caller_audio = Duration::ZERO;
+            c.amd = Some(amd);
+        },
+        Some("आप जिस नंबर पर कॉल कर रहे हैं वह अभी बंद है"),
+    )
+    .await;
+    let Some(out) = out else { return eprintln!("skipped: DOGRAH_TEST_DB_URL not set") };
+    assert_eq!(out, crate::ari::outbound::Outcome { status: "carrier_announcement", ..crate::ari::outbound::Outcome::connected() });
+}
+
+/// Dials workflow 42 (Dograh settings `wf_config`) through the mock Asterisk, feeds the callee's digital silence and,
+/// once the agent has spoken, the transcript `say`; returns the outcome once the agent has hung up. `None` without
+/// DOGRAH_TEST_DB_URL.
+async fn agent_ended_outbound(
+    schema: &str,
+    wf_config: &str,
+    tweak: impl FnOnce(&mut Config),
+    say: Option<&str>,
+) -> Option<crate::ari::outbound::Outcome> {
     use crate::dograh::campaign::{Campaign, QueuedRun};
     let _ = crate::ai::crypto_provider().install_default();
     let (tts_url, _tts) = mock_tts(10).await;
-    let (stt_url, _stt_tx, _stt_audio, _) = mock_stt().await;
-    let (llm_url, _llm_reqs) = mock_llm(|_| sse("Namaste.")).await;
+    let (stt_url, stt_tx, _stt_audio, _) = mock_stt().await;
+    let (llm_url, llm_reqs) = mock_llm(|_| sse("Namaste.")).await;
     let (ari_url, log, mut ext_req) = mock_ari().await;
-    let Some((store, db_url)) = Store::for_test(
-        "t_outbound_dead_air",
+    let (store, db_url) = Store::for_test(
+        schema,
         &format!(
             r#"{CAMPAIGN_SCHEMA}
             CREATE TABLE user_configurations (id serial PRIMARY KEY, user_id int, configuration jsonb);
@@ -193,18 +226,15 @@ async fn a_dead_air_outbound_call_reports_its_end_reason() {
               "llm": {{"provider":"speaches","base_url":"{llm_url}","api_key":"k","model":"m"}},
               "stt": {{"provider":"sarvam","api_key":"k"}}, "tts": {{"provider":"sarvam","api_key":"k"}}}}');
             INSERT INTO workflows (id, user_id, organization_id) VALUES (42, 7, 3);
-            INSERT INTO workflow_definitions (workflow_id, workflow_json, is_current)
-              VALUES (42, '{{"nodes":[{{"id":"1","type":"startCall","data":{{"name":"Start","prompt":"Greet","is_start":true}}}}]}}', true);"#
+            INSERT INTO workflow_definitions (workflow_id, workflow_json, workflow_configurations, is_current)
+              VALUES (42, '{{"nodes":[{{"id":"1","type":"startCall","data":{{"name":"Start","prompt":"Greet","is_start":true}}}}]}}', '{wf_config}', true);"#
         ),
     )
-    .await
-    else {
-        return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
-    };
+    .await?;
     let mut cfg = Config::for_test(&db_url);
     cfg.stt_ws_url = stt_url;
     cfg.tts_ws_url = tts_url;
-    cfg.no_caller_audio = Duration::from_millis(300);
+    tweak(&mut cfg);
     let mgr = Manager::new(Ari::new(&ari_url, "u", "p", "vaani"), Arc::new(cfg), store.clone());
     let run = store
         .create_outbound_run(&Campaign { workflow_id: 42, ..Default::default() }, &QueuedRun::default(), "+919876543210", "0739999")
@@ -231,8 +261,11 @@ async fn a_dead_air_outbound_call_reports_its_end_reason() {
         }
     });
     tokio::spawn(async move { while audiosocket::read_frame(&mut rd, false).await.is_ok() {} });
+    if let Some(text) = say {
+        wait_for("the agent's first reply", || !llm_reqs.lock().unwrap().is_empty()).await;
+        stt_tx.send(format!(r#"{{"type":"data","data":{{"transcript":"{text}"}}}}"#)).unwrap();
+    }
     wait_for("the agent's hangup", || logged(&log, &format!("DELETE /ari/channels/{id}"))).await;
     mgr.on_event(Event::StasisEnd { channel: channel(&id) });
-    let out = tokio::time::timeout(Duration::from_secs(5), done.recv()).await.unwrap().unwrap();
-    assert_eq!(out, Outcome { status: "no_caller_audio", ..Outcome::connected() });
+    Some(tokio::time::timeout(Duration::from_secs(5), done.recv()).await.unwrap().unwrap())
 }

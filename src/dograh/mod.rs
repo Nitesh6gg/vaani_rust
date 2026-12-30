@@ -13,4 +13,4 @@ pub mod tools;
 pub mod trunks;
 pub mod workflow;
 
-pub use store::{LoadedWorkflow, Store};
+pub use store::{LoadedWorkflow, Store, VoicemailDetection};

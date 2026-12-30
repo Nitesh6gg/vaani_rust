@@ -104,6 +104,10 @@ step below where cause 34 appears.
 7. Busy and no-answer are retried (new row `<source>_retry_<n>`, due after `retry_delay_seconds`)
    up to `max_retries`; when they are used up `failed_rows` goes up. Only failed and rejected
    count against the circuit breaker.
+8. **Connected, but no conversation**: dead air (`no_caller_audio`, `caller_cannot_hear`) and a carrier's
+   announcement (`carrier_announcement`, from `AMD`) are retried as no-answer; a voicemail (`voicemail_detected`,
+   from `AMD` or the LLM's own `end_call` with a voicemail reason) under `retry_on_voicemail`. `campaign.finished`
+   logs it as `end_status`.
 
 ## Trunk routing by caller ID
 
@@ -163,7 +167,8 @@ agent are completed as not connected. Slots of crashed calls expire from Redis a
 ## Limits to know
 
 - One Vaani instance per set of campaigns.
-- No answering-machine detection (`retry_on_voicemail` has nothing to act on).
+- Answering-machine detection (`AMD`, README) reads transcripts only: no beep detection, and a voicemail whose greeting
+  says nothing recognisable is answered like a person (with `AMD_LLM=on`, the classifier may still catch it).
 - Vaani does not debit Dograh's wallet; the wallet check only stops a campaign whose wallet is already empty.
 - A call longer than 20 minutes stops counting toward its organization's limit (Dograh's stale-slot
   rule); consider `MAX_CALL_DURATION_SECONDS`.

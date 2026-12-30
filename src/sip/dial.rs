@@ -901,6 +901,26 @@ mod tests {
         assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "agent");
     }
 
+    /// AMD on, and the workflow's Dograh "Voicemail Detection" on: a carrier's announcement ends the call (BYE from
+    /// the agent), reported with its status for the dialer to retry as unanswered.
+    #[tokio::test]
+    async fn a_carrier_announcement_ends_the_call_with_its_status() {
+        use crate::agent::amd::{Amd, AmdMode};
+        let amd = Amd { mode: AmdMode::On, window: Duration::from_secs(12), act: false, llm: None };
+        let Some(mut a) =
+            answered_with("t_sip_amd", ANSWER, 10, r#"{"voicemail_detection": {"enabled": true}}"#, |c| c.amd = Some(amd)).await
+        else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let id = a.r.dial(Duration::from_secs(30)).await.unwrap();
+        poll_until("the agent's first reply", || !a.llm_reqs.lock().unwrap().is_empty()).await;
+        a._env.stt.send(r#"{"type":"data","data":{"transcript":"आप जिस नंबर पर कॉल कर रहे हैं वह अभी बंद है"}}"#.into()).unwrap();
+        let o = tokio::time::timeout(Duration::from_secs(5), a.r.outcomes.recv()).await.expect("the call never ended").unwrap();
+        assert_eq!(o, Outcome { status: "carrier_announcement", ..Outcome::connected() });
+        assert_eq!(logs::wait_for(&id, "sip.bye").await["who"], "agent");
+        assert_eq!(logs::wait_for(&id, "amd.verdict").await["kind"], "announcement");
+    }
+
     #[tokio::test]
     async fn keys_pressed_on_a_dialled_call_are_logged() {
         let Some(a) = answered_with("t_sip_dtmf", ANSWER, 10, "{}", |c| c.sip_dtmf = true).await else {

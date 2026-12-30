@@ -1717,16 +1717,34 @@ async fn the_classifier_ends_a_call_it_judges_voicemail() {
 }
 
 /// Uncertain, garbage, or no answer in time: the call goes on, and the person's turn is answered meanwhile (the
-/// agent never waits for the classifier).
-#[tokio::test]
+/// agent never waits for the classifier). Multi-threaded: the late classifier's mock sleeps on its own thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_doubtful_classifier_leaves_the_call_alone() {
-    for (answer, timeout) in [("uncertain", 2000), ("machine", 2000), ("voicemail", 0)] {
-        let mut r = amd_rig(amd(AmdMode::On, true, Some(Duration::from_millis(timeout))), answer).await;
+    for (answer, late) in [("uncertain", false), ("machine", false), ("voicemail", true)] {
+        let a = amd(AmdMode::On, true, Some(Duration::from_millis(300)));
+        let wf = Workflow { start: 0, nodes: vec![Node { greeting: "Namaste.".into(), ..start_node() }] };
+        let mut r = rig_tuned(
+            wf,
+            10,
+            move |req| {
+                if !is_classifier(req) {
+                    return sse("Ji, boliye.");
+                }
+                if late {
+                    std::thread::sleep(Duration::from_secs(1)); // past the 300 ms deadline
+                }
+                sse(&format!(r#"{{"answer": "{answer}"}}"#))
+            },
+            move |c| c.amd = Some(a),
+        )
+        .await;
+        assert_eq!(collect_tone(&mut r, 10, Duration::from_secs(3)).await, 10, "the greeting plays");
         say(&mut r, DOUBTFUL).await;
         assert!(drain_until(&mut r, Duration::from_secs(2), |r| turn_requests(r) == 1).await, "{answer}: the turn is answered");
-        assert_eq!(r.hangups.load(SeqCst), 0, "{answer}/{timeout}");
+        drain_until(&mut r, Duration::from_millis(1200), |_| false).await; // the late answer has come and gone
+        assert_eq!(r.hangups.load(SeqCst), 0, "{answer}");
         let (s, _) = ended(r).await;
-        assert_eq!((s.end_reason, s.amd), (None, None), "{answer}/{timeout}");
+        assert_eq!((s.end_reason, s.amd), (None, None), "{answer}");
     }
 }
 
