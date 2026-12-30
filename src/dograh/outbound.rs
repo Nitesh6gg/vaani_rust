@@ -57,6 +57,9 @@ pub const STATUS_BUSY: &str = "busy";
 pub const STATUS_NO_ANSWER: &str = "no-answer";
 pub const STATUS_REJECTED: &str = "rejected";
 pub const STATUS_FAILED: &str = "failed";
+/// A SIP 480 from the network (phone switched off, out of coverage): only a direct SIP dial sees it, as Asterisk
+/// reports a 480 as cause 19 (no-answer). Retried as no-answer; disposition UNAVAILABLE.
+pub const STATUS_UNAVAILABLE: &str = "unavailable";
 
 /// The status an Asterisk hangup cause of an unanswered call stands for, as Dograh does: 17 busy, 19 no
 /// answer, 21 rejected, anything else failed.
@@ -284,6 +287,7 @@ mod tests {
             [STATUS_BUSY, STATUS_NO_ANSWER, STATUS_REJECTED, STATUS_FAILED, STATUS_FAILED]
         );
         assert_eq!(not_connected_disposition("no-answer"), "NO_ANSWER");
+        assert_eq!(not_connected_disposition(STATUS_UNAVAILABLE), "UNAVAILABLE");
         assert_eq!(not_connected_disposition("rejected"), "REJECTED");
         assert_eq!(not_connected_disposition("some-thing"), "SOME_THING");
     }
@@ -313,11 +317,11 @@ mod tests {
     #[tokio::test]
     async fn a_not_connected_run_keeps_the_sip_result() {
         let Some(store) = one_run("t_not_connected_sip").await else { return eprintln!("skipped: DOGRAH_TEST_DB_URL not set") };
-        store.mark_not_connected(1, 3, &unanswered(STATUS_NO_ANSWER, 19, 480, "")).await.unwrap();
+        store.mark_not_connected(1, 3, &unanswered(STATUS_UNAVAILABLE, 19, 480, "")).await.unwrap();
         let g = gathered(&store).await;
         assert_eq!(g["telephony"], json!({"sip_code": 480, "q850_cause": 19, "detail": null}));
-        assert_eq!(g["call_tags"], json!(["not_connected", "telephony_no-answer"]));
-        assert_eq!(g["call_disposition"], "NO_ANSWER");
+        assert_eq!(g["call_tags"], json!(["not_connected", "telephony_unavailable"]));
+        assert_eq!(g["call_disposition"], "UNAVAILABLE");
     }
 
     #[tokio::test]

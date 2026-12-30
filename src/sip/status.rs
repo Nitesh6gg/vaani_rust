@@ -2,7 +2,7 @@
 //! (`hangup_sip2cause`), so a call's status is the same whether Asterisk or Vaani placed it.
 
 use crate::ari::outbound::Outcome;
-use crate::dograh::outbound::{STATUS_FAILED, STATUS_NO_ANSWER, status_for_cause};
+use crate::dograh::outbound::{STATUS_FAILED, STATUS_NO_ANSWER, STATUS_UNAVAILABLE, status_for_cause};
 
 /// chan_sip's `hangup_sip2cause` (Asterisk 20), case for case.
 #[allow(clippy::match_overlapping_arm)] // the named codes first, then chan_sip's default ranges
@@ -39,7 +39,8 @@ pub enum Final {
 }
 
 /// The dialer's outcome of an unanswered INVITE. After our own CANCEL (the ring timeout) every final is a
-/// no-answer, as Asterisk reports a dial it timed out (server225 answers our CANCEL with 603, not 487).
+/// no-answer, as Asterisk reports a dial it timed out (server225 answers our CANCEL with 603, not 487). A 480 the
+/// network sent by itself is `unavailable` (its cause stays chan_sip's 19).
 pub fn outcome_for(f: Final, after_cancel: bool) -> Outcome {
     let sip_code = match f {
         Final::Code(c) => c,
@@ -50,6 +51,7 @@ pub fn outcome_for(f: Final, after_cancel: bool) -> Outcome {
     }
     match f {
         Final::NoResponse => Outcome { detail: "no_response", ..Outcome::unanswered(STATUS_FAILED, 0) },
+        Final::Code(480) => Outcome { sip_code: 480, ..Outcome::unanswered(STATUS_UNAVAILABLE, 19) },
         Final::Code(c) => {
             let cause = sip_to_cause(c);
             Outcome { sip_code: c, ..Outcome::unanswered(status_for_cause(cause), cause) }
@@ -64,7 +66,7 @@ mod tests {
     #[test]
     fn codes_seen_in_production_map_as_asterisk_does() {
         for (code, cause, status) in [
-            (480, 19, "no-answer"),
+            (480, 19, "unavailable"),
             (603, 21, "rejected"),
             (487, 127, "failed"),
             (408, 18, "failed"),

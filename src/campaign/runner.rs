@@ -10,7 +10,7 @@ use crate::{
     dograh::{
         Store,
         campaign::{Campaign, DialCheck, QueuedRun, RunState},
-        outbound::{DialSettings, STATUS_BUSY, STATUS_FAILED, STATUS_NO_ANSWER, STATUS_REJECTED},
+        outbound::{DialSettings, STATUS_BUSY, STATUS_FAILED, STATUS_NO_ANSWER, STATUS_REJECTED, STATUS_UNAVAILABLE},
         trunks::Route,
     },
     metrics,
@@ -129,7 +129,7 @@ fn phone_of(vars: &serde_json::Map<String, Value>) -> String {
 fn retry_reason(status: &str) -> Option<&'static str> {
     match status {
         STATUS_BUSY => Some("busy"),
-        STATUS_NO_ANSWER => Some("no_answer"),
+        STATUS_NO_ANSWER | STATUS_UNAVAILABLE => Some("no_answer"),
         _ => None,
     }
 }
@@ -1375,6 +1375,29 @@ mod tests {
         };
         wait_for("the call", || r.placer.count() == 1).await;
         r.placer.end(0, out(true, "no_caller_audio", 0));
+        wait_for("the retry to be dialed", || r.placer.count() == 2).await;
+        let placed = r.placer.placed.lock().unwrap();
+        assert_eq!((&placed[1].5["is_retry"], &placed[1].5["retry_reason"]), (&json!(true), &json!("no_answer")));
+    }
+
+    #[test]
+    fn statuses_map_to_retry_settings() {
+        assert_eq!(
+            [STATUS_BUSY, STATUS_NO_ANSWER, STATUS_UNAVAILABLE, STATUS_REJECTED, STATUS_FAILED].map(retry_reason),
+            [Some("busy"), Some("no_answer"), Some("no_answer"), None, None]
+        );
+    }
+
+    /// A 480 from the network (phone switched off or out of coverage) is retried under `retry_on_no_answer`: the
+    /// phone is often back on later.
+    #[tokio::test]
+    async fn an_unavailable_phone_is_retried_as_no_answer() {
+        let retry = r#"{"max_retries": 1, "retry_delay_seconds": 1}"#;
+        let Some(r) = rig("t_runner_unavailable", &["+911"], retry, "{}", "", Some(5)).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
+        };
+        wait_for("the call", || r.placer.count() == 1).await;
+        r.placer.end(0, out(false, "unavailable", 19));
         wait_for("the retry to be dialed", || r.placer.count() == 2).await;
         let placed = r.placer.placed.lock().unwrap();
         assert_eq!((&placed[1].5["is_retry"], &placed[1].5["retry_reason"]), (&json!(true), &json!("no_answer")));

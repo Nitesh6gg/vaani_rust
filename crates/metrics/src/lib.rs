@@ -27,9 +27,9 @@ pub static REDIS_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static CAMPAIGN_RETRIES: AtomicU64 = AtomicU64::new(0);
 pub static CAMPAIGNS_COMPLETED: AtomicU64 = AtomicU64::new(0);
 pub static CAMPAIGN_CALLS_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
-/// `vaani_campaign_outcomes_total{status}`: connected, busy, no-answer, rejected, failed.
-pub static CAMPAIGN_OUTCOMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-const OUTCOME_LABELS: [&str; 5] = ["connected", "busy", "no-answer", "rejected", "failed"];
+/// `vaani_campaign_outcomes_total{status}`: connected, busy, no-answer, unavailable, rejected, failed.
+pub static CAMPAIGN_OUTCOMES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const OUTCOME_LABELS: [&str; 6] = ["connected", "busy", "no-answer", "unavailable", "rejected", "failed"];
 /// `vaani_campaign_pauses_total{reason}`: breaker, wallet, provider.
 pub static CAMPAIGN_PAUSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 const PAUSE_LABELS: [&str; 3] = ["breaker", "wallet", "provider"];
@@ -957,6 +957,7 @@ mod tests {
             "vaani_llm_ttft_ms_count{provider=\"prov-t\",model=\"llm-t\"} 0",
             "vaani_stt_endpoint_ms_count{provider=\"sarvam\",model=\"stt-t\"} 0",
             "vaani_tts_synthesis_ms_count{provider=\"sarvam\",model=\"tts-t\"} 0",
+            "vaani_campaign_outcomes_total{status=\"unavailable\"}",
         ] {
             assert!(m.contains(series), "{series} missing from\n{m}");
         }

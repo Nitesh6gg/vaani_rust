@@ -416,7 +416,7 @@ mod tests {
     #[tokio::test]
     async fn each_rejection_reports_its_status_once() {
         for (code, status) in [
-            (480, "no-answer"),
+            (480, "unavailable"),
             (603, "rejected"),
             (487, "failed"),
             (408, "failed"),

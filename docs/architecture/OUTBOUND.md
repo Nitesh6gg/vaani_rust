@@ -100,8 +100,10 @@ step below where cause 34 appears.
 6. **Not answered**: the hangup cause maps to a status as Dograh does: 17 busy, 19 no-answer,
    21 rejected, anything else failed. The run is completed as not connected (tags `not_connected`,
    `telephony_<status>`, disposition BUSY / NO_ANSWER / ..., through the organization's mapping).
+   A direct SIP dial (`TELEPHONY=sip`) that gets a 480 from the network (phone switched off, out of coverage) is
+   `unavailable` (disposition UNAVAILABLE, tag `telephony_unavailable`); over ARI a 480 is cause 19, no-answer.
    If Asterisk never reports, a watchdog (ring timeout + 5s) hangs the channel up and calls it no-answer.
-7. Busy and no-answer are retried (new row `<source>_retry_<n>`, due after `retry_delay_seconds`)
+7. Busy, no-answer and unavailable (as no-answer) are retried (new row `<source>_retry_<n>`, due after `retry_delay_seconds`)
    up to `max_retries`; when they are used up `failed_rows` goes up. Only failed and rejected
    count against the circuit breaker.
 8. **Connected, but no conversation**: dead air (`no_caller_audio`, `caller_cannot_hear`) and a carrier's
@@ -176,7 +178,7 @@ agent are completed as not connected. Slots of crashed calls expire from Redis a
 
 ## Metrics
 
-`vaani_campaign_dials_total`, `vaani_campaign_outcomes_total{status}` (connected, busy, no-answer,
+`vaani_campaign_dials_total`, `vaani_campaign_outcomes_total{status}` (connected, busy, no-answer, unavailable,
 rejected, failed), `vaani_campaign_retries_total`, `vaani_campaign_pauses_total{reason}` (breaker,
 wallet, provider), `vaani_campaigns_completed_total`, `vaani_campaign_calls_in_flight`. Logs carry
 `campaign_id`, `queued_run_id` and `run_id` with the events `campaign.dialed`, `campaign.finished`,
