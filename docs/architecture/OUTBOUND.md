@@ -100,7 +100,8 @@ step below where cause 34 appears.
 6. **Not answered**: the hangup cause maps to a status as Dograh does: 17 busy, 19 no-answer,
    21 rejected, anything else failed. The run is completed as not connected (tags `not_connected`,
    `telephony_<status>`, disposition BUSY / NO_ANSWER / ..., through the organization's mapping).
-   A direct SIP dial (`TELEPHONY=sip`) that gets a 480 from the network (phone switched off, out of coverage) is
+   A direct SIP dial (`TELEPHONY=sip`) that gets a 480 from the network (phone switched off, out of coverage, or the
+   callee declined: the network sends 480 for each) is
    `unavailable` (disposition UNAVAILABLE, tag `telephony_unavailable`); over ARI a 480 is cause 19, no-answer.
    If Asterisk never reports, a watchdog (ring timeout + 5s) hangs the channel up and calls it no-answer.
 7. Busy, no-answer and unavailable (as no-answer) are retried (new row `<source>_retry_<n>`, due after `retry_delay_seconds`)

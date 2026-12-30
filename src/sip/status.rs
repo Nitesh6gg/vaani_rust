@@ -40,7 +40,8 @@ pub enum Final {
 
 /// The dialer's outcome of an unanswered INVITE. After our own CANCEL (the ring timeout) every final is a
 /// no-answer, as Asterisk reports a dial it timed out (server225 answers our CANCEL with 603, not 487). A 480 the
-/// network sent by itself is `unavailable` (its cause stays chan_sip's 19).
+/// network sent by itself (switched off, out of coverage, or declined) is `unavailable` (its cause stays chan_sip's
+/// 19).
 pub fn outcome_for(f: Final, after_cancel: bool) -> Outcome {
     let sip_code = match f {
         Final::Code(c) => c,

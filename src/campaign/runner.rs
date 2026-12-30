@@ -1388,8 +1388,8 @@ mod tests {
         );
     }
 
-    /// A 480 from the network (phone switched off or out of coverage) is retried under `retry_on_no_answer`: the
-    /// phone is often back on later.
+    /// A 480 from the network (phone switched off, out of coverage, or the callee declined) is retried under
+    /// `retry_on_no_answer`: the callee is often reachable later.
     #[tokio::test]
     async fn an_unavailable_phone_is_retried_as_no_answer() {
         let retry = r#"{"max_retries": 1, "retry_delay_seconds": 1}"#;

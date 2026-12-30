@@ -33,8 +33,11 @@ A second engine on .88 (`~/amdcall.sh`: `TELEPHONY=sip`, peers file `voice_agent
 | 37932 | iPhone, answered | 183 at +1.9 s, answered at +12.2 s; 2 caller turns, 1 barge-in; the caller's BYE ended it (21 s) | audio both ways, 1,040 packets, 0 gaps; AMD `human` (`human_first`, 5.4 s); caller wait 1,139 / 1,539 ms (TTS cold); recording in MinIO |
 | 37933 | iPhone, not answered | the network forwarded it to voicemail, which answered at +13.3 s | AMD `voicemail` (phrase, 8.6 s, `acted=false`); the LLM went to End Call, so Dograh says **`user_qualified`** (workflow 27's End Call disposition) |
 | 37934 | switched off | 183 at +0.5 s, then the network's 480 at +25.6 s | `UNAVAILABLE`, tags `not_connected`, `telephony_unavailable`, `sip_code` 480, cause 19 (run 37931, the same phone on the earlier build: `NO_ANSWER`) |
+| 37935 | iPhone, declined | 183 at +2.0 s, then the network's 480 at +17.7 s | `UNAVAILABLE`, the same as switched off |
 
-An iPhone with voicemail on never gives BUSY: unanswered and declined calls both reach the voicemail, which answers.
+**`UNAVAILABLE` covers switched off, out of coverage and declined:** the network sends the same 480 (cause 19) for each,
+and neither the code nor the timing (17.7 s declined, 15 and 25.6 s switched off) nor a 180 Ringing (none of these calls
+had one) tells them apart. A call left ringing went to the voicemail instead (37933). None of the calls gave BUSY (486).
 Every run logged `run.usage_cycle_missing` (org 7 has no current Dograh usage cycle; a billing setting, not SIP).
 
 ## Gate 0: decide before the switch

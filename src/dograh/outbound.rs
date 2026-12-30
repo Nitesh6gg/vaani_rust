@@ -57,8 +57,9 @@ pub const STATUS_BUSY: &str = "busy";
 pub const STATUS_NO_ANSWER: &str = "no-answer";
 pub const STATUS_REJECTED: &str = "rejected";
 pub const STATUS_FAILED: &str = "failed";
-/// A SIP 480 from the network (phone switched off, out of coverage): only a direct SIP dial sees it, as Asterisk
-/// reports a 480 as cause 19 (no-answer). Retried as no-answer; disposition UNAVAILABLE.
+/// A SIP 480 from the network: the phone is switched off or out of coverage, or the callee declined (Indian
+/// networks send 480 for each; Dec 30 test calls). Only a direct SIP dial sees it, as Asterisk reports a 480 as
+/// cause 19 (no-answer). Retried as no-answer; disposition UNAVAILABLE.
 pub const STATUS_UNAVAILABLE: &str = "unavailable";
 
 /// The status an Asterisk hangup cause of an unanswered call stands for, as Dograh does: 17 busy, 19 no
