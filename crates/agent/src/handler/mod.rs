@@ -885,7 +885,8 @@ impl Agent {
             Event::Amd { kind, llm_answer, llm_ms } => {
                 if let Some(d) = self.amd.as_mut() {
                     let step = d.on_answer(kind, Instant::now());
-                    self.amd_step(step, "", Some((llm_ms, &llm_answer)));
+                    let heard = d.heard(); // what the classifier judged, for the log
+                    self.amd_step(step, &heard, Some((llm_ms, &llm_answer)));
                 }
             }
         }

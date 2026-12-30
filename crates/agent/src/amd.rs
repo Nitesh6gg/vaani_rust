@@ -371,6 +371,11 @@ impl Detector {
         Step::Nothing
     }
 
+    /// The window's finals so far, as one line.
+    pub fn heard(&self) -> String {
+        self.finals.join(" / ")
+    }
+
     /// Stage 3's request for what was said so far, and its deadline.
     pub fn request(&self) -> Option<(Vec<Message>, Duration)> {
         let l = self.cfg.llm.as_ref()?;
