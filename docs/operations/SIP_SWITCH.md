@@ -35,6 +35,11 @@ A second engine on .88 (`~/amdcall.sh`: `TELEPHONY=sip`, peers file `voice_agent
 | 37934 | switched off | 183 at +0.5 s, then the network's 480 at +25.6 s | `UNAVAILABLE`, tags `not_connected`, `telephony_unavailable`, `sip_code` 480, cause 19 (run 37931, the same phone on the earlier build: `NO_ANSWER`) |
 | 37935 | iPhone, declined | 183 at +2.0 s, then the network's 480 at +17.7 s | `UNAVAILABLE`, the same as switched off |
 
+Six more calls the same evening (runs 37936–37941: talker gate, `SIP_DTMF`, `NARROWBAND=tts`) all connected through
+`voice_agent_230` with audio both ways and 0 lost packets (`docs/performance/BENCHMARK.md`, "Direct SIP calls: 480, DTMF,
+narrowband TTS"). One attempt on workflow 56, which has no caller ID of its own, failed before dialing: the org's default
+number routes to `server225` (Gate 0, item 1).
+
 **`UNAVAILABLE` covers switched off, out of coverage and declined:** the network sends the same 480 (cause 19) for each,
 and neither the code nor the timing (17.7 s declined, 15 and 25.6 s switched off) nor a 180 Ringing (none of these calls
 had one) tells them apart. A call left ringing went to the voicemail instead (37933). None of the calls gave BUSY (486).

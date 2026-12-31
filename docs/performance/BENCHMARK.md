@@ -1291,6 +1291,40 @@ with-children entries (the 30th is 9.0%), so under 9% with the upsampling it cal
 with-children share wasn't read (the link to .88 dropped before that query). The largest self entries are now the VAD
 (earshot preprocess 5.5%, predict 4.3%), the resampler, and `Stepper::play` (3.5%).
 
+## Direct SIP calls: 480, DTMF, narrowband TTS (Dec 30, via voice_agent_230)
+
+Test engine on .88 (neon `f10f40d`, production untouched): `~/realcall.sh <tag> <number> [VAR=value ...]`, which is
+`~/amdcall.sh` (`TELEPHONY=sip`, peers file `voice_agent_230` only, campaigns off, AMD shadow, `VAD_MIN_DBFS=-45`,
+8 workers, alt timer, `MEDIA_SHARDS=auto`, `SHARD_RECEIVE=1`) plus the call's own settings; `WF=<id>` picks the workflow
+(default 27, org 7). Logs `~/real-<tag>.log`. The owner's mobiles; every call had audio both ways, 0 lost packets, a
+completed Dograh run with its recording in MinIO. LLM: Gemini 3.5 Flash Lite to run 37937, then
+`sarvam/sarvam-105b-conversations` (the owner switched org 7's model in Dograh).
+
+| Run | Call | Extra settings | Length | Reply p50 | Caller wait p50 / p95 | Caller RTP | Result |
+|---:|---|---|---:|---:|---|---|---|
+| 37932–37935 | answered, voicemail, switched off, declined | none | | | | | see `docs/operations/SIP_SWITCH.md`; 480 → `UNAVAILABLE` |
+| 37936 | T2: speakerphone | gate shadow, `SIP_DTMF=1` | 38 s | 879 ms | 1,339 / 1,579 ms | 548 packets (silence suppression) | keys 1 2 3 # logged |
+| 37937 | T3: soft voice | gate shadow, `SIP_DTMF=1`, `RTP_MEASURE=1` | 67 s | 700 ms | 1,120 / 1,520 ms | 3,321, jitter 0.03 ms (max 5.7) | keys 9 0 * logged |
+| 37938 | N1 | `NARROWBAND=tts` | 46 s | 740 ms | 1,179 / 1,539 ms | 2,294, jitter 0.04 ms | voice "same" (only the greeting was TTS) |
+| 37940 | N2 | `NARROWBAND=tts` | 74 s | 619 ms | 1,060 / 1,219 ms | 1,350 | voice "same" (every line TTS, ~41 s) |
+| 37941 | N3 | `NARROWBAND=tts`, gate shadow | 62 s | 659 ms | 1,099 / 1,239 ms | 3,094, jitter 0.05 ms | voice "same" (every line TTS, ~34 s) |
+
+- **DTMF over direct SIP (`SIP_DTMF=1`) works:** 7 of 7 keys arrived in order as RFC 4733 events from voice_agent_230
+  (`dtmf.key digit=… source="rtp"`). It logs only; the agent doesn't act on keys yet. `ARI_DTMF` not tried (needs the
+  ARI login).
+- **Narrowband TTS on real calls: the owner heard no difference, 3 of 3** (Gate C needs 20, listened to; `asterisk` leg
+  not tried, ARI only). Reply times were no slower than 16 kHz.
+- **Workflow 27 is mostly Dograh's recorded clips** (`recordings=[…]` on `turn.agent`); `NARROWBAND=tts` changes only
+  generated speech, so use a workflow without clips, or a model that ignores them (below), to hear it.
+- **`sarvam-105b-conversations` doesn't play clips:** it calls the clip id (`pio0efzp`, a misspelled `vsxxfi8z`) or an
+  invented `play_recording` as a tool (`tool.unknown`, ignored) and the line is spoken by TTS. Otherwise the calls
+  went normally (every question, the caller's name, End Call). Production's workflow 27 uses it from the next campaign.
+- **A workflow with no caller ID of its own dials from the org's first `from_numbers`** (…4524), which routes to
+  `server225`: with only `voice_agent_230` in the peers file the test call failed before dialing (`sip.peer_unknown`,
+  workflow 56). The test call creates its Dograh run before the routing check: run 37939 is `completed` with tags
+  `not_connected`, `telephony_failed` (no `sip_code`), so the failed attempt is recorded, not left open.
+- Every connected run logged `run.usage_cycle_missing` (org 7 has no Dograh usage cycle).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.

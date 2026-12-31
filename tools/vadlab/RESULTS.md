@@ -23,6 +23,36 @@ same audio. A stop with no Space held counts as false.
 - **Dec 23:** add the floor `VAD_MIN_DBFS=-45` on phone lines (see "Real calls · Dec 23"). In production since 18:29
   IST Dec 23 (systemd drop-in `vad-floor.conf`; `.env` doesn't set it).
 
+## Talker gate, real calls · Dec 26–30 (shadow; direct SIP via voice_agent_230)
+
+`BARGE_IN_TALKER_GATE=shadow` (offset 12 dB, the defaults): the gate learns the caller's own speech level from their
+answers and judges each pause and each transcript said over the agent (`talker_gate` = `pass` / `block` on
+`agent.barge_in.detected` and `stt.transcript`). Shadow only logs; nothing was blocked. Test engine on .88 (neon,
+`~/realcall.sh`, logs `~/real-*.log`), workflow 27, the tester's mobile handset; who spoke each line is the tester's own
+label. Earshot 1.2 @ 0.65, 200 ms, floor −45 as production.
+
+| Call | Run | Setting | Tester's lines over the agent | Background lines | Learned level |
+|---|---|---|---|---|---|
+| 1 · Dec 26 | 37926 | office, colleagues nearby | 6, at −9 to −24: **0 blocked** | 6, at −28 to −41: 3 blocked (4 at offset 9) | −23, then **−28** |
+| 2 · Dec 30 18:19 IST | 37936 | speakerphone on the desk | 3, at −15 to −17: **0 blocked** | "हाँ हाँ" −33: **blocked** | −19.2 |
+| 3 · Dec 30 22:19 IST | 37937 | soft voice, handset | 5, at −17 to −25: **0 blocked**, 0 false pauses | none | −24.6 → −20.6 |
+| N3 · Dec 30 22:43 IST | 37941 | another person talking nearby | 7, at −18 to −24: **0 blocked** | "यह तेरा भूत बना बना के बहुत मारेंगे" −36.5 and "हाँ" −44: **both blocked** | −19.0 → −21.5 |
+
+- **The gate never blocked the tester's voice** (21 lines over 4 calls) and would have stopped 6 of the 9 background
+  lines it judged. In N3 the background line really did cut the agent and became the caller's answer (shadow: not
+  blocked).
+- **Gap 1: nothing to compare against before the first answer.** Call 2's first caller turn, "वह अभी" (−29, not the
+  tester), came before any level was learned (`talker_gate="no_ref"`) and was taken as the answer; the agent asked the
+  name again.
+- **Gap 2: learning a background line.** Call 1 learned a colleague's line said while the agent listened: the level
+  moved from −23 to −28, letting quieter background through. Proposed (not built): don't learn a line the gate would
+  block; weight the level toward louder turns.
+- N2 (run 37940, gate off, a person nearby): 4 of the 5 pauses that started an interruption were at −29 to −42, the
+  tester's own at −15; the gate's verdicts weren't logged.
+- Also seen: a confirmed interruption keeps the agent silent until the STT's final transcript: 2.8–3.9 s on all 5 in N3,
+  7.3 s once in N2 (a long sentence). Not the gate.
+- Before `on`: fix both gaps, then a call with the gate `on`.
+
 ## Real calls · Dec 23 (direct SIP via voice_agent_230; Earshot 1.2 @ 0.65, 200 ms wait)
 
 Test engine on .88 (`TELEPHONY=sip`), same barge-in settings as production, tester on a mobile handset.
@@ -321,3 +351,4 @@ A fixed floor can miss a soft voice. That's what the 20-press test with soft spe
    pauses, and set `VAD_MIN_SNR_DB` / `VAD_MIN_DBFS` from them.
 2. Lab: save every session, so the sweep can replay it. A session with a video playing *and* Space presses is still
    missing.
+3. Talker gate: fix the two learning gaps ("Talker gate, real calls"), then real calls with `BARGE_IN_TALKER_GATE=on`.

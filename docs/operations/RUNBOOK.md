@@ -303,6 +303,22 @@ Checking a running engine: the `media.mode` line at start says `narrowband="aste
 `vaani_audiosocket_bytes_in_total` grows half as fast per call. Turning it off: unset it and restart.
 Before it goes on in production: Stage 0's facts on .88 (what Asterisk sends for `slin`, and that Sarvam accepts 8 kHz
 μ-law for the bulbul models in use), Gate B (load) and Gate C (20 real calls listened to), per the design.
+Gate C so far: `tts`, 3 real calls over direct SIP on Dec 30, the owner heard no difference (`BENCHMARK.md`, "Direct SIP
+calls: 480, DTMF, narrowband TTS"); `asterisk` not yet on a real call.
+
+## Key presses (`ARI_DTMF`, `SIP_DTMF`)
+Default 0. With `ARI_DTMF=1` the Asterisk bridges are `mixing,dtmf_events`; with `SIP_DTMF=1` a direct-SIP call accepts
+RFC 4733 telephone-event. Either way each key the caller presses is logged as `dtmf.key` (`digit`, `source`); the agent
+doesn't act on keys yet. `SIP_DTMF` verified on real calls (Dec 30: 7 of 7 keys via voice_agent_230); `ARI_DTMF` not yet.
+
+## Talker gate (`BARGE_IN_TALKER_GATE`)
+`off` (default), `shadow` or `on`. It learns the caller's own speech level from their answers and judges speech over the
+agent against it: below the caller's level minus `BARGE_IN_TALKER_DB` (12), clamped to `BARGE_IN_TALKER_FLOOR_DBFS` (−38)
+… `BARGE_IN_TALKER_CEILING_DBFS` (−22), is background. `shadow` only logs `talker_gate` (`pass`, `block`,
+`no_ref`) on `agent.barge_in.detected` and `stt.transcript`. Real calls, shadow, Dec 26–30: it never blocked the
+caller's voice (21 lines) and would have stopped 6 of 9 background lines (`tools/vadlab/RESULTS.md`, "Talker gate, real
+calls"). Not ready for `on`: it can't judge speech before the caller's first answer, and it can learn a background line
+as the caller's level.
 
 ## Known limits (see `docs/architecture/TECH_DEBT.md`, `docs/architecture/SYSTEM_DESIGN.md`)
 
@@ -310,3 +326,7 @@ Before it goes on in production: Stage 0's facts on .88 (what Asterisk sends for
 - Not safe to run several engines against the same campaigns yet: the startup recovery and the capacity counter assume one
   engine.
 - Post-call records not written within the shutdown wait are lost.
+- An LLM that calls a recorded clip's id as a tool instead of writing it in its reply (`sarvam-105b-conversations`,
+  Dec 30: `tool.unknown tool=pio0efzp` / `play_recording`) plays no clips; the line is spoken by TTS instead.
+- A confirmed interruption keeps the agent silent until the STT's final transcript of the caller's sentence: about 3 s
+  on real calls, 7.3 s once on a long sentence (Dec 30).
