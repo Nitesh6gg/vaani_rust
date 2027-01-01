@@ -2,18 +2,23 @@
 //! same audio.
 //!
 //!   cd tools/vadlab && cargo run --release      then open http://localhost:8790 (Chrome or Edge)
+//!   cargo run --release -- offline [--log engine.log] <caller.wav or folder>...   TinyASR on call recordings
+//!
+//! With `TINYASR_MODEL` and `TINYASR_VAD` set, a TinyASR lane transcribes each utterance the engine's STT gate would send
+//! (src/asr.rs).
 //!
 //! The detector code is the engine's own (crates/agent/src/vad.rs and sttgate.rs, compiled in here unchanged).
 
-#[path = "../../../crates/agent/src/vad.rs"]
-#[allow(dead_code)] // the engine's file; the lab picks its own models
-mod vad;
-#[path = "../../../crates/agent/src/sttgate.rs"]
-#[allow(dead_code)] // the engine's file; the lab doesn't use all of it
-mod sttgate;
+mod asr;
 mod dsp;
 mod lane;
 mod silero;
+#[path = "../../../crates/agent/src/sttgate.rs"]
+#[allow(dead_code)] // the engine's file; the lab doesn't use all of it
+mod sttgate;
+#[path = "../../../crates/agent/src/vad.rs"]
+#[allow(dead_code)] // the engine's file; the lab picks its own models
+mod vad;
 
 /// What vad.rs and sttgate.rs use from the engine's media module (crates/media/src/lib.rs), with the same values.
 mod media {
@@ -41,6 +46,32 @@ use axum::{
 };
 use lane::{Lane, LaneCfg};
 use serde_json::{Value, json};
+use std::sync::{Arc, OnceLock};
+
+/// TinyASR, loaded once at start (None: the lane is off); or why it couldn't load.
+static ASR: OnceLock<Result<Option<Arc<asr::Asr>>, String>> = OnceLock::new();
+
+fn asr_info() -> String {
+    match ASR.get() {
+        Some(Ok(Some(a))) => a.info(),
+        Some(Err(e)) => format!("TinyASR failed to load: {e}"),
+        _ => "TinyASR off: start vadlab with TINYASR_MODEL and TINYASR_VAD set (see src/asr.rs)".into(),
+    }
+}
+
+/// A decoding thread for one session: utterances in, results out, one at a time (so decode times don't share a core).
+fn decoder(asr: Arc<asr::Asr>) -> (std::sync::mpsc::Sender<asr::Utterance>, tokio::sync::mpsc::UnboundedReceiver<asr::Decoded>) {
+    let (tx, rx) = std::sync::mpsc::channel::<asr::Utterance>();
+    let (out, results) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for u in rx {
+            if out.send(asr.transcribe(&u)).is_err() {
+                return;
+            }
+        }
+    });
+    (tx, results)
+}
 
 const ADDR: &str = "127.0.0.1:8790";
 /// One frame on the wire: a label byte (1 = spacebar down) and 320 LE PCM16 samples at 16 kHz.
@@ -76,7 +107,24 @@ async fn session(mut ws: WebSocket) {
     let mut phone = dsp::PhoneLine::new();
     let mut phone_on = true;
     let mut pcm = vec![0i16; 320];
-    while let Some(Ok(msg)) = ws.recv().await {
+    let mut cut = asr::Utterances::default();
+    let (to_asr, mut from_asr) = match ASR.get() {
+        Some(Ok(Some(a))) => {
+            let (tx, rx) = decoder(a.clone());
+            (Some(tx), rx)
+        }
+        _ => (None, tokio::sync::mpsc::unbounded_channel().1),
+    };
+    loop {
+        let msg = tokio::select! {
+            m = ws.recv() => match m { Some(Ok(m)) => m, _ => return },
+            Some(d) = from_asr.recv() => {
+                if !reply(&mut ws, json!({"asr": d})).await {
+                    return;
+                }
+                continue;
+            }
+        };
         match msg {
             Message::Text(t) => {
                 let Ok(cmd) = serde_json::from_str::<Value>(t.as_str()) else { continue };
@@ -92,12 +140,19 @@ async fn session(mut ws: WebSocket) {
                 if cmd["reset"].as_bool() == Some(true) {
                     lanes = lanes.iter().map(|l| Lane::new(l.cfg.clone())).collect();
                     phone = dsp::PhoneLine::new();
+                    cut = asr::Utterances::default();
+                }
+                // The end of a replay or of the mic: transcribe what is still open.
+                if cmd["flush"].as_bool() == Some(true)
+                    && let (Some(tx), Some(u)) = (&to_asr, cut.finish())
+                {
+                    let _ = tx.send(u);
                 }
                 if cmd["defaults"].as_bool() == Some(true) {
                     lanes = defaults().into_iter().map(Lane::new).collect();
                 }
                 let stats: Vec<Value> = lanes.iter().map(Lane::stats_json).collect();
-                if !reply(&mut ws, json!({"st": stats, "phone": phone_on})).await {
+                if !reply(&mut ws, json!({"st": stats, "phone": phone_on, "asr_info": asr_info(), "asr_on": to_asr.is_some()})).await {
                     return;
                 }
             }
@@ -112,6 +167,11 @@ async fn session(mut ws: WebSocket) {
                         phone.process(&mut pcm);
                     }
                     let row: Vec<[f32; 4]> = lanes.iter_mut().enumerate().map(|(i, l)| l.frame(&pcm, label, i, &mut events)).collect();
+                    if let Some(tx) = &to_asr
+                        && let Some(u) = cut.frame(&pcm)
+                    {
+                        let _ = tx.send(u);
+                    }
                     frames.push(row);
                     labels.push(label);
                 }
@@ -128,6 +188,16 @@ async fn session(mut ws: WebSocket) {
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("offline") {
+        if let Err(e) = asr::offline(&args[2..]) {
+            eprintln!("vadlab offline: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let _ = ASR.set(asr::Asr::from_env().map(|a| a.map(Arc::new)));
+    println!("{}", asr_info());
     let app = Router::new()
         .route("/", get(|| async { Html(include_str!("../index.html")) }))
         .route("/ws", get(|ws: WebSocketUpgrade| async { ws.on_upgrade(session).into_response() }));

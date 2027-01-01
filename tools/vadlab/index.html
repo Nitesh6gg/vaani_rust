@@ -139,6 +139,14 @@
     <div id="warnings"></div>
   </div>
 
+  <div class="card">
+    <h2>TinyASR (Telegram), offline speech-to-text</h2>
+    <p class="muted small" id="asrInfo">TinyASR off.</p>
+    <p class="small">Each stretch the engine's STT gate would send Sarvam is transcribed on this machine when it ends (one CPU core).
+      <b>Speed</b> = seconds of audio per second of decoding; above ~10x it keeps up comfortably.</p>
+    <table><thead><tr><th>At</th><th>Audio</th><th>Decode</th><th>Speed</th><th>Text</th></tr></thead><tbody id="asrRows"></tbody></table>
+  </div>
+
   <div class="legend">
     <span><i class="sw" style="background:var(--prob)"></i>speech probability (0 to 1)</span>
     <span><i class="dash" style="border-color:var(--thr)"></i>sensitivity threshold</span>
@@ -205,6 +213,16 @@ function connect() {
 function sendFrames(buf) { return new Promise(r => { waiters.push(r); ws.send(buf); }); }
 
 function onReply(m) {
+  if (m.asr_info) $('asrInfo').textContent = m.asr_info;
+  if (m.asr) {
+    const a = m.asr, tr = document.createElement('tr');
+    tr.innerHTML = `<td class="num">${a.start_s.toFixed(1)} s</td><td class="num">${a.audio_s.toFixed(1)} s</td>` +
+      `<td class="num">${Math.round(a.decode_ms)} ms</td><td class="num">${(a.audio_s * 1000 / Math.max(a.decode_ms, 1)).toFixed(0)}x</td>` +
+      `<td>${esc(a.text) || '<span class="muted">(nothing)</span>'}</td>`;
+    $('asrRows').prepend(tr);
+    while ($('asrRows').childNodes.length > 200) $('asrRows').lastChild.remove();
+    return;
+  }
   if (m.st) {
     if (!lanes.length || lanes.length !== m.st.length) buildLanes(m.st);
     // Only when a lane's settings really changed, so a field being edited isn't overwritten.
@@ -427,6 +445,7 @@ async function startMic() {
 }
 
 function stopMic() {
+  if (mic) send({flush: true});
   if (mic) { mic.stream.getTracks().forEach(t => t.stop()); mic.ctx.close(); }
   mic = null; accN = 0; pending = [];
   $('start').disabled = false; $('stop').disabled = true; $('lvl').style.width = '0'; $('lvlText').textContent = '-- dBFS';
@@ -503,7 +522,7 @@ async function runReplay() {
   replay = state;
   $('run').disabled = true; $('halt').disabled = false;
   clearCharts();
-  send({reset: true});
+  send({reset: true}); $('asrRows').textContent = '';
   log(`replaying ${loaded.name}`);
   const {samples, frames} = loaded;
   const frameAt = i => wireFrame(samples.subarray(i * 320, i * 320 + 320).slice(0), loaded.labels ? loaded.labels[i] : (state.ctx ? spaceDown : false));
@@ -536,7 +555,7 @@ async function runReplay() {
         }
       }
     }
-    if (!state.aborted) log(`replay finished: ${loaded.name}`);
+    if (!state.aborted) { log(`replay finished: ${loaded.name}`); send({flush: true}); }
   } finally {
     if (state.ctx) state.ctx.close();
     if (replay === state) replay = null;
@@ -585,7 +604,7 @@ $('file').onchange = e => e.target.files[0] && loadFile(e.target.files[0]).catch
 $('run').onclick = runReplay;
 $('halt').onclick = stopReplay;
 $('phone').onchange = () => send({phone: $('phone').checked});
-$('reset').onclick = () => { send({reset: true}); rec = []; recLabels = []; clearCharts(); log('scores reset'); };
+$('reset').onclick = () => { send({reset: true}); $('asrRows').textContent = ''; rec = []; recLabels = []; clearCharts(); log('scores reset'); };
 $('defaults').onclick = () => { send({defaults: true}); clearCharts(); log('default lanes restored, scores reset'); };
 $('save').onclick = saveSession;
 const talk = $('talk');

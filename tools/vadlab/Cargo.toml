@@ -16,7 +16,9 @@ nnnoiseless = "0.5"
 realfft = "3.3" # TinySilero (src/silero)
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
+# Telegram's TinyASR (src/asr.rs). Crate 0.1.0 is GPL-3.0 (the models are Apache-2.0): fine here, this lab is never shipped.
+tinyasr = "0.1"
 
 [profile.release]
 codegen-units = 1

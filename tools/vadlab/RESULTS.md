@@ -23,6 +23,48 @@ same audio. A stop with no Space held counts as false.
 - **Dec 23:** add the floor `VAD_MIN_DBFS=-45` on phone lines (see "Real calls · Dec 23"). In production since 18:29
   IST Dec 23 (systemd drop-in `vad-floor.conf`; `.env` doesn't set it).
 
+## TinyASR (Telegram) · Jan 1: offline STT in place of Sarvam? (lab only; real calls not yet run)
+
+**What it is:** Telegram's on-device speech-to-text (huggingface.co/TelegramMessenger/TinyASR). The Hindi pack is
+`hi-mr-ur.tzf`: 30 MiB download, ~120 MiB RAM, one copy shared by every call. **Licence:** the models are Apache-2.0,
+but the `tinyasr` crate 0.1.0 is GPL-3.0. That is fine in this lab (never shipped), but the engine can't link it until
+there's an Apache release or the author confirms.
+
+**How to run it**
+1. Download the model pack and `silero_vad.onnx` from the model page and unpack the `.gz`.
+2. Set `TINYASR_MODEL=…/hi-mr-ur.tzf TINYASR_VAD=…/silero_vad.onnx`, optionally `TINYASR_LANG` (default `hi`) and
+   `TINYASR_BEAM` (default 4).
+3. Live: `cargo run --release`. The TinyASR card transcribes each stretch the engine's STT gate would send Sarvam
+   (Earshot 2.0 @ 0.65, floor −45 dBFS, 1 s pre-roll, 0.7 s hangover) once it ends. This works for the mic and for Replay.
+4. Offline, on the server: `vadlab offline --log engine.log <RECORD_CALLER_DIR folder>`. It cuts each `-caller.wav` the
+   same way and prints a speed/CPU table. With `--log` (the engine's log for those calls, text or `LOG_FORMAT=json`) it
+   also sets TinyASR's words beside Sarvam's `stt.transcript` lines for the same call (`tinyasr_vs_sarvam.md`).
+   "Disagreement" is not an error rate: Sarvam isn't ground truth, so read both. It writes no audio anywhere; the
+   recordings stay where they are.
+
+**Bench, Dec 31:** 30 FLEURS Hindi dev clips, 355 s of read speech. Phone = an 8 kHz μ-law round trip. One thread on a
+4-vCPU Xeon (2.3 GHz, AVX-512). WER is word error against FLEURS's normalised text.
+
+| Mode | WER | Speed, one core | Slowest step |
+|---|---:|---:|---:|
+| Live streaming (partial text as you speak), clean, beam 4 | 8.0% | 2.3x real time | 520 ms |
+| Live streaming, phone, beam 4 | 7.9% | 2.3x | 606 ms |
+| Live streaming, phone, beam 1 + low-CPU | 10.2% | 4.3x | 368 ms |
+| **Finished utterance, phone, beam 4** (what the lab uses) | **7.9%** | **23x** | – |
+| Finished utterance, phone, beam 1 | 8.5% | 26x | – |
+
+- Telegram's own card says 10.4% on FLEURS Hindi. **Correction:** the first scoring said 5.9–7.8%, but that Python
+  scorer split Hindi words into letters (`\w` doesn't match vowel signs). The table above is rescored.
+- Live streaming re-decodes the open sentence, so it costs ~10x more than decoding each utterance once when it ends.
+  The engine acts only on final transcripts, so the lab uses the finished-utterance mode.
+- Any step can block for up to 0.6 s, so it must never run on the 20 ms tick (in the lab it runs on its own thread).
+- English words come out in English letters ("Armed waters ने कहा…", "whole chair"); Sarvam writes them in Devanagari.
+- The Hindi pack has no end-of-turn detector (the English pack does); our own VAD ends the utterance anyway.
+- A demo "call" stitched from 6 clips ran at 21–25x through the page. One clip that peaks at −50 dBFS never reached
+  TinyASR: the production gate (floor −45) wouldn't send it to Sarvam either.
+- **Still to learn, from real calls on .88:** noisy 8 kHz Hinglish speech, numbers and amounts, short answers ("हाँ",
+  "नहीं"), and CPU per call-minute on .88's own CPU.
+
 ## Talker gate, real calls · Dec 26–30 (shadow; direct SIP via voice_agent_230)
 
 `BARGE_IN_TALKER_GATE=shadow` (offset 12 dB, the defaults): the gate learns the caller's own speech level from their
