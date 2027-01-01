@@ -187,23 +187,7 @@ impl Asr {
 /// same call. Writes `tinyasr_utterances.tsv` and `tinyasr_vs_sarvam.md` in the current folder; prints a summary.
 pub fn offline(args: &[String]) -> Result<(), String> {
     let asr = Asr::from_env()?.ok_or("set TINYASR_MODEL and TINYASR_VAD (see src/asr.rs)")?;
-    let (mut log, mut paths) = (None, Vec::new());
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--log" {
-            log = Some(it.next().ok_or("--log needs a file")?.clone());
-        } else if std::path::Path::new(a).is_dir() {
-            let mut v: Vec<_> = std::fs::read_dir(a).map_err(|e| format!("{a}: {e}"))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            v.retain(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")));
-            v.sort();
-            paths.extend(v);
-        } else {
-            paths.push(a.into());
-        }
-    }
-    if paths.is_empty() {
-        return Err("usage: vadlab offline [--log engine.log] <caller.wav or folder>...".into());
-    }
+    let (log, paths) = inputs(args, "offline")?;
     let sarvam = match &log {
         Some(p) => sarvam_transcripts(&std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?),
         None => Default::default(),
@@ -223,7 +207,7 @@ pub fn offline(args: &[String]) -> Result<(), String> {
             eprintln!("skipped {name}: not a 16 kHz 16-bit mono WAV");
             continue;
         };
-        let call_id = name.trim_end_matches(".wav").trim_end_matches("-caller").to_string();
+        let call_id = call_id(&name);
         let mut cut = Utterances::default();
         let mut utts = Vec::new();
         for f in pcm.chunks_exact(320) {
@@ -303,8 +287,35 @@ pub fn offline(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `[--log engine.log] <wav or folder>...`: the log, and the WAV files (a folder's, sorted).
+pub fn inputs(args: &[String], cmd: &str) -> Result<(Option<String>, Vec<std::path::PathBuf>), String> {
+    let (mut log, mut paths) = (None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--log" {
+            log = Some(it.next().ok_or("--log needs a file")?.clone());
+        } else if std::path::Path::new(a).is_dir() {
+            let mut v: Vec<_> = std::fs::read_dir(a).map_err(|e| format!("{a}: {e}"))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            v.retain(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")));
+            v.sort();
+            paths.extend(v);
+        } else {
+            paths.push(a.into());
+        }
+    }
+    if paths.is_empty() {
+        return Err(format!("usage: vadlab {cmd} [--log engine.log] <caller.wav or folder>..."));
+    }
+    Ok((log, paths))
+}
+
+/// A `RECORD_CALLER_DIR` recording's call id: its file name without `.wav` and `-caller`.
+pub fn call_id(file_name: &str) -> String {
+    file_name.trim_end_matches(".wav").trim_end_matches("-caller").to_string()
+}
+
 /// The samples of a 16 kHz, 16-bit, mono PCM WAV (a `RECORD_CALLER_DIR` recording).
-fn wav16k(b: &[u8]) -> Option<Vec<i16>> {
+pub fn wav16k(b: &[u8]) -> Option<Vec<i16>> {
     if b.len() < 44 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return None;
     }
@@ -341,7 +352,7 @@ fn sarvam_transcripts(log: &str) -> std::collections::HashMap<String, Vec<String
     out
 }
 
-fn transcript_line(line: &str) -> Option<(String, String)> {
+pub fn transcript_line(line: &str) -> Option<(String, String)> {
     if let Some(j) = line.find('{').and_then(|i| serde_json::from_str::<serde_json::Value>(&line[i..]).ok()) {
         let f = if j["fields"].is_object() { &j["fields"] } else { &j };
         if f["event"] != "stt.transcript" {
@@ -435,7 +446,8 @@ mod tests {
         let text = r#"2026-12-30T10:00:00Z INFO vaani_agent::handler::listening: transcript received call_id=c2 event="stt.transcript" request_id=r text=मेरा नाम राम है talker_level_db=-20.1"#;
         assert_eq!(transcript_line(text), Some(("c2".into(), "मेरा नाम राम है".into())));
         // Talker gate off: no level, so the text runs up to `talker_at` (and the speech's place after it).
-        let gate_off = r#"call_id=c3 event="stt.transcript" request_id=r text=हाँ जी talker_at=listening speech_from_s=12.4 speech_to_s=13.1"#;
+        let gate_off =
+            r#"call_id=c3 event="stt.transcript" request_id=r text=हाँ जी talker_at=listening speech_from_s=12.4 speech_to_s=13.1"#;
         assert_eq!(transcript_line(gate_off), Some(("c3".into(), "हाँ जी".into())));
         let ignored = r#"call_id=c2 event="stt.transcript.ignored" why=junk text=हम्म"#;
         assert_eq!(transcript_line(ignored), None);

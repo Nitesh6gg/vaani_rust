@@ -3,6 +3,7 @@
 //!
 //!   cd tools/vadlab && cargo run --release      then open http://localhost:8790 (Chrome or Edge)
 //!   cargo run --release -- offline [--log engine.log] <caller.wav or folder>...   TinyASR on call recordings
+//!   cargo run --release -- score [--log engine.log] <caller.wav or folder>...     every setup on call recordings (src/score.rs)
 //!   docker compose -f tools/vadlab/compose.yaml up --build     the same page from Docker (Windows or Linux), TinyASR on
 //!
 //! With `TINYASR_MODEL` and `TINYASR_VAD` set, a TinyASR lane transcribes each utterance the engine's STT gate would send
@@ -13,6 +14,7 @@
 mod asr;
 mod dsp;
 mod lane;
+mod score;
 mod silero;
 #[path = "../../../crates/agent/src/sttgate.rs"]
 #[allow(dead_code)] // the engine's file; the lab doesn't use all of it
@@ -231,6 +233,13 @@ async fn main() {
     if args.get(1).map(String::as_str) == Some("offline") {
         if let Err(e) = asr::offline(&args[2..]) {
             eprintln!("vadlab offline: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("score") {
+        if let Err(e) = score::score(&args[2..]) {
+            eprintln!("vadlab score: {e}");
             std::process::exit(1);
         }
         return;
