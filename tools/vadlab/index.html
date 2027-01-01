@@ -15,6 +15,9 @@
     --on-s: #191C1E; --on-s-var: #434655; --outline: #5A5E6D; --outline-var: #C3C6D7;
     --prob: var(--primary); --thr: #8A8FA0; --level: #D3D7E0; --floor: #7C4DDB; --bgl: #0F8A76;
     --good: var(--tertiary); --bad: var(--error); --label: var(--secondary); --talker: #0E7490; --amber: #C27C0E;
+    /* Chart roles (dataviz palette slots 1-3 for the lines, status good/critical for stops, violet for Space; validated
+       light on --s-low and dark on #191C20): one job per colour, and stops also differ by shape and texture. */
+    --c-prob: #257de0; --c-bg: #00b894; --c-talker: #f47230; --c-ref: #5A5E6D; --c-real: #0aac23; --c-false: #dc3c3d; --c-space: #6a4ce2;
     --e1: 0 1px 2px rgba(16, 24, 40, .06); --e2: 0 6px 18px rgba(16, 24, 40, .10);
     --gut: clamp(12px, 1.6vw, 28px); --hdr: 56px;
     --f-head: "Wix Madefor Display", "Segoe UI", system-ui, sans-serif;
@@ -28,6 +31,7 @@
     --bg: #111318; --s-lowest: #0C0E13; --s-low: #191C20; --s: #1D2024; --s-high: #272A2F; --s-highest: #32353A;
     --on-s: #E2E2E9; --on-s-var: #C3C6D7; --outline: #8D90A0; --outline-var: #3A3E4C;
     --thr: #7A7F90; --level: #3A3F4B; --floor: #B39BFF; --bgl: #4FC4B5; --talker: #67E8F9; --amber: #F2B84B;
+    --c-prob: #338ced; --c-bg: #00a888; --c-talker: #e76624; --c-ref: #9A9EAD; --c-real: #0aac23; --c-false: #dc3c3d; --c-space: #9887ef;
     --e1: 0 1px 2px rgba(0, 0, 0, .35); --e2: 0 6px 18px rgba(0, 0, 0, .45);
   }
   * { box-sizing: border-box; }
@@ -89,6 +93,7 @@
   .iconbtn:hover { color: var(--on-s); background: var(--s-high); }
 
   /* replay bar */
+  .replaybar .sel { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--on-s-var); }
   .replaybar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; border-radius: 12px; background: var(--s-lowest); border: 1px solid var(--outline-var); }
   .filebtn { position: relative; overflow: hidden; }
   .filebtn input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
@@ -163,12 +168,17 @@
   .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 4px 8px; border-radius: 8px; background: var(--s-lowest); border: 1px solid var(--outline-var);
     font: 500 12px/14px var(--f-body); color: var(--on-s-var); }
   .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
-  .legend i.dash { height: 0; width: 12px; border-top: 2px dashed; border-radius: 0; vertical-align: 3px; }
+  .legend i.dash { height: 0; width: 14px; border-top: 2px dashed; border-radius: 0; vertical-align: 3px; }
+  .legend i.ln { height: 0; width: 14px; border-top: 2px solid; border-radius: 0; vertical-align: 3px; }
+  .legend i.dots { height: 0; width: 14px; border-top: 2px dotted; border-radius: 0; vertical-align: 3px; }
+  .legend i.hatch { background: repeating-linear-gradient(135deg, var(--c-false) 0 2px, transparent 2px 5px); box-shadow: inset 0 -3px var(--c-false); }
+  .legend i.strip { height: 4px; vertical-align: 2px; }
+  .legend .mk { font: 700 11px/10px var(--f-body); margin-right: 4px; }
   #lanes { display: grid; gap: clamp(10px, 1vw, 16px); grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); align-items: start; }
   .lane { border-radius: 12px; background: var(--s-lowest); border: 1px solid var(--outline-var); padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0;
     box-shadow: var(--e1); transition: transform .15s ease-out, box-shadow .15s ease-out; }
   .lane:hover { transform: translateY(-1px); box-shadow: var(--e2); }
-  .gatechip { padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--talker) 14%, transparent); color: var(--talker); font: 500 11px/16px var(--f-body); white-space: nowrap; }
+  .gatechip { padding: 0 7px; border-radius: 999px; background: color-mix(in srgb, var(--c-talker) 12%, transparent); border: 1px solid var(--c-talker); color: var(--on-s); font: 500 11px/16px var(--f-body); white-space: nowrap; }
   .lane.win { border-color: var(--tertiary); }
   .lane.asr { box-shadow: inset 0 0 0 1px var(--primary); border-color: var(--primary); }
   .lane > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 4px; }
@@ -250,14 +260,22 @@
   }
   @media (max-width: 760px) {
     .brand p, .btn .lbl-opt, .chk .lbl-opt { display: none; }
+    .chk input { width: 18px; height: 18px; }
     .transport { width: 100%; }
     .meterbox { flex: 1 1 auto; } .meter { flex: 1; width: auto; }
     .toolbar .seg { width: 100%; } .toolbar .seg button { flex: 1; justify-content: center; padding: 4px 8px; }
     .params { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .kpi .tile, .kpi .medal { display: none; } .kpi { padding: 8px 10px; flex-wrap: wrap; } .kpi .val { font-size: 17px; line-height: 22px; }
-    #section-scoreboard th:nth-child(6), #section-scoreboard td:nth-child(6) { display: none; }
-    td:first-child { min-width: 150px; }
+    /* The scoreboard: one card per setup, every number labelled (no sideways scrolling). */
+    #section-scoreboard thead { display: none; }
+    #section-scoreboard table, #section-scoreboard tbody, #section-scoreboard tr { display: block; }
+    #section-scoreboard tr { padding: 8px 12px; border-top: 1px solid var(--outline-var); }
+    #section-scoreboard tbody tr:first-child { border-top: 0; }
+    #section-scoreboard td, #section-scoreboard td:nth-child(n) { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; border: 0; min-width: 0; white-space: normal; }
+    #section-scoreboard td:first-child { padding: 0 0 4px; }
+    #section-scoreboard .fbar { display: none; }
+    #section-scoreboard td[data-label]::before { content: attr(data-label); color: var(--on-s-var); font: 500 12px/16px var(--f-body); }
   }
   @media (max-height: 700px) { .help .steps li { padding: 6px 8px; } .kpi { padding: 8px 10px; } .kpi .val { font-size: 18px; line-height: 22px; } }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
@@ -301,19 +319,19 @@
     <div class="brand">
       <div class="logo"><svg class="ic"><use href="#i-eq"/></svg></div>
       <h1>VAD Lab <span class="chip-sm" id="srvChip">connecting</span></h1>
-      <span class="progress-pill" id="progressPill" title="Test length (aim 3 min) and real interruptions marked with Space (aim 20)"><svg class="ic sm t-muted" id="progressIcon"><use href="#i-clock"/></svg><span class="mono" id="progressText">0.0/3.0m • 0/20 Space</span></span>
+      <span class="progress-pill" id="progressPill" title="Test length (aim 3 min) and real interruptions marked with Space (aim 20)"><svg class="ic sm t-muted" id="progressIcon"><use href="#i-clock"/></svg><span class="mono" id="progressText">0.0 of 3 min · 0 of 20 interruptions</span></span>
       <span class="rec" id="rec" title="Recording from the mic"><i class="dot"></i><span class="mono" id="recTime">REC 0:00</span></span>
     </div>
     <div class="transport">
       <div class="seg" role="tablist" aria-label="Audio input source">
-        <button class="tab on" data-tab="live" role="tab"><svg class="ic sm"><use href="#i-mic"/></svg>Live</button>
-        <button class="tab" data-tab="replay" role="tab"><svg class="ic sm"><use href="#i-replay"/></svg>Replay</button>
+        <button class="tab on" data-tab="live" role="tab" aria-selected="true"><svg class="ic sm"><use href="#i-mic"/></svg>Live</button>
+        <button class="tab" data-tab="replay" role="tab" aria-selected="false"><svg class="ic sm"><use href="#i-replay"/></svg>Replay</button>
       </div>
       <button id="start" class="btn primary"><svg class="ic sm"><use href="#i-mic"/></svg>Start<span class="lbl-opt"> mic</span></button>
       <button id="stop" class="btn" disabled><svg class="ic sm t-bad"><use href="#i-stop"/></svg>Stop</button>
       <div class="meterbox" title="Mic level"><svg class="ic sm t-good"><use href="#i-eq"/></svg><div class="meter" id="lvl"></div><span id="lvlText" class="mono lvltext">-- dBFS</span></div>
       <div id="talk" role="button" tabindex="-1" title="Hold (or hold the Space key) while you really speak"><kbd>Space</kbd><span id="talkText">Hold</span></div>
-      <label class="chk" title="Makes the mic sound like a phone call (8 kHz, G.711). Turn OFF for call recordings: they already are phone audio."><input type="checkbox" id="phone" checked aria-label="Phone-line sound"><span class="lbl-opt">Phone-line</span></label>
+      <label class="chk" title="Makes the mic sound like a phone call (8 kHz, G.711). Turn OFF for call recordings: they already are phone audio. Keyboard: Enter switches it (Space is for speaking)."><input type="checkbox" id="phone" checked aria-label="Phone-line sound"><span>Phone<span class="lbl-opt">-line</span></span></label>
       <button id="save" class="btn outline-prim" title="Download the live session (audio + your Space marks) as a WAV" aria-label="Save session"><svg class="ic sm"><use href="#i-save"/></svg><span class="lbl-opt">Save</span></button>
       <button class="iconbtn" id="theme" title="Light / dark" aria-label="Switch light or dark theme"><svg class="ic sm"><use href="#i-moon"/></svg></button>
     </div>
@@ -324,7 +342,7 @@
   <div id="pane-live" class="hidden"></div>
   <div id="pane-replay" class="replaybar hidden">
     <label class="btn filebtn"><svg class="ic sm"><use href="#i-upload"/></svg>Choose a WAV<input type="file" id="file" accept=".wav,audio/*"></label>
-    <select id="speed" title="Replay speed"><option value="fast">Fast: scores only</option><option value="live">Real time: hear it, watch it</option></select>
+    <label class="sel">Speed <select id="speed"><option value="fast">Fast: scores only</option><option value="live">Real time: hear it, watch it</option></select></label>
     <button id="run" class="btn primary" disabled><svg class="ic sm"><use href="#i-play"/></svg>Replay</button>
     <button id="halt" class="btn" disabled><svg class="ic sm t-bad"><use href="#i-stop"/></svg>Stop</button>
     <div class="progress"><div id="prog"></div></div>
@@ -348,10 +366,10 @@
   </section>
 
   <div class="toolbar">
-    <div class="seg" role="tablist" aria-label="Workspace view">
-      <button class="on" data-view="all"><svg class="ic sm"><use href="#i-dash"/></svg>All telemetry</button>
-      <button data-view="lanes"><svg class="ic sm"><use href="#i-waves"/></svg><span id="viewLanesLabel">Lanes only</span></button>
-      <button data-view="table"><svg class="ic sm"><use href="#i-board"/></svg>Scoreboard</button>
+    <div class="seg" role="group" aria-label="Workspace view">
+      <button class="on" data-view="all" aria-pressed="true"><svg class="ic sm"><use href="#i-dash"/></svg>All telemetry</button>
+      <button data-view="lanes" aria-pressed="false"><svg class="ic sm"><use href="#i-waves"/></svg><span id="viewLanesLabel">Lanes only</span></button>
+      <button data-view="table" aria-pressed="false"><svg class="ic sm"><use href="#i-board"/></svg>Scoreboard</button>
     </div>
     <div class="right">
       <button class="btn" id="reset" title="Clear every score, chart and the transcript"><svg class="ic sm"><use href="#i-reset"/></svg>Reset</button>
@@ -363,7 +381,7 @@
   <div class="work">
     <div class="col">
       <section id="section-scoreboard" class="col" style="gap:6px" aria-label="Scoreboard">
-        <div class="tablebox">
+        <div class="tablebox" tabindex="0" aria-label="Scoreboard table">
           <table>
             <thead><tr>
               <th>Setup</th>
@@ -383,19 +401,21 @@
       <section id="section-lanes" class="col" style="gap:8px" aria-label="Comparison lanes">
         <div class="lanes-head">
           <div class="filters" role="group" aria-label="Filter lanes">
-            <button class="on" data-filter="all"><svg class="ic sm"><use href="#i-apps"/></svg><span>All</span></button>
-            <button data-filter="candidate"><svg class="ic sm t-good"><use href="#i-flask"/></svg><span>Candidates</span></button>
-            <button data-filter="prod"><svg class="ic sm t-prim"><use href="#i-verified"/></svg><span>Production</span></button>
-            <button data-filter="legacy"><svg class="ic sm t-muted"><use href="#i-history"/></svg><span>Legacy</span></button>
+            <button class="on" data-filter="all" aria-pressed="true"><svg class="ic sm"><use href="#i-apps"/></svg><span>All</span></button>
+            <button data-filter="candidate" aria-pressed="false"><svg class="ic sm t-good"><use href="#i-flask"/></svg><span>Candidates</span></button>
+            <button data-filter="prod" aria-pressed="false"><svg class="ic sm t-prim"><use href="#i-verified"/></svg><span>Production</span></button>
+            <button data-filter="legacy" aria-pressed="false"><svg class="ic sm t-muted"><use href="#i-history"/></svg><span>Legacy</span></button>
           </div>
           <div class="legend">
-            <span><i style="background:var(--prob)"></i>Speech prob</span>
-            <span><i class="dash" style="border-color:var(--thr)"></i>Threshold</span>
+            <span><i class="ln" style="border-color:var(--c-prob)"></i>Speech prob</span>
+            <span><i class="dash" style="border-color:var(--c-ref)"></i>Sensitivity</span>
             <span><i style="background:var(--level)"></i>Loudness</span>
-            <span><i style="background:var(--good)"></i>Real stop</span>
-            <span><i style="background:var(--bad)"></i>False stop</span>
-            <span><i style="background:var(--label);opacity:.5"></i>Space held</span>
-            <span><i class="dash" style="border-color:var(--talker)"></i>Talker gate</span>
+            <span><i class="ln" style="border-color:var(--c-bg)"></i>Background</span>
+            <span><i class="dash" style="border-color:var(--c-ref);border-top-style:dotted"></i>Floor / gap</span>
+            <span><i class="dots" style="border-color:var(--c-talker)"></i>Talker gate</span>
+            <span><b class="mk" style="color:var(--c-real)">●</b>Real stop</span>
+            <span><b class="mk" style="color:var(--c-false)">✕</b><i class="hatch"></i>False stop</span>
+            <span><i class="strip" style="background:var(--c-space)"></i>Space held (top)</span>
           </div>
         </div>
         <div id="lanes"></div>
@@ -408,7 +428,7 @@
         <select id="asrSource" title="Which VAD decides where speech starts and ends before TinyASR transcribes it"></select></label>
       <p class="mono t-muted" id="asrInfo" style="margin:0">TinyASR off.</p>
       <div class="listening" id="listening"><span class="dots"><span></span><span></span><span></span></span>Listening: a new line appears about a second after speech ends</div>
-      <div class="feed" id="asrRows"></div>
+      <div class="feed" id="asrRows" tabindex="0" role="log" aria-live="polite" aria-label="Transcript"></div>
       <p class="note">Each stretch the STT gate would send Sarvam (1 s before, 0.7 s after the speech) is transcribed on this machine about a second after you stop. <b>Speed</b> = seconds of audio per second of decoding.</p>
     </aside>
   </div>
@@ -545,7 +565,7 @@ function addBubble(a) {
   b.className = 'bubble' + (none ? ' none' : '');
   const speed = (a.audio_s * 1000 / Math.max(a.decode_ms, 1)).toFixed(0);
   b.innerHTML = `<div class="av">${icon('i-user', 'sm')}</div><div class="body"><div class="txt">${none ? 'nothing recognised' : esc(a.text)}</div>
-    <div class="meta mono"><span>@ ${a.start_s.toFixed(1)} s</span><span>${a.audio_s.toFixed(1)} s audio</span><span>${Math.round(a.decode_ms)} ms</span><span class="sp ${speed < 10 ? 'slow' : ''}">${speed}x</span></div></div>`;
+    <div class="meta mono"><span>@ ${a.start_s.toFixed(1)} s</span><span>${a.audio_s.toFixed(1)} s audio</span><span>${Math.round(a.decode_ms)} ms</span>${none ? '' : `<span class="sp ${speed < 10 ? 'slow' : ''}">${speed}x</span>`}</div></div>`;
   feed.prepend(b);
   while (feed.childNodes.length > 200) feed.lastChild.remove();
 }
@@ -602,7 +622,7 @@ function buildLanes(st) {
         <label title="The engine's talker gate: speech this many dB below your voice (learned from your Space presses) doesn't stop the agent"><span class="row"><input type="checkbox" data-k="talkerOn">Talker gate dB</span><input type="number" data-k="talker_db" min="3" max="30" step="1"></label>
         <div class="full"><span>Let this lane's VAD cut the speech TinyASR hears</span><button class="btn use-asr">Use for transcript</button></div>
       </div>
-      <canvas></canvas>
+      <canvas role="img"></canvas>
       <footer class="mono"><span class="stats"></span><span class="tags"><span class="gatechip hidden">Gate</span> <span class="asrtag hidden">Transcript</span> <span class="state">Listening</span></span></footer>`;
     $('lanes').appendChild(el);
     const lane = {el, canvas: el.querySelector('canvas'), foot: el.querySelector('.stats'), state: el.querySelector('.state'), group: groupOf(s.cfg.name),
@@ -641,6 +661,9 @@ function syncCfg(i, cfg) {
   const el = lanes[i].el, q = k => el.querySelector(`[data-k="${k}"]`);
   el.querySelector('h3').textContent = cfg.name;
   el.querySelector('h3').title = cfg.name;
+  el.querySelector('.tune').setAttribute('aria-label', `Tune: ${cfg.name}`);
+  el.querySelector('.use-asr').setAttribute('aria-label', `Use ${cfg.name} for the transcript`);
+  el.querySelector('canvas').setAttribute('aria-label', `${cfg.name}: the last 15 seconds. Speech probability, loudness and stops; the numbers are in the line below and in the scoreboard.`);
   el.querySelector('.sum').textContent = summary(cfg);
   el.querySelector('.gi').innerHTML = laneIcon(i);
   q('model').value = cfg.model;
@@ -733,20 +756,19 @@ function renderBoard() {
     const fcls = s.false_per_min > 2 ? 't-bad' : s.false_per_min > 1 ? 't-warn' : s.minutes && i === best ? 't-good' : '';
     return `<tr class="${i === best ? 'best' : ''}">
       <td><div class="setup">${laneIcon(i)}<span>${esc(cfgs[i].name)}</span>${tag}</div></td>
-      <td class="mono">${caught}</td>
-      <td class="mono ${fcls}">${s.false_per_min.toFixed(1)} (${s.false_pauses})<span class="fbar"><i style="width:${100 * s.false_per_min / maxF}%;background:var(${s.false_per_min > 2 ? '--error' : s.false_per_min > 1 ? '--amber' : '--tertiary'})"></i></span></td>
-      <td class="mono">${s.false_dead_air_s.toFixed(1)} s</td>
-      <td class="mono ${s.capped ? 't-bad' : ''}">${s.capped}</td>
-      <td class="mono">${s.gate_pct.toFixed(0)}%</td>
-      <td class="mono">${cfgs[i].talker_db === null || cfgs[i].talker_db === undefined ? '<span class="t-muted">off</span>'
+      <td class="mono" data-label="Real caught">${caught}</td>
+      <td class="mono ${fcls}" data-label="False / min">${s.false_per_min.toFixed(1)} (${s.false_pauses})<span class="fbar"><i style="width:${100 * s.false_per_min / maxF}%;background:var(${s.false_per_min > 2 ? '--error' : s.false_per_min > 1 ? '--amber' : '--tertiary'})"></i></span></td>
+      <td class="mono" data-label="Dead air">${s.false_dead_air_s.toFixed(1)} s</td>
+      <td class="mono ${s.capped ? 't-bad' : ''}" data-label="Stuck 10 s">${s.capped}</td>
+      <td class="mono" data-label="Sent to STT">${s.gate_pct.toFixed(0)}%</td>
+      <td class="mono" data-label="Gate ignored">${cfgs[i].talker_db === null || cfgs[i].talker_db === undefined ? '<span class="t-muted">off</span>'
         : `${s.talker_blocked}${s.talker_blocked_real ? ` <span class="t-bad">(${s.talker_blocked_real} yours)</span>` : ''}${s.talker_ref_db === null ? ' <span class="t-muted" title="Press Space while you speak: the gate learns your voice from it">· no voice</span>' : ''}`}</td></tr>`;
   }).join('');
 
   const w = [];
   if (uneven) w.push('Some lanes were changed during this test, so they heard less of it. For a fair comparison press Reset, or Replay the saved session.');
-  if (minutes < 3) w.push(`Tested ${minutes.toFixed(1)} min so far: test at least 3 minutes.`);
-  if (presses === 0) w.push('No real interruptions yet: hold Space while you speak, or no setup can be judged on missed speech.');
-  else if (presses < 20) w.push(`Only ${presses} real interruption${presses === 1 ? '' : 's'} tested: aim for 20 or more (include soft speech) for a fair result.`);
+  if (minutes > 0 && minutes < 3) w.push(`Tested ${minutes.toFixed(1)} min so far: test at least 3 minutes.`);
+  if (presses > 0 && presses < 20) w.push(`Only ${presses} real interruption${presses === 1 ? '' : 's'} tested: aim for 20 or more (include soft speech) for a fair result.`);
   $('warnings').innerHTML = w.map(t => `<p class="warn">${t}</p>`).join('');
   $('verdict').classList.toggle('win', best >= 0);
   if (best >= 0) {
@@ -763,7 +785,7 @@ function renderBoard() {
 
 function renderKpis(best, minutes, presses) {
   const done = minutes >= 3 && presses >= 20;
-  $('progressText').textContent = `${minutes.toFixed(1)}/3.0m • ${presses}/20 Space`;
+  $('progressText').textContent = `${minutes.toFixed(1)} of 3 min · ${presses} of 20 interruptions`;
   $('progressIcon').innerHTML = `<use href="#${done ? 'i-check' : 'i-clock'}"/>`;
   $('progressIcon').setAttribute('class', `ic sm ${done ? 't-good' : 't-muted'}`);
   // The winner's numbers; before there is one, production's (lane 2), so the strip is never empty.
@@ -794,7 +816,8 @@ function renderKpis(best, minutes, presses) {
 // ----------------------------------------------------------------- chart ---
 function draw() {
   drawQueued = false;
-  const col = {prob: css('--prob'), thr: css('--thr'), level: css('--level'), floor: css('--floor'), bgl: css('--bgl'), good: css('--good'), bad: css('--bad'), label: css('--label'), talker: css('--talker'), grid: css('--outline-var')};
+  const col = {prob: css('--c-prob'), thr: css('--c-ref'), level: css('--level'), floor: css('--c-ref'), bgl: css('--c-bg'), good: css('--c-real'), bad: css('--c-false'), label: css('--c-space'), talker: css('--c-talker'), grid: css('--outline-var')};
+  const hatch = hatchPattern(col.bad);
   lanes.forEach((l, li) => {
     if (l.el.hidden) return;
     const c = l.canvas, dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
@@ -809,14 +832,15 @@ function draw() {
     g.strokeStyle = col.grid; g.globalAlpha = .5; g.lineWidth = 1; g.setLineDash([]);
     for (const p of [.25, .5, .75]) { g.beginPath(); g.moveTo(0, Math.round(yp(p)) + .5); g.lineTo(W, Math.round(yp(p)) + .5); g.stroke(); }
     g.globalAlpha = 1;
-    // Space held: a soft band over the whole height; stops: a bar along the bottom and a light tint.
+    // Space held: a strip along the top; stops: a strip along the bottom and a light tint, hatched when false, so real
+    // and false differ by texture as well as colour (red/green alone fails for colour-blind readers).
     for (let i = 0; i < N; i++) {
       const j = (head + i) % N;
-      if (labels[j]) { g.globalAlpha = .15; g.fillStyle = col.label; g.fillRect(x(i), 0, bw, H); }
+      if (labels[j]) { g.globalAlpha = .07; g.fillStyle = col.label; g.fillRect(x(i), 0, bw, H); g.globalAlpha = 1; g.fillRect(x(i), 0, bw, 4); }
       if (l.paused[j]) {
-        const cc = l.paused[j] === 1 ? col.good : col.bad;
-        g.globalAlpha = .08; g.fillStyle = cc; g.fillRect(x(i), 0, bw, H);
-        g.globalAlpha = 1; g.fillRect(x(i), H - 4, bw, 4);
+        const real = l.paused[j] === 1;
+        g.globalAlpha = real ? .07 : .22; g.fillStyle = real ? col.good : hatch; g.fillRect(x(i), 4, bw, H - 8);
+        g.globalAlpha = 1; g.fillStyle = real ? col.good : col.bad; g.fillRect(x(i), H - 4, bw, 4);
       }
     }
     g.globalAlpha = 1;
@@ -828,14 +852,14 @@ function draw() {
       for (let i = 0; i < N; i++) { const v = y((head + i) % N); i ? g.lineTo(x(i), v) : g.moveTo(x(i), v); }
       g.stroke();
     };
-    line(col.bgl, [], j => yd(l.bg[j]), 1.25);
+    line(col.bgl, [], j => yd(l.bg[j]), 1.5);
     // What a hop must reach to count: the floor and/or background + gap, whichever is higher.
     const snr = cfg && cfg.snr_db !== null && cfg.snr_db !== undefined, floor = cfg && cfg.floor_db !== null;
-    if (snr || floor) line(col.floor, [4, 4], j => yd(Math.max(floor ? cfg.floor_db : -100, snr ? l.bg[j] + cfg.snr_db : -100)));
-    if (cfg) line(col.thr, [4, 4], () => yp(cfg.thr));
+    if (snr || floor) line(col.floor, [1.5, 3], j => yd(Math.max(floor ? cfg.floor_db : -100, snr ? l.bg[j] + cfg.snr_db : -100)));
+    if (cfg) line(col.thr, [6, 4], () => yp(cfg.thr), 1.5);
     if (cfg && cfg.talker_db !== null && cfg.talker_db !== undefined) {
       // The talker gate's threshold (dBFS, on the loudness scale), once your voice is learned.
-      g.strokeStyle = col.talker; g.lineWidth = 1.5; g.setLineDash([2, 3]); g.beginPath();
+      g.strokeStyle = col.talker; g.lineWidth = 2; g.setLineDash([2, 3]); g.beginPath();
       let on = false;
       for (let i = 0; i < N; i++) {
         const v = l.th[(head + i) % N];
@@ -850,11 +874,22 @@ function draw() {
     for (let i = 1; i < N; i++) {
       const j = (head + i) % N, k = (head + i - 1) % N;
       if (l.paused[j] && !l.paused[k]) {
-        g.fillStyle = l.paused[j] === 1 ? col.good : col.bad;
-        g.beginPath(); g.arc(x(i), yp(l.p[j]), 3.5, 0, 2 * Math.PI); g.fill();
+        const cx = x(i), cy = yp(l.p[j]);
+        if (l.paused[j] === 1) { g.fillStyle = col.good; g.beginPath(); g.arc(cx, cy, 4, 0, 2 * Math.PI); g.fill(); }
+        else { g.strokeStyle = col.bad; g.lineWidth = 2.5; g.setLineDash([]); g.beginPath(); g.moveTo(cx - 4, cy - 4); g.lineTo(cx + 4, cy + 4); g.moveTo(cx + 4, cy - 4); g.lineTo(cx - 4, cy + 4); g.stroke(); }
       }
     }
   });
+}
+
+// 45° lines in the false-stop colour: the texture that tells a false stop from a real one without colour.
+const hatches = {};
+function hatchPattern(color) {
+  if (hatches[color]) return hatches[color];
+  const t = document.createElement('canvas'); t.width = t.height = 6;
+  const c = t.getContext('2d'); c.strokeStyle = color; c.lineWidth = 1.5;
+  c.beginPath(); c.moveTo(0, 6); c.lineTo(6, 0); c.moveTo(-3, 3); c.lineTo(3, -3); c.moveTo(3, 9); c.lineTo(9, 3); c.stroke();
+  return (hatches[color] = c.createPattern(t, 'repeat'));
 }
 
 function clearCharts() { labels.fill(0); lanes.forEach(l => { l.p.fill(0); l.db.fill(-100); l.bg.fill(-100); l.th.fill(-100); l.paused.fill(0); l.real = false; }); }
@@ -1052,18 +1087,18 @@ function setSpace(on) {
 }
 
 document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
-  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === t));
+  document.querySelectorAll('.tab').forEach(x => { x.classList.toggle('on', x === t); x.setAttribute('aria-selected', String(x === t)); });
   $('pane-replay').classList.toggle('hidden', t.dataset.tab !== 'replay');
 });
 document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => {
-  document.querySelectorAll('[data-view]').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('[data-view]').forEach(x => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', String(x === b)); });
   $('section-scoreboard').hidden = b.dataset.view === 'lanes';
   $('section-lanes').hidden = b.dataset.view === 'table';
   requestAnimationFrame(draw);
 });
 document.querySelectorAll('[data-filter]').forEach(b => b.onclick = () => {
   laneFilter = b.dataset.filter;
-  document.querySelectorAll('[data-filter]').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('[data-filter]').forEach(x => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', String(x === b)); });
   applyFilter();
 });
 $('start').onclick = startMic;
@@ -1096,6 +1131,8 @@ addEventListener('keydown', e => {
   // Space never clicks a focused button or ticks a checkbox here; only typing in a number field or a list keeps it.
   if (e.code === 'Space' && !e.target.matches('input[type=number], select')) { e.preventDefault(); if (!e.repeat) setSpace(true); }
 });
+// Space is kept for "I'm speaking", so a focused checkbox is switched with Enter instead.
+addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input[type=checkbox]')) { e.preventDefault(); e.target.click(); } });
 addEventListener('keyup', e => { if (e.code === 'Space' && !e.target.matches('input[type=number], select')) { e.preventDefault(); setSpace(false); } });
 addEventListener('blur', () => setSpace(false));
 addEventListener('resize', () => requestAnimationFrame(draw));
