@@ -23,7 +23,7 @@ same audio. A stop with no Space held counts as false.
 - **Dec 23:** add the floor `VAD_MIN_DBFS=-45` on phone lines (see "Real calls · Dec 23"). In production since 18:29
   IST Dec 23 (systemd drop-in `vad-floor.conf`; `.env` doesn't set it).
 
-## TinyASR (Telegram) · Jan 1: offline STT in place of Sarvam? (lab only; real calls not yet run)
+## TinyASR (Telegram) · Jan 1: offline STT in place of Sarvam? (lab; real calls in the next section)
 
 **What it is:** Telegram's on-device speech-to-text (huggingface.co/TelegramMessenger/TinyASR). The Hindi pack is
 `hi-mr-ur.tzf`: 30 MiB download, ~120 MiB RAM, one copy shared by every call. **Licence:** the models are Apache-2.0,
@@ -64,6 +64,67 @@ there's an Apache release or the author confirms.
   TinyASR: the production gate (floor −45) wouldn't send it to Sarvam either.
 - **Still to learn, from real calls on .88:** noisy 8 kHz Hinglish speech, numbers and amounts, short answers ("हाँ",
   "नहीं"), and CPU per call-minute on .88's own CPU.
+
+## TinyASR, real calls on .88 · Jan 1
+
+`vadlab offline` (neon `7bd5586`, built on .88), `hi-mr-ur.tzf`, language `hi`, one thread. Input: the 4 caller-only
+recordings on .88. These are the tester's own test calls (workflow 27, direct SIP via voice_agent_230, the talker gate
+calls in the next section): Dec 26 ×1 and Dec 30 ×3, **3.9 call-minutes**, all 16 kHz mono. Sarvam's side: the same
+calls' 33 `stt.transcript` lines. CPU: Intel Xeon Gold 6240R @ 2.40 GHz, 32 vCPUs. Production ran beside it with 0
+calls. The per-call comparison (`tinyasr_vs_sarvam.md`, `tinyasr_utterances.tsv`) holds what was said, so it stays on
+.88 (`~/tinyasr/run/beam4`, `beam1`).
+
+Beam 4 (the default):
+
+| Recordings | Call audio | Sent to the STT | Utterances (empty) | Decode time | Speed, one core | Decode p50 / p95 / max | Calls a core (est.) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 3.9 min | 2.5 min (63%) | 47 (31) | 6.6 s | 22.6x real time | 131 / 251 / 483 ms | 36 |
+
+Against Sarvam (4 calls with transcripts): disagreement 56.3% of 158 words.
+
+Beam 1 (the fastest):
+
+| Recordings | Call audio | Sent to the STT | Utterances (empty) | Decode time | Speed, one core | Decode p50 / p95 / max | Calls a core (est.) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 3.9 min | 2.5 min (63%) | 47 (21) | 5.6 s | 26.3x real time | 109 / 269 / 421 ms | 42 |
+
+Against Sarvam (4 calls with transcripts): disagreement 55.7% of 158 words.
+
+**Speed matches the Dec 31 bench** (23x and 26x on the 4-vCPU Xeon). **The words don't.** Read per call, the
+disagreement is mostly text TinyASR never wrote:
+- **Beam 4 wrote 86 words against Sarvam's 158.** 31 of 47 utterances came back empty. 6 of those took 3–6 ms:
+  TinyASR's own Silero VAD found no speech in them (in both runs). The others were decoded to nothing.
+- **Beam 1 wrote 145 words**, finding most of what beam 4 dropped. But 6 utterances came out as one of two stock
+  phrases that match nothing Sarvam wrote at that point, and one more real sentence ended with one of them. From the text
+  alone, those can't be told apart as silence, a background voice, or a garbled line.
+
+| Pattern | Beam 4 | Beam 1 |
+|---|---|---|
+| Numbers and amounts | none spoken in these calls (0 digit tokens on either side): **not tested** | same |
+| Short answers Sarvam wrote (9: हाँ, जी, अच्छा, हलो…) | 7 missed, 2 right. 2 of the 7 were background voices (tester's labels), which a miss doesn't hurt | same 7 missed |
+| Hinglish | 5 words in English letters (one call), 1 of them a non-word for "ma'am". Elsewhere "मैम" and "हेलो" stayed in Devanagari. Sarvam writes them all in Devanagari | same |
+| Extra text where Sarvam had none | 0 | 6 utterances (+1 tail), the stock phrases above |
+
+**The 3 calls with the most disagreement** (beam 4):
+1. Dec 26, office with colleagues nearby, **73%**: text for 4 of 19 utterances. Missed most of the short answers, 3
+   full sentences at the tester's level (−15 to −16 dBFS), and 2 lines at background level (−29, −33).
+2. Dec 30, speakerphone, **70%**: text for 3 of 10 utterances. 3 had no speech for TinyASR's VAD, and the caller's name
+   came out as a different name.
+3. Dec 30, soft voice, **47%**: 2 of the tester's 5 sentences (both questions) came back empty. Beam 1 got both.
+
+**Which side looks right, where the text makes it clear:** Sarvam in 5 cases: the caller's name, a verb that changed the
+meaning, the word for "satisfied" in two calls, and "ma'am". TinyASR in 1 (a word in the speakerphone call that fits
+the survey question where Sarvam's doesn't).
+
+**Reading:** 4 calls and one tester's voice on one phone, so this is a first look, not a verdict. On this audio, TinyASR
+at beam 4 returns about half the words Sarvam does, and beam 1 fills the gaps partly with invented text. Still untested:
+numbers, other callers, other phones, and longer calls.
+
+- **Done differently from the instructions:** `RECORD_CALLER_DIR` is the test engine's (`~/tgrec`), because production
+  records no caller audio. Sarvam's lines came from the test engine's own log files, because these calls didn't run
+  under the `vaani` service. Those logs are colour-coded (ANSI) text, and the offline parser needs `call_id=` in plain
+  text, so the colour codes were stripped first (`sed 's/\x1b\[[0-9;]*m//g'`). Nothing was skipped: all 4 WAVs were
+  16 kHz, and all 4 calls were in the log.
 
 ## Talker gate, real calls · Dec 26–30 (shadow; direct SIP via voice_agent_230)
 
