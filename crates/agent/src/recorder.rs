@@ -57,6 +57,12 @@ impl MixRecorder {
         self.caller.take().map(|c| c.finish())
     }
 
+    /// How many 20 ms frames are recorded so far: the current place in the call's recordings (the mix and the caller-only
+    /// track stay in step). Stops growing at the recording's size cap.
+    pub fn frames(&self) -> usize {
+        self.rec.pcm_len() / FRAME_SIZE
+    }
+
     /// Records the caller's frame plus what goes out this tick. Past the cap the
     /// rest of the call isn't kept. ponytail: the buffer grows on demand, so a
     /// typical call costs about its own length (32 KB/s) and nothing is reserved up front;

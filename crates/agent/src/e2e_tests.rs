@@ -825,6 +825,34 @@ async fn the_callers_wait_is_timed_from_their_last_speech_not_the_stts_end_of_sp
     assert!(count >= 1, "the wait is counted in vaani_caller_wait_ms");
 }
 
+/// The transcript line says where in the call's recording its speech was (from the STT's start and end of speech), so the
+/// lab can line Sarvam's transcripts up with a `RECORD_CALLER_DIR` recording without anyone listening to it.
+#[tokio::test]
+async fn the_transcript_line_gives_the_speechs_place_in_the_recording() {
+    logs::install();
+    const ID: &str = "cap-speech-place";
+    let wf = Workflow { start: 0, nodes: vec![Node { greeting: "Hi.".into(), ..start_node() }] };
+    let mut r = rig_full(wf, 2, |_| sse("ok."), |c| c.call_id = ID.into(), RigMedia::Run).await;
+    let _ = heard(&mut r, 0, 2, Duration::from_secs(3)).await;
+    feed_frames(&r, SILENCE, 25).await; // ~0.5 s of quiet, so the speech starts well into the recording
+
+    r.stt_tx.send(r#"{"type":"events","data":{"signal_type":"START_SPEECH"}}"#.into()).unwrap();
+    feed_frames(&r, loud(), 30).await; // ~0.6 s
+    r.stt_tx.send(r#"{"type":"events","data":{"signal_type":"END_SPEECH"}}"#.into()).unwrap();
+    feed_frames(&r, SILENCE, 10).await;
+    r.stt_tx.send(r#"{"type":"data","data":{"transcript":"hello"}}"#.into()).unwrap();
+    let line = logs::wait_for(ID, "stt.transcript").await;
+    r.cancel.cancel();
+    let (s, _) = r.done.await.unwrap();
+
+    let num = |k: &str| -> f64 { line.get(k).and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{k}: {line:?}")) };
+    let (from, to) = (num("speech_from_s"), num("speech_to_s"));
+    let recorded = s.recording.pcm_len() as f64 / 32_000.0;
+    assert!(from >= 0.5, "the speech began after the greeting and the quiet, logged at {from} s");
+    assert!((0.4..=1.0).contains(&(to - from)), "about 0.6 s of speech, logged {from}..{to} s");
+    assert!(to < recorded, "inside the recording ({recorded} s): {from}..{to} s");
+}
+
 // ------------------------------------------------------------ transfer ---
 
 use super::{

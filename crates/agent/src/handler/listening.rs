@@ -117,7 +117,9 @@ impl Agent {
         let now = Instant::now();
         if started {
             self.utt_start = Some(now);
+            self.utt_start_frame = self.recorder.frames();
             self.speech_end_at = None;
+            self.speech_end_frame = None;
             self.stop_idle_timer();
             self.idle_count = 0;
             if self.paused && self.stt_speech_after_pause.is_none() {
@@ -127,6 +129,7 @@ impl Agent {
             return;
         }
         self.speech_end_at = Some(now);
+        self.speech_end_frame = Some(self.recorder.frames());
         tracing::debug!(call_id = %self.id, event = "stt.speech_ended", "stt speech ended");
         self.prev_speech_end_at = Some(now);
         if self.idle_armed && self.state == State::Listening {
@@ -136,6 +139,10 @@ impl Agent {
 
     fn on_final_transcript(&mut self, text: String, request_id: String) {
         let speech_end = self.speech_end_at.take();
+        // The speech's place in the recording, in seconds. The STT signals both a little late (~0.2-0.5 s).
+        let secs = |f: usize| f as f64 / 50.0;
+        let speech_from_s = self.utterance_start().map(|_| secs(self.utt_start_frame));
+        let speech_to_s = self.speech_end_frame.take().map(secs);
         // Said over the agent (speaking, preparing, or paused by it), or begun before it went quiet (the transcript lands
         // ~0.7 s after the speech, often once the reply has ended): it may be someone else, so it never teaches the
         // caller's level, and the talker gate judges it as speech over the agent.
@@ -158,7 +165,7 @@ impl Agent {
         let talker = self.talker_verdict(at, level);
         tracing::info!(call_id = %self.id, event = "stt.transcript", request_id = %request_id, text = %text,
             talker_level_db = level, talker_ref_db = self.talker.reference(), talker_gate = talker.map(|v| v.label()),
-            talker_at = at, "transcript received");
+            talker_at = at, speech_from_s, speech_to_s, "transcript received");
         let ignore = |a: &Self, why: &str| {
             tracing::info!(call_id = %a.id, event = "stt.transcript.ignored", why, text = %text, "transcript ignored");
         };

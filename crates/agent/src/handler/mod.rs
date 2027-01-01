@@ -380,6 +380,10 @@ struct Agent {
     caller_speaking: bool,
     utt_start: Option<Instant>,
     speech_end_at: Option<Instant>,
+    /// Where in the recording (frames, `MixRecorder::frames`) the STT's start and end of speech came: logged with the
+    /// transcript, so a `RECORD_CALLER_DIR` recording can be lined up with Sarvam's transcripts (the VAD lab).
+    utt_start_frame: usize,
+    speech_end_frame: Option<usize>,
     prev_speech_end_at: Option<Instant>,
     agent_quiet_since: Instant,
 
@@ -693,6 +697,8 @@ impl Agent {
             caller_speaking: false,
             utt_start: None,
             speech_end_at: None,
+            utt_start_frame: 0,
+            speech_end_frame: None,
             prev_speech_end_at: None,
             agent_quiet_since: now,
             turn_tts_chars: 0,

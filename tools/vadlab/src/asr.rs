@@ -349,13 +349,14 @@ fn transcript_line(line: &str) -> Option<(String, String)> {
         }
         return Some((f["call_id"].as_str()?.to_string(), f["text"].as_str()?.to_string()));
     }
-    // Text format: `call_id=<id> event="stt.transcript" request_id=.. text=<text> talker_level_db=..`.
+    // Text format: `call_id=<id> event="stt.transcript" request_id=.. text=<text> talker_..=..`: the text ends at the first
+    // talker field (`talker_level_db` only when the gate is on; `talker_at` always).
     if !line.contains("event=\"stt.transcript\"") && !line.contains("event=stt.transcript ") {
         return None;
     }
     let id = line.split("call_id=").nth(1)?.split_whitespace().next()?.trim_matches('"');
     let rest = line.split(" text=").nth(1)?;
-    let text = rest.split(" talker_level_db=").next()?.trim().trim_matches('"');
+    let text = rest.split(" talker_").next()?.trim().trim_matches('"');
     Some((id.to_string(), text.to_string()))
 }
 
@@ -433,6 +434,9 @@ mod tests {
         assert_eq!(transcript_line(json), Some(("c1".into(), "हाँ जी 15 तारीख".into())));
         let text = r#"2026-12-30T10:00:00Z INFO vaani_agent::handler::listening: transcript received call_id=c2 event="stt.transcript" request_id=r text=मेरा नाम राम है talker_level_db=-20.1"#;
         assert_eq!(transcript_line(text), Some(("c2".into(), "मेरा नाम राम है".into())));
+        // Talker gate off: no level, so the text runs up to `talker_at` (and the speech's place after it).
+        let gate_off = r#"call_id=c3 event="stt.transcript" request_id=r text=हाँ जी talker_at=listening speech_from_s=12.4 speech_to_s=13.1"#;
+        assert_eq!(transcript_line(gate_off), Some(("c3".into(), "हाँ जी".into())));
         let ignored = r#"call_id=c2 event="stt.transcript.ignored" why=junk text=हम्म"#;
         assert_eq!(transcript_line(ignored), None);
     }
