@@ -25,6 +25,10 @@ same audio. A stop with no Space held counts as false.
 
 ## TinyASR (Telegram) · Jan 1: offline STT in place of Sarvam? (lab; real calls in the next section)
 
+**Status: parked until Telegram ships a new Hindi pack.** It's fast enough, but it misses too many short answers
+(see "Why the real calls went wrong"). Keep Sarvam. To re-test a new pack, swap `TINYASR_MODEL` and run the offline
+mode and the page again; it takes about 10 minutes.
+
 **What it is:** Telegram's on-device speech-to-text (huggingface.co/TelegramMessenger/TinyASR). The Hindi pack is
 `hi-mr-ur.tzf`: 30 MiB download, ~120 MiB RAM, one copy shared by every call. **Licence:** the models are Apache-2.0,
 but the `tinyasr` crate 0.1.0 is GPL-3.0. That is fine in this lab (never shipped), but the engine can't link it until
@@ -140,6 +144,25 @@ numbers, other callers, other phones, and longer calls.
   under the `vaani` service. Those logs are colour-coded (ANSI) text, and the offline parser needs `call_id=` in plain
   text, so the colour codes were stripped first (`sed 's/\x1b\[[0-9;]*m//g'`). Nothing was skipped: all 4 WAVs were
   16 kHz, and all 4 calls were in the log.
+
+### Why the real calls went wrong: short answers (Jan 1)
+
+The same clean FLEURS phone clips that scored 7.9% whole, cut to their first 2 or 4 words (timed by a full decode) and
+padded like vadlab (1 s of silence before, 0.7 s after). Throwaway bench in the session scratchpad, 30 clips:
+
+| Piece | Empty, beam 4 | Empty, beam 1 |
+|---|---:|---:|
+| 2 words (~0.8 s of speech) | 9 of 30 | 1 of 30 |
+| 4 words | 4 of 30 | 1 of 30 |
+
+- **More silence after the words doesn't help:** 7, 9 and 8 of 30 empty with 0.2 s, 0.7 s and 2 s after (beam 4).
+- **Beam 1 rarely comes back empty, but it finishes the sentence with a guess:** "वैज्ञानिकों का" comes out as
+  "वैज्ञानिकों का मेहनत करता है", and "यदि आप" as "यदि आपको बता दूँगा". That's the "stock phrases" on the real calls.
+- **It does catch some short words:** 21 of 30 two-word pieces at beam 4, 2 of the 9 short answers on the real calls,
+  and "hello" came through in the tester's own mic test. It just isn't reliable, and a missed "हाँ" is the agent not
+  hearing a yes.
+- **So the cause is the model, not the phone line or vadlab's cutting.** TinyASR was trained mostly on YouTube
+  (YODAS), which is full of long sentences. Phone calls are mostly short answers.
 
 ## Talker gate, real calls · Dec 26–30 (shadow; direct SIP via voice_agent_230)
 
