@@ -1,0 +1,8 @@
+# The build context is the repo root; send only what the vadlab image is built from.
+*
+!crates/agent/src/vad.rs
+!crates/agent/src/sttgate.rs
+!crates/agent/src/talker.rs
+!tools/vadlab
+tools/vadlab/target
+tools/vadlab/data

@@ -41,6 +41,21 @@ there's an Apache release or the author confirms.
    also sets TinyASR's words beside Sarvam's `stt.transcript` lines for the same call (`tinyasr_vs_sarvam.md`).
    "Disagreement" is not an error rate: Sarvam isn't ground truth, so read both. It writes no audio anywhere; the
    recordings stay where they are.
+5. Docker (Windows via Docker Desktop, or Linux), models included and checksum-checked at build time:
+   `docker compose -f tools/vadlab/compose.yaml up -d --build`, then http://localhost:8790. The mic is the browser's.
+   Offline mode on recordings put in `tools/vadlab/data` (git-ignored): `docker compose -f tools/vadlab/compose.yaml run
+   --rm vadlab offline .`. `VADLAB_ADDR` sets the listening address (the container uses `0.0.0.0:8790`).
+
+**Transcript per lane (Jan 1):** the transcript panel's "Cut speech with" picks which VAD cuts the speech TinyASR
+hears: production's settings (the default, as above) or any lane's, so a lane's threshold or floor shows up as words
+cut off or noise sent as speech.
+
+**Talker gate in the lab (Jan 1):** any lane can run the engine's own talker gate (`crates/agent/src/talker.rs`,
+compiled in unchanged; Tune → Talker gate dB, production default 12). The lab learns your voice from your Space presses
+(the engine learns it from answers given while the agent is silent, which the always-"talking" lab has none of), judges
+each would-be stop on its last 400 ms as the engine does, and blocks nothing before the first press. The scoreboard's
+"Gate ignored" counts runs it kept from stopping the agent, in red any said with Space held (your voice). A laptop mic
+far from the mouth narrows the gap between you and the room that the gate relies on: hold it close, like a handset.
 
 **Bench, Dec 31:** 30 FLEURS Hindi dev clips, 355 s of read speech. Phone = an 8 kHz μ-law round trip. One thread on a
 4-vCPU Xeon (2.3 GHz, AVX-512). WER is word error against FLEURS's normalised text.

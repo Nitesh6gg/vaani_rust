@@ -29,6 +29,49 @@ pub struct Utterance {
     pub pcm: Vec<i16>,
 }
 
+/// Utterances from what an STT gate sends, one frame's output at a time: a new one when the gate opens, ended when it
+/// closes (or sends only keepalive silence). Fed by `Utterances` (production's VAD) or by the lane the page picks.
+#[derive(Default)]
+pub struct Assembler {
+    idx: u32,
+    cur: Option<Utterance>,
+    /// Frames the gate sent, keepalive silence included (what Sarvam bills).
+    pub sent_frames: u64,
+}
+
+impl Assembler {
+    /// One frame's gate output: whether the gate `opened` on it and the frames it `sent`. Returns the utterance that
+    /// ended on it, if one did.
+    pub fn push(&mut self, opened: bool, sent: &[Frame]) -> Option<Utterance> {
+        self.idx += 1;
+        self.sent_frames += sent.len() as u64;
+        let mut ended = None;
+        if opened {
+            // The gate sends its pre-roll and this frame: a new utterance starts that many frames back.
+            ended = self.cur.take();
+            let start = f64::from(self.idx) * 0.02 - sent.len() as f64 * 0.02;
+            self.cur = Some(Utterance { start_s: start.max(0.0), pcm: Vec::with_capacity(sent.len() * 320 * 4) });
+        } else if sent.len() != 1 {
+            // Open, the gate sends exactly one frame; none (closed) or five (keepalive silence) means no utterance.
+            ended = self.cur.take();
+        }
+        if let Some(u) = self.cur.as_mut() {
+            for f in sent {
+                u.pcm.extend(f.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+            }
+            if u.pcm.len() >= MAX_UTTERANCE * 320 {
+                ended = self.cur.take();
+            }
+        }
+        ended
+    }
+
+    /// The utterance still open at the end of the audio.
+    pub fn finish(&mut self) -> Option<Utterance> {
+        self.cur.take()
+    }
+}
+
 /// The engine's VAD and STT gate, fed 20 ms frames; hands out each utterance when the gate closes.
 pub struct Utterances {
     vad: VoteDetector,
@@ -36,9 +79,7 @@ pub struct Utterances {
     t0: Instant,
     idx: u32,
     last_speech: Option<Instant>,
-    cur: Option<Utterance>,
-    /// Frames the gate sent, keepalive silence included (what Sarvam bills).
-    pub sent_frames: u64,
+    asm: Assembler,
 }
 
 impl Default for Utterances {
@@ -52,7 +93,12 @@ impl Default for Utterances {
 impl Utterances {
     fn with_vad(vad: VoteDetector) -> Self {
         let t0 = Instant::now();
-        Self { vad, gate: SttGate::new(GATE, t0), t0, idx: 0, last_speech: None, cur: None, sent_frames: 0 }
+        Self { vad, gate: SttGate::new(GATE, t0), t0, idx: 0, last_speech: None, asm: Assembler::default() }
+    }
+
+    /// Frames the gate sent, keepalive silence included (what Sarvam bills).
+    pub fn sent_frames(&self) -> u64 {
+        self.asm.sent_frames
     }
 
     /// One 20 ms frame (320 samples). Returns the utterance that ended on it, if one did.
@@ -70,32 +116,12 @@ impl Utterances {
         let why = self.gate.cfg().voiced(self.last_speech, now, &frame);
         let mut sent: Vec<Frame> = Vec::new();
         let opened = self.gate.frame(&frame, why, now, &mut |f| sent.push(*f));
-        self.sent_frames += sent.len() as u64;
-
-        let mut ended = None;
-        if opened {
-            // The gate sends its pre-roll and this frame: a new utterance starts that many frames back.
-            ended = self.cur.take();
-            let start = f64::from(self.idx) * 0.02 - sent.len() as f64 * 0.02;
-            self.cur = Some(Utterance { start_s: start.max(0.0), pcm: Vec::with_capacity(sent.len() * 320 * 4) });
-        } else if sent.len() != 1 {
-            // Open, the gate sends exactly one frame; none (closed) or five (keepalive silence) means no utterance.
-            ended = self.cur.take();
-        }
-        if let Some(u) = self.cur.as_mut() {
-            for f in &sent {
-                u.pcm.extend(f.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
-            }
-            if u.pcm.len() >= MAX_UTTERANCE * 320 {
-                ended = self.cur.take();
-            }
-        }
-        ended
+        self.asm.push(opened, &sent)
     }
 
     /// The utterance still open at the end of the audio.
     pub fn finish(&mut self) -> Option<Utterance> {
-        self.cur.take()
+        self.asm.finish()
     }
 }
 
@@ -223,7 +249,7 @@ pub fn offline(args: &[String]) -> Result<(), String> {
             }
         }
         audio_s += pcm.len() as f64 / 16000.0;
-        sent_s += cut.sent_frames as f64 * 0.02;
+        sent_s += cut.sent_frames() as f64 * 0.02;
         let ours = texts.join(" ");
         let theirs = sarvam.get(&call_id).map(|v| v.join(" "));
         md.push_str(&format!("## {call_id}\n\n- **TinyASR:** {ours}\n"));
@@ -393,7 +419,7 @@ mod tests {
     fn keepalive_silence_is_not_an_utterance_and_two_sounds_are_two() {
         let (mut u, mut out) = (cutter(), vec![]);
         feed(&mut u, 0, 50 * 45, &mut out); // 45 s quiet: two keepalives go out
-        assert!(out.is_empty() && u.sent_frames >= 10, "keepalives sent ({}) but no utterance", u.sent_frames);
+        assert!(out.is_empty() && u.sent_frames() >= 10, "keepalives sent ({}) but no utterance", u.sent_frames());
         feed(&mut u, 8000, 20, &mut out);
         feed(&mut u, 0, 100, &mut out);
         feed(&mut u, 8000, 20, &mut out);

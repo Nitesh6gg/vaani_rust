@@ -3,6 +3,7 @@
 //!
 //!   cd tools/vadlab && cargo run --release      then open http://localhost:8790 (Chrome or Edge)
 //!   cargo run --release -- offline [--log engine.log] <caller.wav or folder>...   TinyASR on call recordings
+//!   docker compose -f tools/vadlab/compose.yaml up --build     the same page from Docker (Windows or Linux), TinyASR on
 //!
 //! With `TINYASR_MODEL` and `TINYASR_VAD` set, a TinyASR lane transcribes each utterance the engine's STT gate would send
 //! (src/asr.rs).
@@ -16,6 +17,13 @@ mod silero;
 #[path = "../../../crates/agent/src/sttgate.rs"]
 #[allow(dead_code)] // the engine's file; the lab doesn't use all of it
 mod sttgate;
+#[path = "../../../crates/agent/src/talker.rs"]
+#[allow(dead_code)] // the engine's file; the lab doesn't use all of it
+mod talker;
+/// talker.rs's tests count allocations with the engine's own counter.
+#[cfg(test)]
+#[path = "../../../crates/agent/src/alloc_count.rs"]
+mod alloc_count;
 #[path = "../../../crates/agent/src/vad.rs"]
 #[allow(dead_code)] // the engine's file; the lab picks its own models
 mod vad;
@@ -73,6 +81,7 @@ fn decoder(asr: Arc<asr::Asr>) -> (std::sync::mpsc::Sender<asr::Utterance>, toki
     (tx, results)
 }
 
+/// Where the page is served; `VADLAB_ADDR` overrides it (`0.0.0.0:8790` inside Docker, see compose.yaml).
 const ADDR: &str = "127.0.0.1:8790";
 /// One frame on the wire: a label byte (1 = spacebar down) and 320 LE PCM16 samples at 16 kHz.
 const WIRE_FRAME: usize = 1 + 640;
@@ -87,7 +96,9 @@ fn defaults() -> Vec<LaneCfg> {
         snr_db,
         min_ms,
         rnnoise: false,
+        talker_db: None,
     };
+    let gated = LaneCfg { talker_db: Some(12.0), ..c("Candidate: production + talker gate", "e20", 0.65, None, None, 200) };
     vec![
         c("Before Dec 9 (Earshot 1.2)", "e12", 0.65, None, None, 200),
         c("Production now (Earshot 2.0)", "e20", 0.65, None, None, 200),
@@ -95,11 +106,20 @@ fn defaults() -> Vec<LaneCfg> {
         c("Candidate: 1.2 + loudness floor", "e12", 0.65, Some(-40.0), None, 300),
         c("Candidate: 1.2 + gap over background", "e12", 0.65, None, Some(12.0), 300),
         c("TinySilero (fixed)", "silero", 0.5, None, None, 200),
+        gated,
     ]
 }
 
 async fn reply(ws: &mut WebSocket, v: Value) -> bool {
     ws.send(Message::Text(v.to_string().into())).await.is_ok()
+}
+
+/// TinyASR's cut follows lane `pick` (None: production's own VAD, `asr::Utterances`): that lane gets an assembler,
+/// kept if it already has one; every other lane has none. Only while TinyASR is on (`on`).
+fn attach_asr(lanes: &mut [Lane], pick: Option<usize>, on: bool) {
+    for (i, l) in lanes.iter_mut().enumerate() {
+        l.asr = if on && pick == Some(i) { l.asr.take().or_else(|| Some(asr::Assembler::default())) } else { None };
+    }
 }
 
 async fn session(mut ws: WebSocket) {
@@ -108,6 +128,8 @@ async fn session(mut ws: WebSocket) {
     let mut phone_on = true;
     let mut pcm = vec![0i16; 320];
     let mut cut = asr::Utterances::default();
+    // Which lane TinyASR's cut follows (None: production's settings).
+    let mut asr_lane: Option<usize> = None;
     let (to_asr, mut from_asr) = match ASR.get() {
         Some(Ok(Some(a))) => {
             let (tx, rx) = decoder(a.clone());
@@ -131,6 +153,14 @@ async fn session(mut ws: WebSocket) {
                 if let Some(on) = cmd["phone"].as_bool() {
                     phone_on = on;
                 }
+                // {"asr_lane": 2} or {"asr_lane": null}: which VAD cuts the speech TinyASR transcribes.
+                if let Some(v) = cmd.get("asr_lane") {
+                    asr_lane = v.as_u64().map(|i| i as usize).filter(|i| *i < lanes.len());
+                    cut = asr::Utterances::default();
+                    for l in lanes.iter_mut() {
+                        l.asr = None; // a fresh cut: nothing half-heard carries over
+                    }
+                }
                 // A changed setting restarts that lane (its scores belong to one setup).
                 if let (Some(i), Ok(cfg)) = (cmd["set"].as_u64(), serde_json::from_value::<LaneCfg>(cmd["cfg"].clone()))
                     && let Some(l) = lanes.get_mut(i as usize)
@@ -142,17 +172,23 @@ async fn session(mut ws: WebSocket) {
                     phone = dsp::PhoneLine::new();
                     cut = asr::Utterances::default();
                 }
-                // The end of a replay or of the mic: transcribe what is still open.
-                if cmd["flush"].as_bool() == Some(true)
-                    && let (Some(tx), Some(u)) = (&to_asr, cut.finish())
-                {
-                    let _ = tx.send(u);
-                }
                 if cmd["defaults"].as_bool() == Some(true) {
                     lanes = defaults().into_iter().map(Lane::new).collect();
                 }
+                attach_asr(&mut lanes, asr_lane, to_asr.is_some());
+                // The end of a replay or of the mic: transcribe what is still open.
+                if cmd["flush"].as_bool() == Some(true)
+                    && let Some(tx) = &to_asr
+                    && let Some(u) = match asr_lane {
+                        Some(i) => lanes.get_mut(i).and_then(Lane::finish_utterance),
+                        None => cut.finish(),
+                    }
+                {
+                    let _ = tx.send(u);
+                }
                 let stats: Vec<Value> = lanes.iter().map(Lane::stats_json).collect();
-                if !reply(&mut ws, json!({"st": stats, "phone": phone_on, "asr_info": asr_info(), "asr_on": to_asr.is_some()})).await {
+                let reply_json = json!({"st": stats, "phone": phone_on, "asr_info": asr_info(), "asr_on": to_asr.is_some(), "asr_lane": asr_lane});
+                if !reply(&mut ws, reply_json).await {
                     return;
                 }
             }
@@ -166,9 +202,12 @@ async fn session(mut ws: WebSocket) {
                     if phone_on {
                         phone.process(&mut pcm);
                     }
-                    let row: Vec<[f32; 4]> = lanes.iter_mut().enumerate().map(|(i, l)| l.frame(&pcm, label, i, &mut events)).collect();
+                    let row: Vec<[f32; 5]> = lanes.iter_mut().enumerate().map(|(i, l)| l.frame(&pcm, label, i, &mut events)).collect();
                     if let Some(tx) = &to_asr
-                        && let Some(u) = cut.frame(&pcm)
+                        && let Some(u) = match asr_lane {
+                            Some(i) => lanes.get_mut(i).and_then(Lane::take_utterance),
+                            None => cut.frame(&pcm),
+                        }
                     {
                         let _ = tx.send(u);
                     }
@@ -201,7 +240,8 @@ async fn main() {
     let app = Router::new()
         .route("/", get(|| async { Html(include_str!("../index.html")) }))
         .route("/ws", get(|ws: WebSocketUpgrade| async { ws.on_upgrade(session).into_response() }));
-    let listener = tokio::net::TcpListener::bind(ADDR).await.expect("bind 127.0.0.1:8790 (is vadlab already running?)");
+    let addr = std::env::var("VADLAB_ADDR").unwrap_or_else(|_| ADDR.into());
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| panic!("bind {addr}: {e} (is vadlab already running?)"));
     println!("vadlab: open http://localhost:8790 in Chrome or Edge");
     axum::serve(listener, app).await.expect("serve");
 }
