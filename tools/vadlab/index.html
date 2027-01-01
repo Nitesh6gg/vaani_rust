@@ -60,7 +60,10 @@
   .brand h1 { font: 600 20px/26px var(--f-head); letter-spacing: -.15px; margin: 0; display: flex; align-items: center; gap: 6px; }
   .chip-sm { padding: 2px 8px; border-radius: 999px; background: var(--s-high); color: var(--primary); font: 500 12px/14px var(--f-body); letter-spacing: .3px; }
   .progress-pill { display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px; border-radius: 999px; background: var(--s); border: 1px solid var(--outline-var); color: var(--on-s-var); }
-  .transport { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .transport { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-left: auto; }
+  .tools { display: flex; align-items: center; gap: 4px; }
+  /* Replay mode: the mic's own controls go (Replay has its bar below). */
+  body[data-mode="replay"] .live-only { display: none !important; }
   .seg { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--s); border: 1px solid var(--outline-var); gap: 2px; }
   .seg button { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; min-height: 28px; border: 0; border-radius: 4px; background: transparent; color: var(--on-s-var);
     font: 500 12px/14px var(--f-body); letter-spacing: .3px; cursor: pointer; transition: background .1s ease-out, color .1s ease-out; }
@@ -261,7 +264,10 @@
   @media (max-width: 760px) {
     .brand p, .btn .lbl-opt, .chk .lbl-opt { display: none; }
     .chk input { width: 18px; height: 18px; }
-    .transport { width: 100%; }
+    /* Phone: Save and theme sit beside the title; the controls below in two rows (mode, start, stop / meter, Space, phone). */
+    .brand { flex: 1 1 auto; min-width: 0; } .tools { order: 1; } .transport { order: 2; width: 100%; margin-left: 0; }
+    .transport .seg { order: 0; } #start { order: 1; } #stop { order: 2; } .meterbox { order: 3; } #talk { order: 4; } .chk { order: 5; }
+    .meterbox { flex-basis: 0; } .lvltext { display: none; }
     .meterbox { flex: 1 1 auto; } .meter { flex: 1; width: auto; }
     .toolbar .seg { width: 100%; } .toolbar .seg button { flex: 1; justify-content: center; padding: 4px 8px; }
     .params { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -281,7 +287,7 @@
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
 </head>
-<body>
+<body data-mode="live">
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-eq" viewBox="0 0 24 24"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></symbol>
   <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
@@ -327,12 +333,14 @@
         <button class="tab on" data-tab="live" role="tab" aria-selected="true"><svg class="ic sm"><use href="#i-mic"/></svg>Live</button>
         <button class="tab" data-tab="replay" role="tab" aria-selected="false"><svg class="ic sm"><use href="#i-replay"/></svg>Replay</button>
       </div>
-      <button id="start" class="btn primary"><svg class="ic sm"><use href="#i-mic"/></svg>Start<span class="lbl-opt"> mic</span></button>
-      <button id="stop" class="btn" disabled><svg class="ic sm t-bad"><use href="#i-stop"/></svg>Stop</button>
-      <div class="meterbox" title="Mic level"><svg class="ic sm t-good"><use href="#i-eq"/></svg><div class="meter" id="lvl"></div><span id="lvlText" class="mono lvltext">-- dBFS</span></div>
+      <button id="start" class="btn primary live-only"><svg class="ic sm"><use href="#i-mic"/></svg>Start<span class="lbl-opt"> mic</span></button>
+      <button id="stop" class="btn live-only" disabled><svg class="ic sm t-bad"><use href="#i-stop"/></svg>Stop</button>
+      <div class="meterbox live-only" title="Mic level"><svg class="ic sm t-good"><use href="#i-eq"/></svg><div class="meter" id="lvl"></div><span id="lvlText" class="mono lvltext">-- dBFS</span></div>
       <div id="talk" role="button" tabindex="-1" title="Hold (or hold the Space key) while you really speak"><kbd>Space</kbd><span id="talkText">Hold</span></div>
       <label class="chk" title="Makes the mic sound like a phone call (8 kHz, G.711). Turn OFF for call recordings: they already are phone audio. Keyboard: Enter switches it (Space is for speaking)."><input type="checkbox" id="phone" checked aria-label="Phone-line sound"><span>Phone<span class="lbl-opt">-line</span></span></label>
-      <button id="save" class="btn outline-prim" title="Download the live session (audio + your Space marks) as a WAV" aria-label="Save session"><svg class="ic sm"><use href="#i-save"/></svg><span class="lbl-opt">Save</span></button>
+    </div>
+    <div class="tools">
+      <button id="save" class="btn outline-prim live-only" title="Download the live session (audio + your Space marks) as a WAV" aria-label="Save session"><svg class="ic sm"><use href="#i-save"/></svg><span class="lbl-opt">Save</span></button>
       <button class="iconbtn" id="theme" title="Light / dark" aria-label="Switch light or dark theme"><svg class="ic sm"><use href="#i-moon"/></svg></button>
     </div>
   </div>
@@ -496,7 +504,7 @@ function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj))
 
 function setServer(state) {
   const chip = $('srvChip');
-  chip.textContent = state === 'up' ? (asrOn ? 'TinyASR on' : 'connected') : state === 'down' ? 'server lost' : state === 'live' ? 'mic live' : 'connecting';
+  chip.textContent = state === 'up' ? 'connected' : state === 'down' ? 'server lost' : state === 'live' ? 'mic live' : 'connecting';
   chip.style.color = state === 'down' || state === 'live' ? 'var(--error)' : state === 'up' ? 'var(--tertiary)' : '';
 }
 
@@ -1088,6 +1096,8 @@ function setSpace(on) {
 
 document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.querySelectorAll('.tab').forEach(x => { x.classList.toggle('on', x === t); x.setAttribute('aria-selected', String(x === t)); });
+  document.body.dataset.mode = t.dataset.tab;
+  if (t.dataset.tab === 'replay') { if (mic) stopMic(); } else stopReplay();
   $('pane-replay').classList.toggle('hidden', t.dataset.tab !== 'replay');
 });
 document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => {
