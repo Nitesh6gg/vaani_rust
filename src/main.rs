@@ -106,7 +106,8 @@ async fn run(alt_timer: bool) -> Result<()> {
         Some(storage) => store.use_storage(storage),
         None => tracing::warn!("MINIO_ENDPOINT not set: recordings and transcripts won't be uploaded and recorded clips can't be played"),
     }
-    tracing::info!(workflow_id = cfg.dograh_workflow_id, "connected to dograh's database");
+    store.cache_workflows(cfg.workflow_cache);
+    tracing::info!(workflow_id = cfg.dograh_workflow_id, workflow_cache_s = cfg.workflow_cache.as_secs(), "connected to dograh's database");
 
     metrics::init_series();
     tokio::spawn(metrics::serve(cfg.metrics_addr.clone()));

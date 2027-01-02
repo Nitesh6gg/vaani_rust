@@ -63,6 +63,9 @@ pub struct Config {
     /// How often Asterisk's channels are listed and those of this ARI app that Vaani lost track of are
     /// hung up (ORPHAN_SWEEP_SECONDS, default 30; 0 = off). Needs this Vaani to be the only one on its ARI app name.
     pub orphan_sweep: Duration,
+    /// How long a workflow read from Dograh is reused by the next calls (WORKFLOW_CACHE_SECONDS, default 0 = read per
+    /// call, as before). A publish in Dograh applies within this long; a campaign's start always reads it fresh.
+    pub workflow_cache: Duration,
     /// How many ended calls finish their Dograh record at once (POST_CALL_WORKERS, default 32): the
     /// last extraction, the run's completion, the recording and transcript uploads, the cost. The rest wait
     /// (their recordings stay in memory), so a burst of hang-ups can't open hundreds of uploads and LLM calls at once.
@@ -279,6 +282,7 @@ impl Config {
             campaign_dial_workers: get_num("CAMPAIGN_DIAL_WORKERS", 10)?,
             outbound_max_setup: get_num("OUTBOUND_MAX_SETUP", 30)?,
             orphan_sweep: secs("ORPHAN_SWEEP_SECONDS", 30)?,
+            workflow_cache: secs("WORKFLOW_CACHE_SECONDS", 0)?,
             post_call_workers: get_num("POST_CALL_WORKERS", 32)?,
             shutdown_wait: secs("SHUTDOWN_WAIT_SECONDS", 60)?,
             redis_pool_size: get_num("REDIS_POOL_SIZE", 4)?,
@@ -598,6 +602,7 @@ impl Config {
             campaign_dial_workers: 1,
             outbound_max_setup: 0,
             orphan_sweep: Duration::ZERO,
+            workflow_cache: Duration::ZERO,
             post_call_workers: 32,
             shutdown_wait: Duration::from_secs(10),
             redis_pool_size: 4,

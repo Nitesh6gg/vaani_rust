@@ -1,6 +1,7 @@
 //! Reads agent configuration straight from a self-hosted Dograh's Postgres, so
 //! Dograh's visual editor stays the single place agents are configured. Read
-//! fresh per call, so a publish in the editor applies to the next call.
+//! fresh per call, so a publish in the editor applies to the next call; or, with
+//! `WORKFLOW_CACHE_SECONDS`, reused that long (a campaign's start always reads it afresh).
 
 use super::{
     services::{self, Services},
@@ -32,6 +33,30 @@ pub(crate) fn test_service_url(var: &str) -> Option<String> {
     let url = std::env::var(var).ok();
     assert!(url.is_some() || std::env::var_os("REQUIRE_TEST_SERVICES").is_none(), "REQUIRE_TEST_SERVICES is set but {var} is not");
     url
+}
+
+/// Workflows kept at most (`WORKFLOW_CACHE_SECONDS`): one is a few KB to a few hundred KB, its clips shared with `ClipCache`.
+const MAX_CACHED_WORKFLOWS: u64 = 500;
+
+/// One workflow as read from Dograh, before any call's variables: what the workflow cache keeps.
+pub(super) struct WorkflowRows {
+    def_id: i64,
+    wf: WorkflowJson,
+    def_vars: String,
+    wf_vars: String,
+    def_config: String,
+    org_id: Option<i64>,
+    user_config: String,
+    tool_rows: Vec<ToolRow>,
+    clips: super::recordings::ClipSet,
+    /// From loading the recordings: any means a clip is missing, and the read is not cached.
+    warnings: Vec<String>,
+}
+
+/// A read the workflow cache doesn't keep; the calls waiting on it still share it.
+enum NotKept {
+    Partial(Arc<WorkflowRows>),
+    Failed(anyhow::Error),
 }
 
 /// What one call runs.
@@ -93,6 +118,11 @@ pub struct Store {
     pub(super) clips: Option<super::recordings::ClipCache>,
     /// The sip_trunks table, read at most once a minute (`trunks`).
     pub(super) trunks: super::trunks::TrunkCache,
+    /// Workflows read from Dograh, reused for `WORKFLOW_CACHE_SECONDS` (`cache_workflows`); `None` = read per call.
+    workflows: Option<moka::future::Cache<i32, Arc<WorkflowRows>>>,
+    /// Workflow reads from the database, for the tests.
+    #[cfg(test)]
+    reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Store {
@@ -145,7 +175,14 @@ impl Store {
             let s = gauge.status();
             (s.size.saturating_sub(s.available), s.waiting, s.max_size)
         }));
-        Ok(Self { pool, clips: None, trunks: Default::default() })
+        Ok(Self {
+            pool,
+            clips: None,
+            trunks: Default::default(),
+            workflows: None,
+            #[cfg(test)]
+            reads: Default::default(),
+        })
     }
 
     /// Loads workflow `workflow_id`. `call_vars` (caller_number, called_number)
@@ -157,6 +194,102 @@ impl Store {
     /// workflow owner's user_configurations (ari_manager.py: workflow.user_id).
     /// Tools are scoped to the workflow's organization and must be active.
     pub async fn workflow(&self, workflow_id: i32, call_vars: &Map<String, Value>) -> Result<LoadedWorkflow> {
+        let raw = self.workflow_rows(workflow_id).await?;
+        // This call's own values (its numbers, its contact's data) are filled in here, per call: the cached rows never
+        // hold one caller's prompt for the next.
+        let mut vars = template_vars(&raw.def_vars);
+        if vars.is_empty() {
+            vars = template_vars(&raw.wf_vars);
+        }
+        vars.extend(call_vars.clone());
+        let mut warnings = raw.warnings.clone();
+        let (workflow, build_warnings) = wfjson::build(&raw.wf, &vars, &raw.tool_rows, &raw.clips, Timestamp::now())
+            .with_context(|| format!("dograh: workflow {workflow_id}"))?;
+        warnings.extend(build_warnings);
+        let (services, w) =
+            services::resolve(&raw.user_config, &raw.def_config).with_context(|| format!("dograh: workflow {workflow_id}: models"))?;
+        warnings.extend(w);
+        let (idle_timeout, max_duration, w) = call_limits(&raw.def_config);
+        warnings.extend(w);
+        let (voicemail, w) = voicemail_detection(&raw.def_config);
+        warnings.extend(w);
+
+        Ok(LoadedWorkflow {
+            id: workflow_id,
+            definition_id: raw.def_id,
+            org_id: raw.org_id,
+            workflow,
+            services,
+            idle_timeout,
+            max_duration,
+            voicemail,
+            warnings,
+        })
+    }
+
+    /// Reuse workflows read from Dograh for `ttl` (`WORKFLOW_CACHE_SECONDS`); zero reads one per call, as before.
+    pub fn cache_workflows(&mut self, ttl: Duration) {
+        self.workflows =
+            (!ttl.is_zero()).then(|| moka::future::Cache::builder().max_capacity(MAX_CACHED_WORKFLOWS).time_to_live(ttl).build());
+    }
+
+    /// Reads workflow `workflow_id` afresh and loads every recording it plays, into the cache when it is on: a campaign
+    /// calls this as it starts, so its first callers neither wait for clips to download and convert nor run on a
+    /// version older than the campaign.
+    pub async fn warm_workflow(&self, workflow_id: i32) {
+        if let Some(cache) = &self.workflows {
+            cache.invalidate(&workflow_id).await;
+        }
+        let started = std::time::Instant::now();
+        match self.workflow_rows(workflow_id).await {
+            Ok(raw) => tracing::info!(
+                component = "dograh",
+                event = "workflow.warmed",
+                workflow_id,
+                clips = raw.clips.by_pk.len().max(raw.clips.by_id.len()),
+                warnings = raw.warnings.len(),
+                ms = started.elapsed().as_millis() as u64,
+                "workflow read and its recordings loaded"
+            ),
+            Err(e) => {
+                tracing::warn!(component = "dograh", event = "workflow.warm_failed", workflow_id, error = %format!("{e:#}"), "reading the workflow ahead of the campaign failed")
+            }
+        }
+    }
+
+    /// The workflow's rows, from the cache when it is on. Only a complete read is kept: a failed one, or one with a
+    /// recording that didn't load, is read again by the next call (the calls waiting on it share it).
+    async fn workflow_rows(&self, workflow_id: i32) -> Result<Arc<WorkflowRows>> {
+        let Some(cache) = &self.workflows else {
+            metrics::workflow_load(false);
+            return self.read_workflow(workflow_id).await;
+        };
+        let read = async {
+            match self.read_workflow(workflow_id).await {
+                Ok(r) if r.warnings.is_empty() => Ok(r),
+                Ok(r) => Err(NotKept::Partial(r)),
+                Err(e) => Err(NotKept::Failed(e)),
+            }
+        };
+        match cache.entry(workflow_id).or_try_insert_with(read).await {
+            Ok(e) => {
+                metrics::workflow_load(!e.is_fresh());
+                Ok(e.into_value())
+            }
+            Err(e) => {
+                metrics::workflow_load(false);
+                match &*e {
+                    NotKept::Partial(r) => Ok(r.clone()),
+                    NotKept::Failed(err) => Err(anyhow!("{err:#}")),
+                }
+            }
+        }
+    }
+
+    /// The database's part of `workflow`: everything but this call's own variables.
+    async fn read_workflow(&self, workflow_id: i32) -> Result<Arc<WorkflowRows>> {
+        #[cfg(test)]
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let db = self.db().await?;
         let row = db
             .query_opt(
@@ -175,47 +308,26 @@ impl Store {
             .with_context(|| format!("dograh: query workflow {workflow_id}"))?
             .ok_or_else(|| anyhow!("dograh: workflow {workflow_id} not found or has no published definition"))?;
 
-        let def_id: i64 = row.get(0);
-        let (def_json, def_vars, wf_vars, def_config): (String, String, String, String) = (row.get(1), row.get(2), row.get(3), row.get(4));
         let org_id: Option<i64> = row.get(5);
-        let user_config: String = row.get(6);
-
-        let wf = WorkflowJson::parse(&def_json).with_context(|| format!("dograh: workflow {workflow_id}"))?;
-
-        let mut vars = template_vars(&def_vars);
-        if vars.is_empty() {
-            vars = template_vars(&wf_vars);
-        }
-        vars.extend(call_vars.clone());
-
+        let wf = WorkflowJson::parse(&row.get::<_, String>(1)).with_context(|| format!("dograh: workflow {workflow_id}"))?;
         let tool_rows = self.tools(&db, &wf.tool_uuids(), org_id).await?;
         // The connection goes back before the clips load: `load_clips` takes its own for the recordings query,
         // and downloads and converts clips (up to 30 s on a cold cache) that must not pin one.
         drop(db);
         let (pks, by_id) = wf.recording_needs(&tool_rows);
-        let (clips, mut warnings) = self.load_clips(org_id, &pks, by_id).await;
-        let (workflow, build_warnings) =
-            wfjson::build(&wf, &vars, &tool_rows, &clips, Timestamp::now()).with_context(|| format!("dograh: workflow {workflow_id}"))?;
-        warnings.extend(build_warnings);
-        let (services, w) =
-            services::resolve(&user_config, &def_config).with_context(|| format!("dograh: workflow {workflow_id}: models"))?;
-        warnings.extend(w);
-        let (idle_timeout, max_duration, w) = call_limits(&def_config);
-        warnings.extend(w);
-        let (voicemail, w) = voicemail_detection(&def_config);
-        warnings.extend(w);
-
-        Ok(LoadedWorkflow {
-            id: workflow_id,
-            definition_id: def_id,
+        let (clips, warnings) = self.load_clips(org_id, &pks, by_id).await;
+        Ok(Arc::new(WorkflowRows {
+            def_id: row.get(0),
+            wf,
+            def_vars: row.get(2),
+            wf_vars: row.get(3),
+            def_config: row.get(4),
             org_id,
-            workflow,
-            services,
-            idle_timeout,
-            max_duration,
-            voicemail,
+            user_config: row.get(6),
+            tool_rows,
+            clips,
             warnings,
-        })
+        }))
     }
 
     /// A store whose database is never reached (a pool that connects on first use, to nowhere), for tests of code that
@@ -225,7 +337,14 @@ impl Store {
         let mut cfg = deadpool_postgres::Config::new();
         cfg.url = Some("postgres://nobody@127.0.0.1:1/none".into());
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
-        Self { pool, clips: None, trunks: Default::default() }
+        Self {
+            pool,
+            clips: None,
+            trunks: Default::default(),
+            workflows: None,
+            #[cfg(test)]
+            reads: Default::default(),
+        }
     }
 
     /// A store on its own fresh schema of the Postgres named by
@@ -460,6 +579,103 @@ mod tests {
         assert_eq!(w.warnings, [r#"node "Start": tool 22222222-2222-2222-2222-222222222222 not found or not active"#]);
         let err = store.workflow(999, &Map::new()).await.err().unwrap();
         assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    const CACHE_SCHEMA: &str = r#"
+        CREATE TABLE workflows (id serial PRIMARY KEY, user_id int, organization_id int, released_definition_id int, template_context_variables jsonb);
+        CREATE TABLE workflow_definitions (id serial PRIMARY KEY, workflow_id int, workflow_json jsonb, template_context_variables jsonb, workflow_configurations jsonb, is_current bool);
+        CREATE TABLE user_configurations (id serial PRIMARY KEY, user_id int, configuration jsonb);
+        CREATE TABLE tools (tool_uuid uuid, organization_id int, name text, description text, category text, status text, definition jsonb);
+        CREATE TABLE external_credentials (credential_uuid varchar, organization_id int, credential_type text, credential_data jsonb, is_active bool);
+        CREATE TABLE workflow_recordings (id serial PRIMARY KEY, organization_id int, recording_id text, transcript text, storage_key text, storage_backend text, is_active bool);
+        INSERT INTO workflow_recordings (id, organization_id, recording_id, transcript, storage_key, storage_backend, is_active)
+          VALUES (5, 3, 'greet', 'Namaste!', 'k', 'minio', true);
+        INSERT INTO user_configurations (user_id, configuration) VALUES (7, '{
+          "llm": {"provider":"openai","api_key":"sk","model":"m"}, "stt": {"provider":"sarvam","api_key":"k"}, "tts": {"provider":"sarvam","api_key":"k"}}');
+        INSERT INTO workflows (id, user_id, organization_id) VALUES (42, 7, 3), (43, 7, 3);
+        INSERT INTO workflow_definitions (workflow_id, workflow_json, is_current) VALUES
+          (42, '{"nodes":[{"id":"1","type":"startCall","data":{"name":"Start","prompt":"v1, caller {{caller_number}}.","is_start":true}}]}', true),
+          (43, '{"nodes":[{"id":"1","type":"startCall","data":{"name":"Start","prompt":"p","is_start":true,"greeting_type":"audio","greeting_recording_id":"5"}}]}', true);
+        "#;
+
+    fn caller(n: &str) -> Map<String, Value> {
+        serde_json::json!({ "caller_number": n }).as_object().unwrap().clone()
+    }
+
+    fn start_prompt(w: &LoadedWorkflow) -> &str {
+        &w.workflow.nodes[w.workflow.start].prompt
+    }
+
+    /// With the cache on, calls reuse one read, yet each gets its own variables; a campaign's start reads afresh.
+    #[tokio::test]
+    async fn the_workflow_cache_reuses_the_rows_and_renders_each_calls_variables() {
+        let Some((mut store, _)) = Store::for_test("t_wf_cache", CACHE_SCHEMA).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        let reads = || store.reads.load(std::sync::atomic::Ordering::Relaxed);
+        // Off (the default): one read per call, as before.
+        store.workflow(42, &caller("1")).await.unwrap();
+        store.workflow(42, &caller("1")).await.unwrap();
+        assert_eq!(reads(), 2);
+
+        store.cache_workflows(Duration::from_secs(60));
+        let store = store;
+        let reads = || store.reads.load(std::sync::atomic::Ordering::Relaxed);
+        let a = store.workflow(42, &caller("111")).await.unwrap();
+        let db = store.db().await.unwrap();
+        db.execute(
+            "UPDATE workflow_definitions SET workflow_json = replace(workflow_json::text, 'v1', 'v2')::jsonb WHERE workflow_id = 42",
+            &[],
+        )
+        .await
+        .unwrap();
+        drop(db);
+        let b = store.workflow(42, &caller("222")).await.unwrap();
+        assert_eq!(start_prompt(&a), "v1, caller 111.");
+        assert_eq!(start_prompt(&b), "v1, caller 222.", "the rows came from the cache; the caller's number is this call's");
+        assert_eq!(reads(), 3, "one read for both calls");
+
+        store.warm_workflow(42).await;
+        assert_eq!(reads(), 4, "a campaign's start reads afresh");
+        assert_eq!(start_prompt(&store.workflow(42, &caller("333")).await.unwrap()), "v2, caller 333.");
+        assert_eq!(reads(), 4, "and that read is what the next calls use");
+    }
+
+    /// Calls that find the cache empty at the same moment (a campaign's first dials) share one read.
+    #[tokio::test]
+    async fn calls_arriving_together_share_one_read() {
+        let Some((mut store, _)) = Store::for_test("t_wf_cache_herd", CACHE_SCHEMA).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        store.cache_workflows(Duration::from_secs(60));
+        let loads: Vec<_> = (0..20)
+            .map(|i| {
+                let store = store.clone();
+                tokio::spawn(async move { store.workflow(42, &caller(&i.to_string())).await })
+            })
+            .collect();
+        for (i, l) in loads.into_iter().enumerate() {
+            assert_eq!(start_prompt(&l.await.unwrap().unwrap()), format!("v1, caller {i}."));
+        }
+        assert_eq!(store.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// A failed read, or one whose recording didn't load, is not kept: the next call reads again.
+    #[tokio::test]
+    async fn a_failed_or_partial_read_is_not_cached() {
+        let Some((mut store, _)) = Store::for_test("t_wf_cache_fail", CACHE_SCHEMA).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL not set");
+        };
+        store.cache_workflows(Duration::from_secs(60));
+        let reads = || store.reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(store.workflow(999, &Map::new()).await.is_err());
+        assert!(store.workflow(999, &Map::new()).await.is_err());
+        assert_eq!(reads(), 2, "not found is not remembered");
+        // Workflow 43's greeting is a recording, and this store has no MinIO: the clip can't load.
+        let w = store.workflow(43, &Map::new()).await.unwrap();
+        assert!(w.warnings.iter().any(|x| x.contains("recordings unavailable")), "{:?}", w.warnings);
+        store.workflow(43, &Map::new()).await.unwrap();
+        assert_eq!(reads(), 4, "a read missing a clip is tried again");
     }
 
     /// Recordings end to end: rows in Postgres, objects in (a fake) MinIO, ffmpeg

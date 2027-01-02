@@ -34,6 +34,14 @@ const OUTCOME_LABELS: [&str; 6] = ["connected", "busy", "no-answer", "unavailabl
 pub static CAMPAIGN_PAUSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 const PAUSE_LABELS: [&str; 3] = ["breaker", "wallet", "provider"];
 
+/// `vaani_workflow_loads_total{source}`: a call's workflow from the cache (`WORKFLOW_CACHE_SECONDS`) or from the database.
+pub static WORKFLOW_LOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const WORKFLOW_SOURCES: [&str; 2] = ["cache", "db"];
+
+pub fn workflow_load(from_cache: bool) {
+    WORKFLOW_LOADS[usize::from(!from_cache)].fetch_add(1, Relaxed);
+}
+
 pub fn campaign_outcome(status: &str) {
     if let Some(i) = OUTCOME_LABELS.iter().position(|l| *l == status) {
         CAMPAIGN_OUTCOMES[i].fetch_add(1, Relaxed);
@@ -602,6 +610,10 @@ vaani_redis_errors_total {}
     out.push_str("# TYPE vaani_campaign_pauses_total counter\n");
     for (l, c) in PAUSE_LABELS.iter().zip(&CAMPAIGN_PAUSES) {
         out.push_str(&format!("vaani_campaign_pauses_total{{reason=\"{l}\"}} {}\n", c.load(Relaxed)));
+    }
+    out.push_str("# TYPE vaani_workflow_loads_total counter\n");
+    for (l, c) in WORKFLOW_SOURCES.iter().zip(&WORKFLOW_LOADS) {
+        out.push_str(&format!("vaani_workflow_loads_total{{source=\"{l}\"}} {}\n", c.load(Relaxed)));
     }
     let (rx, tx) = parse_net_dev(&std::fs::read_to_string("/proc/self/net/dev").unwrap_or_default());
     out.push_str(&format!(

@@ -103,6 +103,17 @@ struct State {
     /// Calls placed and not yet over, per campaign.
     inflight: HashMap<i32, i64>,
     live_runs: HashSet<i64>,
+    /// The campaigns the last scan found running: one missing from it has just started (or resumed).
+    running: HashSet<i32>,
+}
+
+/// The workflows of the campaigns in `now` that weren't running at the last scan (`seen`, then replaced by `now`'s).
+fn newly_running(seen: &mut HashSet<i32>, now: &[Campaign]) -> Vec<i32> {
+    let mut workflows: Vec<i32> = now.iter().filter(|c| !seen.contains(&c.id)).map(|c| c.workflow_id).collect();
+    workflows.sort_unstable();
+    workflows.dedup();
+    *seen = now.iter().map(|c| c.id).collect();
+    workflows
 }
 
 pub struct Runner {
@@ -195,6 +206,13 @@ impl Runner {
                 return;
             }
         };
+        // A campaign that has just started reads its workflow afresh and loads its recordings beside the first dials
+        // (not before them: a cold clip load takes up to 30 s); the first calls to answer share that load.
+        let started = newly_running(&mut self.state.lock().unwrap().running, &campaigns);
+        for workflow_id in started {
+            let store = self.store.clone();
+            tokio::spawn(async move { store.warm_workflow(workflow_id).await });
+        }
         for c in campaigns {
             self.start_worker(&c, false);
         }
@@ -749,6 +767,17 @@ mod tests {
     use super::*;
     use crate::testkit::CAMPAIGN_SCHEMA;
     use serde_json::json;
+
+    /// A campaign's workflow is read ahead once as it starts (or resumes), not on every scan while it runs.
+    #[test]
+    fn a_campaign_is_warmed_when_it_starts_running() {
+        let c = |id, workflow_id| Campaign { id, workflow_id, ..Default::default() };
+        let mut seen = HashSet::new();
+        assert_eq!(newly_running(&mut seen, &[c(1, 42), c(2, 42), c(3, 7)]), [7, 42], "first scan: each workflow once");
+        assert!(newly_running(&mut seen, &[c(1, 42), c(2, 42), c(3, 7)]).is_empty(), "still running: nothing");
+        assert!(newly_running(&mut seen, &[c(1, 42)]).is_empty(), "paused ones leave");
+        assert_eq!(newly_running(&mut seen, &[c(1, 42), c(3, 7)]), [7], "a resumed campaign is warmed again");
+    }
 
     type Placed = Arc<Mutex<Vec<(String, String, String, i32, i64, serde_json::Map<String, Value>, crate::ari::outbound::Done)>>>;
 
