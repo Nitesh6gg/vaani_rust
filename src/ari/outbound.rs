@@ -33,13 +33,28 @@ pub struct Outcome {
     /// no-answer, rejected, failed), for the caller to complete the run.
     pub connected: bool,
     pub status: &'static str,
-    /// Asterisk's hangup cause, if there was one.
+    /// The Q.850 hangup cause (Asterisk's, or mapped from the SIP response as chan_sip does), 0 if none.
     pub cause: i64,
+    /// The SIP final response of a call we placed over SIP ourselves, 0 if none (ARI calls, no response).
+    pub sip_code: u16,
+    /// "" or why a SIP call ended without a usable response: "ring_timeout" (we cancelled), "no_response".
+    pub detail: &'static str,
 }
 
 impl Outcome {
-    fn unanswered(status: &'static str, cause: i64) -> Self {
-        Self { connected: false, status, cause }
+    pub fn unanswered(status: &'static str, cause: i64) -> Self {
+        Self { connected: false, status, cause, sip_code: 0, detail: "" }
+    }
+
+    pub fn connected() -> Self {
+        Self { connected: true, status: "", cause: 0, sip_code: 0, detail: "" }
+    }
+
+    /// A connected call the agent ran, which ended for `end_reason`: a dead-air ending (`calllog::dead_air`) or a
+    /// voicemail is kept as the status, for the dialer to retry the contact.
+    pub fn after(end_reason: Option<&'static str>) -> Self {
+        use crate::agent::calllog::{VOICEMAIL, dead_air};
+        Self { status: end_reason.filter(|r| dead_air(r) || *r == VOICEMAIL).unwrap_or(""), ..Self::connected() }
     }
 }
 
@@ -98,9 +113,15 @@ impl OutboundCall {
         }
     }
 
-    /// The agent is on the call: from here the call is "connected" when it ends.
+    /// The agent is on the call: from here the call is "connected" when it ends, and the outcome is given by
+    /// `agent_done`, with the agent's end reason.
     pub fn agent_started(&self) {
         self.state.lock().unwrap().agent_started = true;
+    }
+
+    /// The agent's run of the call is over (it ended for `end_reason`).
+    pub fn agent_done(&self, end_reason: Option<&'static str>) {
+        self.finish(Outcome::after(end_reason));
     }
 }
 
@@ -211,13 +232,12 @@ impl Manager {
         oc.finish(Outcome::unanswered(STATUS_NO_ANSWER, 0));
     }
 
-    /// The end of an answered outbound call (from teardown): connected if the agent was on it, failed if
-    /// the media setup never got that far (the callee heard nothing).
+    /// The end of an answered outbound call (from teardown): failed if the media setup never got as far as the agent
+    /// (the callee heard nothing). Once the agent was on it, its outcome waits for the agent's end reason (`agent_done`,
+    /// as the agent returns: a teardown usually comes first, from the agent's own hangup).
     pub(super) fn finish_outbound(&self, call_id: &str, oc: &OutboundCall) {
         self.outbound.lock().unwrap().remove(call_id);
-        if oc.state.lock().unwrap().agent_started {
-            oc.finish(Outcome { connected: true, status: "", cause: 0 });
-        } else {
+        if !oc.state.lock().unwrap().agent_started {
             oc.finish(Outcome::unanswered(STATUS_FAILED, 0));
         }
     }
@@ -240,7 +260,21 @@ impl Manager {
 
 #[cfg(test)]
 mod tests {
-    use super::plain_number;
+    use super::{Outcome, plain_number};
+    use crate::agent::calllog;
+
+    /// A connected call keeps its end reason as the status only when the dialer must retry it: dead air, a voicemail or
+    /// a carrier announcement. Any other ending is a conversation that happened.
+    #[test]
+    fn a_connected_call_keeps_only_the_endings_the_dialer_retries() {
+        for r in [calllog::NO_CALLER_AUDIO, calllog::CALLER_CANNOT_HEAR, calllog::VOICEMAIL, calllog::CARRIER_ANNOUNCEMENT] {
+            assert_eq!(Outcome::after(Some(r)).status, r);
+        }
+        for r in [Some(calllog::END_CALL_TOOL), Some(calllog::END_NODE), None] {
+            assert_eq!(Outcome::after(r).status, "", "{r:?}");
+        }
+        assert!(Outcome::after(Some(calllog::VOICEMAIL)).connected);
+    }
 
     /// The display name sent to Asterisk never reaches the call's record.
     #[test]

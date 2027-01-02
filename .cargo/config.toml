@@ -1,0 +1,4 @@
+[build]
+# tokio's unstable APIs (the per-worker timer, A4 stage 1). A RUSTFLAGS environment variable REPLACES this list:
+# add "--cfg tokio_unstable" to it when building with extra flags.
+rustflags = ["--cfg", "tokio_unstable"]

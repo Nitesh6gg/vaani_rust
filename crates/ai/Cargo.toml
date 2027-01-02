@@ -1,0 +1,33 @@
+[package]
+name = "vaani-ai"
+version.workspace = true
+edition.workspace = true
+description = "Provider clients: Sarvam STT and TTS over WebSocket, the OpenAI-compatible LLM, the sentence chunker."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+unicode-properties = { workspace = true }
+vaani-media = { workspace = true }
+vaani-metrics = { workspace = true }
+vaani-telemetry = { workspace = true }
+
+[dev-dependencies]
+vaani-testkit = { workspace = true }
+tokio-rustls = { workspace = true }

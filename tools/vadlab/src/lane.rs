@@ -9,6 +9,7 @@ use crate::{
     media::{FRAME_INTERVAL, Frame},
     silero::{CHUNK, TinySilero},
     sttgate::{GateConfig, SttGate},
+    talker::{GateMode, Talker, TalkerGate, Verdict},
     vad::{BargeInDetector, Loudness, VoteDetector, dbfs},
 };
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,12 @@ const MAX_PAUSE: Duration = Duration::from_secs(10);
 const LABEL_SLACK: Duration = Duration::from_millis(500);
 /// A spacebar press shorter than this isn't scored.
 const MIN_PRESS: Duration = Duration::from_millis(300);
+/// The talker gate's clamp, production's defaults (BARGE_IN_TALKER_FLOOR_DBFS, BARGE_IN_TALKER_CEILING_DBFS).
+const TALKER_FLOOR_DB: f32 = -38.0;
+const TALKER_CEILING_DB: f32 = -22.0;
+/// As the engine's handler: a speech run is judged on its last 400 ms, from 200 ms before the VAD's votes began.
+const PAUSE_LEAD: Duration = Duration::from_millis(200);
+const PAUSE_SPAN: Duration = Duration::from_millis(400);
 /// Production's defaults (STT_PREROLL_MS, STT_HANGOVER_MS, STT_GATE_RMS_FLOOR).
 const GATE: GateConfig = GateConfig { preroll: Duration::from_millis(1000), hangover: Duration::from_millis(700), rms_floor: 400.0 };
 
@@ -48,6 +55,11 @@ pub struct LaneCfg {
     pub min_ms: u32,
     /// RNNoise in front of the model.
     pub rnnoise: bool,
+    /// If set, the engine's talker gate (BARGE_IN_TALKER_DB): speech more than this many dB below your own voice doesn't
+    /// stop the agent. Your voice is learned from your Space presses (the engine learns it from answers given while the
+    /// agent is silent, which the lab, always "talking", has none of).
+    #[serde(default)]
+    pub talker_db: Option<f32>,
 }
 
 fn model(name: &str) -> Model {
@@ -87,6 +99,9 @@ pub struct Stats {
     pub longest_ms: u64,
     pub presses: u64,
     pub caught: u64,
+    /// Speech runs the talker gate kept from stopping the agent; `_real` of them with Space held (your voice ignored).
+    pub talker_blocked: u64,
+    pub talker_blocked_real: u64,
 }
 
 pub struct Lane {
@@ -106,6 +121,15 @@ pub struct Lane {
     last_label: Option<Instant>,
     press: Option<(Instant, bool)>, // start, a pause was on during it
     pub stats: Stats,
+    /// Your voice's level (learned from Space presses) and the frames' levels, when the talker gate is on.
+    pub talker: Talker,
+    talker_gate: Option<TalkerGate>,
+    run_start: Option<Instant>,
+    /// This speech run was already counted as ignored.
+    blocked_run: bool,
+    /// Set on the lane the page picked for TinyASR: its gate's output becomes utterances (`take_utterance`).
+    pub asr: Option<crate::asr::Assembler>,
+    ready: Option<crate::asr::Utterance>,
 }
 
 impl Lane {
@@ -124,6 +148,8 @@ impl Lane {
             prob >= thr
         }))
         .with_loudness(Loudness { floor_db: cfg.floor_db, snr_db: cfg.snr_db });
+        let talker_gate =
+            cfg.talker_db.map(|offset_db| TalkerGate { mode: GateMode::On, offset_db, floor_db: TALKER_FLOOR_DB, ceiling_db: TALKER_CEILING_DB });
         let t0 = Instant::now();
         Self {
             // The handler pauses once a run has lasted min_ms, timed from its first frame: 200 ms = the 11th frame.
@@ -142,14 +168,29 @@ impl Lane {
             last_label: None,
             press: None,
             stats: Stats::default(),
+            talker: Talker::new(),
+            talker_gate,
+            run_start: None,
+            blocked_run: false,
+            asr: None,
+            ready: None,
         }
     }
 
     /// One 20 ms frame; `label` = the spacebar is down (really speaking). Returns [highest hop probability, the
-    /// frame's loudness in dBFS, paused, the line's background in dBFS] for the display, and pushes pause/resume events.
-    pub fn frame(&mut self, pcm: &[i16], label: bool, lane: usize, events: &mut Vec<Value>) -> [f32; 4] {
+    /// frame's loudness in dBFS, paused, the line's background in dBFS, the talker gate's threshold in dBFS (-100: none)]
+    /// for the display, and pushes pause/resume events.
+    pub fn frame(&mut self, pcm: &[i16], label: bool, lane: usize, events: &mut Vec<Value>) -> [f32; 5] {
         let now = self.t0 + FRAME_INTERVAL * self.idx;
         self.idx += 1;
+        if self.talker_gate.is_some() {
+            // The raw line, as the engine measures it (before any RNNoise).
+            let mut raw: Frame = [0; crate::media::FRAME_SIZE];
+            for (d, s) in raw.chunks_exact_mut(2).zip(pcm) {
+                d.copy_from_slice(&s.to_le_bytes());
+            }
+            self.talker.frame(now, &raw);
+        }
         let mut samples = pcm.to_vec();
         if let Some(d) = self.denoise.as_mut() {
             d.process(&mut samples);
@@ -182,6 +223,12 @@ impl Lane {
                 if now - start >= MIN_PRESS {
                     self.stats.presses += 1;
                     self.stats.caught += covered as u64;
+                    // Your voice: what the talker gate compares everything else with.
+                    if self.talker_gate.is_some()
+                        && let Some(level) = self.talker.level(start, now)
+                    {
+                        self.talker.learn(level);
+                    }
                 }
             }
             (None, false) => {}
@@ -190,7 +237,15 @@ impl Lane {
         match self.paused_at {
             None => {
                 self.run = if detected { self.run + 1 } else { 0 };
-                if self.run >= self.min_run {
+                if self.run == 0 {
+                    self.run_start = None;
+                    self.blocked_run = false;
+                } else if self.run == 1 {
+                    self.run_start = Some(now);
+                }
+                if self.run >= self.min_run && self.talker_blocks(now, label) {
+                    // Background by its level: the reply plays on; judged again on the next frame of the run.
+                } else if self.run >= self.min_run {
                     let real = self.last_label.is_some_and(|l| now - l <= LABEL_SLACK);
                     self.paused_at = Some(now);
                     self.paused_real = real;
@@ -221,9 +276,49 @@ impl Lane {
             }
         }
 
+        let threshold = match (self.talker_gate, self.talker.reference()) {
+            (Some(g), Some(r)) => (r - g.offset_db).clamp(g.floor_db, g.ceiling_db),
+            _ => -100.0,
+        };
         let why = self.gate.cfg().voiced(self.last_speech, now, &frame);
-        self.gate.frame(&frame, why, now, &mut |_| {});
-        [pmax, dbfs(&samples), self.paused_at.is_some() as u8 as f32, self.vad.background()]
+        let mut sent = Vec::new();
+        let collect = self.asr.is_some();
+        let opened = self.gate.frame(&frame, why, now, &mut |f| {
+            if collect {
+                sent.push(*f);
+            }
+        });
+        if let Some(u) = self.asr.as_mut().and_then(|a| a.push(opened, &sent)) {
+            self.ready = Some(u);
+        }
+        [pmax, dbfs(&samples), self.paused_at.is_some() as u8 as f32, self.vad.background(), threshold]
+    }
+
+    /// With the talker gate on: whether this speech run is too far below your voice to stop the agent (the engine's
+    /// `talker_blocks_pause`: its last 400 ms, counted once per run). No learned voice yet: nothing is blocked.
+    fn talker_blocks(&mut self, now: Instant, label: bool) -> bool {
+        let Some(gate) = self.talker_gate else { return false };
+        let from = self.run_start.map(|s| s.checked_sub(PAUSE_LEAD).unwrap_or(s)).unwrap_or(now);
+        let Some(level) = self.talker.level(from.max(now.checked_sub(PAUSE_SPAN).unwrap_or(now)), now) else { return false };
+        if !matches!(self.talker.verdict(level, &gate), Verdict::Block { .. }) {
+            return false;
+        }
+        if !self.blocked_run {
+            self.blocked_run = true;
+            self.stats.talker_blocked += 1;
+            self.stats.talker_blocked_real += (label || self.last_label.is_some_and(|l| now - l <= LABEL_SLACK)) as u64;
+        }
+        true
+    }
+
+    /// The utterance this lane's gate just ended, when the lane is picked for TinyASR.
+    pub fn take_utterance(&mut self) -> Option<crate::asr::Utterance> {
+        self.ready.take()
+    }
+
+    /// The utterance still open at the end of the audio.
+    pub fn finish_utterance(&mut self) -> Option<crate::asr::Utterance> {
+        self.asr.as_mut().and_then(crate::asr::Assembler::finish)
     }
 
     pub fn stats_json(&self) -> Value {
@@ -242,6 +337,9 @@ impl Lane {
             "caught": s.caught,
             "speech_pct": 100.0 * s.speech_hops as f64 / s.hops.max(1) as f64,
             "gate_pct": 100.0 * self.gate.sent_frames as f64 / s.frames.max(1) as f64,
+            "talker_blocked": s.talker_blocked,
+            "talker_blocked_real": s.talker_blocked_real,
+            "talker_ref_db": self.talker.reference(),
         })
     }
 }
@@ -251,7 +349,11 @@ mod tests {
     use super::*;
 
     fn cfg(floor_db: Option<f32>, min_ms: u32) -> LaneCfg {
-        LaneCfg { name: String::new(), model: "test".into(), thr: 0.5, floor_db, snr_db: None, min_ms, rnnoise: false }
+        LaneCfg { name: String::new(), model: "test".into(), thr: 0.5, floor_db, snr_db: None, min_ms, rnnoise: false, talker_db: None }
+    }
+
+    fn gated() -> LaneCfg {
+        LaneCfg { talker_db: Some(12.0), ..cfg(None, 200) }
     }
 
     /// A stand-in model: any non-silent hop is speech.
@@ -305,10 +407,62 @@ mod tests {
     }
 
     #[test]
+    fn a_lane_chosen_for_tinyasr_hands_out_what_its_gate_sends() {
+        let mut ev = vec![];
+        // The floor makes the two lanes' verdicts differ: 300 (~-41 dBFS) is speech to one, not to the other.
+        let (mut open, mut strict, mut idle) = (lane(cfg(None, 200)), lane(cfg(Some(-35.0), 200)), lane(cfg(None, 200)));
+        open.asr = Some(crate::asr::Assembler::default());
+        strict.asr = Some(crate::asr::Assembler::default());
+        let mut got = [vec![], vec![], vec![]];
+        for (level, frames) in [(0, 100), (300, 50), (0, 100)] {
+            for _ in 0..frames {
+                for (i, l) in [&mut open, &mut strict, &mut idle].into_iter().enumerate() {
+                    l.frame(&[level; 320], false, 0, &mut ev);
+                    got[i].extend(l.take_utterance());
+                }
+            }
+        }
+        assert_eq!(got[0].len(), 1, "the soft second is one utterance to the lane that hears it");
+        let secs = got[0][0].pcm.len() as f64 / 16000.0;
+        assert!((2.6..=2.8).contains(&secs), "1 s pre-roll + 1 s + 0.7 s hangover, got {secs}");
+        assert!(got[1].is_empty(), "under the floor: the strict lane's gate never opens on it");
+        assert!(got[2].is_empty() && idle.asr.is_none(), "a lane not chosen for TinyASR hands out nothing");
+    }
+
+    #[test]
+    fn the_talker_gate_ignores_speech_well_below_your_learned_voice() {
+        let (mut l, mut ev) = (lane(gated()), vec![]);
+        // Your voice, Space held: ~-12 dBFS, learned when the press ends. Threshold -12 - 12 = -24 dBFS.
+        feed(&mut l, 8000, true, 50, &mut ev);
+        feed(&mut l, 0, false, 100, &mut ev);
+        assert_eq!((l.stats.pauses, l.stats.caught), (1, 1), "your own speech still stops the agent");
+        assert!(l.talker.reference().is_some_and(|r| (r - -12.3).abs() < 1.0), "learned {:?}", l.talker.reference());
+
+        // Someone nearby, ~-30 dBFS, no Space: 18 dB below you, so the reply plays on.
+        feed(&mut l, 1000, false, 50, &mut ev);
+        feed(&mut l, 0, false, 100, &mut ev);
+        assert_eq!((l.stats.pauses, l.stats.false_pauses, l.stats.talker_blocked), (1, 0, 1), "one run ignored, once");
+
+        // Loud speech without Space still stops it (a false stop: the gate only judges level).
+        feed(&mut l, 8000, false, 30, &mut ev);
+        assert_eq!((l.stats.pauses, l.stats.false_pauses), (2, 1));
+        let th = l.frame(&[8000; 320], false, 0, &mut ev)[4];
+        assert!((th - -24.3).abs() < 1.0, "the threshold drawn on the chart: {th}");
+    }
+
+    #[test]
+    fn before_your_first_press_the_talker_gate_blocks_nothing() {
+        let (mut l, mut ev) = (lane(gated()), vec![]);
+        feed(&mut l, 1000, false, 50, &mut ev);
+        assert_eq!((l.stats.pauses, l.stats.talker_blocked), (1, 0), "no reference yet: as in the engine, it passes");
+        assert_eq!(l.frame(&[0; 320], false, 0, &mut ev)[4], -100.0, "no threshold to draw");
+    }
+
+    #[test]
     fn every_model_runs() {
         let mut ev = vec![];
         for m in ["e12", "e20", "silero"] {
-            let mut l = Lane::new(LaneCfg { name: m.into(), model: m.into(), thr: 0.5, floor_db: None, snr_db: None, min_ms: 200, rnnoise: true });
+            let mut l = Lane::new(LaneCfg { name: m.into(), model: m.into(), thr: 0.5, floor_db: None, snr_db: None, min_ms: 200, rnnoise: true, talker_db: None });
             feed(&mut l, 0, false, 30, &mut ev);
             assert_eq!(l.stats.hops, 30 * 320 / 256, "{m}");
         }

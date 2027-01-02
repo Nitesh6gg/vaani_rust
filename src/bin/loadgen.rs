@@ -7,7 +7,7 @@
 //! silence, and reads the agent's audio back. The mock STT "hears" the caller say something every
 //! `--turn-secs`, which drives an LLM request and a TTS reply, as on a real call.
 //!
-//! See `docs/LOADTEST.md`. Run `loadgen --help` for the options.
+//! See `docs/performance/LOADTEST.md`. Run `loadgen --help` for the options.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -31,6 +31,8 @@ use tokio_util::sync::CancellationToken;
 const FRAME: usize = 640;
 const KIND_UUID: u8 = 0x01;
 const KIND_SLIN16: u8 = 0x12;
+/// 8 kHz slin, for an engine that asked `format: "slin"` (`NARROWBAND=asterisk`): 320-byte frames.
+const KIND_SLIN: u8 = 0x10;
 /// A gap this long between two frames of agent audio is audible: the engine's writer should send one every 20 ms.
 const GAP: Duration = Duration::from_millis(60);
 const SCHEMA: &str = "vaani_loadgen";
@@ -147,10 +149,11 @@ struct Stats {
     pool_timeouts: AtomicU64,
 }
 
-/// Where the engine asked the externalMedia channel to connect, and the UUID to announce.
+/// Where the engine asked the externalMedia channel to connect, the UUID to announce, and whether it asked 8 kHz `slin`.
 struct Media {
     host: String,
     uuid: String,
+    narrow: bool,
 }
 
 #[derive(Default)]
@@ -195,7 +198,7 @@ async fn main() {
         setup_db(&o.db, &llm_url).await.unwrap_or_else(|e| die(&format!("database setup: {e}")))
     };
     println!(
-        "Start the engine (release build) with:\n\n  ARI_URL=http://{h}:{p}/ari ARI_USER=load ARI_PASS=load ARI_APP=loadgen \\\n  SARVAM_STT_WS_URL=ws://{h}:{p1}/ws SARVAM_TTS_WS_URL=ws://{h}:{p2}/ws \\\n  DOGRAH_DB_URL='{db_url}' DOGRAH_WORKFLOW_ID=42 \\\n  MEDIA_IP=<the engine's address, as this generator reaches it> MEDIA_PORT_COUNT={ports} \\\n  CAMPAIGNS_ENABLED=0 ORPHAN_SWEEP_SECONDS=0 OTEL_EXPORTER_OTLP_ENDPOINT= \\\n  MINIO_ENDPOINT={h}:{p4} MINIO_ACCESS_KEY=load MINIO_SECRET_KEY=loadloadload MINIO_BUCKET=voice-audio \\\n  ./target/release/vaani\n\n(mock LLM: {llm_url}; mock MinIO answers uploads in {minio_ms} ms)\nWaiting for the engine's events WebSocket...",
+        "Start the engine (release build) with:\n\n  ARI_URL=http://{h}:{p}/ari ARI_USER=load ARI_PASS=load ARI_APP=loadgen \\\n  SARVAM_STT_WS_URL=ws://{h}:{p1}/ws SARVAM_TTS_WS_URL=ws://{h}:{p2}/ws \\\n  DOGRAH_DB_URL='{db_url}' DOGRAH_WORKFLOW_ID=42 \\\n  MEDIA_IP=<the engine's address, as this generator reaches it> MEDIA_PORT_COUNT={ports} \\\n  CAMPAIGNS_ENABLED=0 ORPHAN_SWEEP_SECONDS=0 NO_CALLER_AUDIO_SECONDS=0 OTEL_EXPORTER_OTLP_ENDPOINT= \\\n  MINIO_ENDPOINT={h}:{p4} MINIO_ACCESS_KEY=load MINIO_SECRET_KEY=loadloadload MINIO_BUCKET=voice-audio \\\n  ./target/release/vaani\n\n(mock LLM: {llm_url}; mock MinIO answers uploads in {minio_ms} ms)\nWaiting for the engine's events WebSocket...",
         h = o.host,
         p = o.port,
         p1 = o.port + 1,
@@ -269,7 +272,7 @@ async fn call(ast: &Arc<Asterisk>, id: &str, length: Duration, burst: u64) {
                 st.setup_ms.lock().unwrap().push(entered.elapsed().as_millis() as u64);
                 st.connected.fetch_add(1, Relaxed);
                 st.active.fetch_add(1, Relaxed);
-                stream(sock, &m.uuid, length, burst, &hung, st).await;
+                stream(sock, &m.uuid, m.narrow, length, burst, &hung, st).await;
                 st.active.fetch_sub(1, Relaxed);
             }
         },
@@ -283,7 +286,7 @@ async fn call(ast: &Arc<Asterisk>, id: &str, length: Duration, burst: u64) {
 }
 
 /// The call's audio: a frame of silence out every 20 ms, the agent's frames in.
-async fn stream(sock: TcpStream, uuid: &str, length: Duration, burst: u64, hung: &CancellationToken, st: &Stats) {
+async fn stream(sock: TcpStream, uuid: &str, narrow: bool, length: Duration, burst: u64, hung: &CancellationToken, st: &Stats) {
     let _ = sock.set_nodelay(true);
     let (mut rd, mut wr) = sock.into_split();
     let id: Vec<u8> =
@@ -294,9 +297,11 @@ async fn stream(sock: TcpStream, uuid: &str, length: Duration, burst: u64, hung:
         st.media_lost.fetch_add(1, Relaxed);
         return;
     }
-    let mut frame = [0u8; 3 + FRAME];
-    frame[0] = KIND_SLIN16;
-    frame[1..3].copy_from_slice(&(FRAME as u16).to_be_bytes());
+    // Silence, as the engine asked for it: 640 bytes of slin16, or 320 of 8 kHz slin.
+    let (kind, size) = if narrow { (KIND_SLIN, FRAME / 2) } else { (KIND_SLIN16, FRAME) };
+    let mut frame = vec![0u8; 3 + size];
+    frame[0] = kind;
+    frame[1..3].copy_from_slice(&(size as u16).to_be_bytes());
 
     let closed = CancellationToken::new();
     let reader = {
@@ -311,7 +316,7 @@ async fn stream(sock: TcpStream, uuid: &str, length: Duration, burst: u64, hung:
                 if rd.read_exact(&mut body[..len]).await.is_err() || head[0] == 0 {
                     break;
                 }
-                if head[0] == KIND_SLIN16 {
+                if head[0] == KIND_SLIN16 || head[0] == KIND_SLIN {
                     st.frames_in.fetch_add(1, Relaxed);
                     let now = Instant::now();
                     if last.is_some_and(|l| now - l > GAP) {
@@ -416,7 +421,10 @@ fn handle(ast: &Arc<Asterisk>, method: &str, target: &str, body: &[u8]) -> &'sta
             let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
             let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
             let id = text("channelId");
-            ast.external.lock().unwrap().insert(id.clone(), Media { host: text("external_host"), uuid: text("data") });
+            ast.external
+                .lock()
+                .unwrap()
+                .insert(id.clone(), Media { host: text("external_host"), uuid: text("data"), narrow: text("format") == "slin" });
             // The new channel enters the Stasis app.
             ast.emit(serde_json::json!({"type": "StasisStart", "args": [], "channel": {"id": id, "name": format!("AudioSocket/{}-{}", text("external_host"), text("data"))}}));
             "{}"
@@ -482,23 +490,29 @@ async fn serve_stt(lis: TcpListener, ast: Arc<Asterisk>, turn_secs: u64) {
     }
 }
 
-/// Mock Sarvam TTS: every `text` + `flush` is answered with 2 s of tone, then a `final` event.
+/// Mock Sarvam TTS: 2 s of tone per request, as 16 kHz linear16, or as 8 kHz μ-law when the config asks for it
+/// (`NARROWBAND=tts`).
 async fn serve_tts(lis: TcpListener, ast: Arc<Asterisk>) {
     let mut pcm = Vec::with_capacity(100 * FRAME);
     for _ in 0..100 * FRAME / 2 {
         pcm.extend_from_slice(&1000i16.to_le_bytes());
     }
-    let audio = Arc::new(format!(r#"{{"type":"audio","data":{{"audio":"{}"}}}}"#, STANDARD.encode(pcm)));
+    let audio = |b: Vec<u8>| Arc::new(format!(r#"{{"type":"audio","data":{{"audio":"{}"}}}}"#, STANDARD.encode(b)));
+    let (wide, narrow) = (audio(pcm), audio(vec![vaani_media::g711::ulaw_encode(1000); 100 * 160]));
     loop {
         let Ok((sock, _)) = lis.accept().await else { continue };
-        let (ast, audio) = (ast.clone(), audio.clone());
+        let (ast, wide, narrow) = (ast.clone(), wide.clone(), narrow.clone());
         tokio::spawn(async move {
             let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else { return };
+            let mut mulaw = false;
             while let Some(Ok(m)) = ws.next().await {
                 let Ws::Text(t) = m else { continue };
+                if t.as_str().contains("\"config\"") {
+                    mulaw = t.as_str().contains("\"mulaw\"");
+                }
                 if t.as_str().contains("\"flush\"") {
                     ast.stats.tts_requests.fetch_add(1, Relaxed);
-                    let _ = ws.send(Ws::text(audio.as_str())).await;
+                    let _ = ws.send(Ws::text(if mulaw { narrow.as_str() } else { wide.as_str() })).await;
                     let _ = ws.send(Ws::text(r#"{"type":"event","data":{"event_type":"final"}}"#)).await;
                 }
             }

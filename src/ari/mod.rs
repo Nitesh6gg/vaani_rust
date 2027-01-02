@@ -66,6 +66,12 @@ pub enum Event {
         cause: i64,
         cause_txt: String,
     },
+    /// A key the caller pressed (with `ARI_DTMF`, the bridge is `mixing,dtmf_events`); `digit` is 0-9, *, # or A-D.
+    ChannelDtmfReceived {
+        channel: Channel,
+        digit: char,
+        duration_ms: u64,
+    },
     /// The events WebSocket came back after a drop: anything that happened in
     /// the gap -- StasisEnd above all -- is lost for good.
     Reconnected,
@@ -83,6 +89,19 @@ struct RawEvent {
     cause: i64,
     #[serde(default)]
     cause_txt: String,
+    #[serde(default)]
+    digit: String,
+    #[serde(default)]
+    duration_ms: u64,
+}
+
+/// A DTMF key: 0-9, *, # or A-D.
+pub fn dtmf_digit(s: &str) -> Option<char> {
+    let mut c = s.chars();
+    match (c.next(), c.next()) {
+        (Some(d @ ('0'..='9' | '*' | '#' | 'A'..='D')), None) => Some(d),
+        _ => None,
+    }
 }
 
 pub fn parse_event(text: &str) -> Option<Event> {
@@ -91,6 +110,9 @@ pub fn parse_event(text: &str) -> Option<Event> {
         ("StasisStart", Some(channel)) => Event::StasisStart { channel, args: e.args },
         ("StasisEnd", Some(channel)) => Event::StasisEnd { channel },
         ("ChannelDestroyed", Some(channel)) => Event::ChannelDestroyed { channel, cause: e.cause, cause_txt: e.cause_txt },
+        ("ChannelDtmfReceived", Some(channel)) => {
+            Event::ChannelDtmfReceived { channel, digit: dtmf_digit(&e.digit)?, duration_ms: e.duration_ms }
+        }
         _ => return None,
     })
 }
@@ -186,8 +208,11 @@ impl Ari {
         self.send(http().delete(format!("{}/channels/{channel}?reason={}", self.base, urlenc(reason))), "hangup").await
     }
 
-    pub async fn create_bridge(&self, id: &str) -> Result<()> {
-        self.send(http().post(format!("{}/bridges?type=mixing&bridgeId={}&name={}", self.base, urlenc(id), urlenc(id))), "create bridge")
+    /// A mixing bridge; with `dtmf_events` (ARI_DTMF) Asterisk raises `ChannelDtmfReceived` for the keys pressed on its
+    /// channels (type `mixing,dtmf_events`, in that order).
+    pub async fn create_bridge(&self, id: &str, dtmf_events: bool) -> Result<()> {
+        let kind = if dtmf_events { "mixing,dtmf_events" } else { "mixing" };
+        self.send(http().post(format!("{}/bridges?type={kind}&bridgeId={}&name={}", self.base, urlenc(id), urlenc(id))), "create bridge")
             .await
     }
 
@@ -225,8 +250,8 @@ impl Ari {
     /// An externalMedia channel over AudioSocket: Asterisk connects to
     /// `external_host` (we listen) and echoes `uuid` as the first frame. The
     /// `data` field is what chan_audiosocket rejects the request without
-    /// ("400 Bad Request: data can not be empty").
-    pub async fn external_media_audiosocket(&self, channel_id: &str, external_host: &str, uuid: &str) -> Result<()> {
+    /// ("400 Bad Request: data can not be empty"). `narrow` (`NARROWBAND=asterisk`) asks for 8 kHz `slin`, else `slin16`.
+    pub async fn external_media_audiosocket(&self, channel_id: &str, external_host: &str, uuid: &str, narrow: bool) -> Result<()> {
         let body = json!({
             "channelId": channel_id,
             "app": self.app,
@@ -234,7 +259,7 @@ impl Ari {
             "encapsulation": "audiosocket",
             "transport": "tcp",
             "connection_type": "client",
-            "format": "slin16",
+            "format": if narrow { "slin" } else { "slin16" },
             "direction": "both",
             "data": uuid,
         });
@@ -387,6 +412,21 @@ mod tests {
         assert_eq!(events_url("http://h:8088/ari", "vaani", "u", "p@ss").unwrap(), "ws://h:8088/ari/events?app=vaani&api_key=u:p%40ss");
         assert!(events_url("https://h/ari/", "a", "u", "p").unwrap().starts_with("wss://h/ari/events?"));
         assert!(events_url("h:8088", "a", "u", "p").is_err());
+    }
+
+    #[test]
+    fn parses_channel_dtmf_received() {
+        let ev = parse_event(r#"{"type":"ChannelDtmfReceived","digit":"5","duration_ms":120,"channel":{"id":"c1"}}"#);
+        let Some(Event::ChannelDtmfReceived { channel, digit, duration_ms }) = ev else { panic!("{ev:?}") };
+        assert_eq!((channel.id.as_str(), digit, duration_ms), ("c1", '5', 120));
+        assert!(matches!(
+            parse_event(r##"{"type":"ChannelDtmfReceived","digit":"#","channel":{"id":"c1"}}"##),
+            Some(Event::ChannelDtmfReceived { digit: '#', .. })
+        ));
+        for bad in ["Z", "12", ""] {
+            let e = format!(r#"{{"type":"ChannelDtmfReceived","digit":"{bad}","channel":{{"id":"c1"}}}}"#);
+            assert!(parse_event(&e).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

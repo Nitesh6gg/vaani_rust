@@ -1,0 +1,17 @@
+# vadlab from Docker, the same on Windows (Docker Desktop) and Linux. From the repo root:
+#   docker compose -f tools/vadlab/compose.yaml up --build        then open http://localhost:8790 in Chrome or Edge
+# The mic is the browser's: the page runs on the host, the container only judges the audio it is sent.
+# Offline mode on recordings put in tools/vadlab/data (kept out of git; results are written there too):
+#   docker compose -f tools/vadlab/compose.yaml run --rm vadlab offline [--log engine.log] .
+services:
+  vadlab:
+    build:
+      context: ../..
+      dockerfile: tools/vadlab/Dockerfile
+    image: vadlab
+    ports:
+      - "127.0.0.1:${VADLAB_PORT:-8790}:8790" # this machine only; localhost is also what lets the browser use the mic
+    environment:
+      TINYASR_BEAM: ${TINYASR_BEAM:-4}
+    volumes:
+      - ./data:/data

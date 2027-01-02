@@ -2,8 +2,6 @@
 //! Sarvam STT/TTS, an OpenAI-compatible LLM, Earshot VAD for barge-in, and agent
 //! configuration read per call from a self-hosted Dograh's Postgres.
 
-mod agent;
-mod ai;
 mod ari;
 mod assets;
 mod callagent;
@@ -11,11 +9,17 @@ mod campaign;
 mod config;
 mod dograh;
 mod load;
-mod media;
-mod metrics;
-mod telemetry;
+mod runtime;
+mod sip;
+
+// The workspace's library crates (crates/), under the module names the code uses (`crate::agent::...`).
+use vaani_agent as agent;
+use vaani_ai as ai;
+use vaani_media as media;
+use vaani_metrics as metrics;
+use vaani_telemetry as telemetry;
 #[cfg(test)]
-mod testkit;
+use vaani_testkit as testkit;
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -46,16 +50,55 @@ fn init_logging() -> telemetry::Telemetry {
     tel
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // `.env` first, before tokio's runtime and its worker threads exist: TOKIO_WORKER_THREADS and TOKIO_ALT_TIMER set
+    // there then apply, and load_dotenv's set_var really runs on the only thread.
     config::load_dotenv();
+    let alt_timer = runtime::alt_timer_from_env();
+    runtime::build(alt_timer).context("starting the tokio runtime")?.block_on(run(alt_timer))
+}
+
+async fn run(alt_timer: bool) -> Result<()> {
     // reqwest and tokio-tungstenite both use rustls; pick the provider explicitly, before anything (the OTLP
     // exporter's HTTP client, built by `init_logging`) builds a TLS config.
-    rustls::crypto::ring::default_provider().install_default().map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
+    crate::ai::crypto_provider().install_default().map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
     let telemetry = init_logging();
+    if alt_timer && !runtime::alt_timer_available() {
+        tracing::warn!(
+            event = "runtime.alt_timer_unavailable",
+            "TOKIO_ALT_TIMER=1 but this build lacks --cfg tokio_unstable: default timer"
+        );
+    }
+    tracing::info!(
+        event = "runtime.started",
+        alt_timer = alt_timer && runtime::alt_timer_available(),
+        workers = tokio::runtime::Handle::current().metrics().num_workers(),
+        "tokio runtime started"
+    );
     load::raise_open_files();
 
     let cfg = Arc::new(config::Config::load()?);
+    if cfg.shard_receive && cfg.media_shards == 0 {
+        tracing::warn!(
+            event = "config.shard_receive_ignored",
+            "SHARD_RECEIVE=1 needs MEDIA_SHARDS > 0: ignored, calls keep their media tasks"
+        );
+    }
+    tracing::info!(
+        event = "media.mode",
+        media_shards = cfg.media_shards,
+        shard_receive = cfg.shard_receive && cfg.media_shards > 0,
+        rtp_measure = cfg.rtp_measure,
+        ari_dtmf = cfg.ari_dtmf,
+        sip_dtmf = cfg.sip_dtmf,
+        narrowband = %cfg.narrowband,
+        recording_sample_rate = cfg.recording_sample_rate,
+        "call media"
+    );
+    if let Some(a) = &cfg.amd {
+        tracing::info!(event = "amd.config", mode = ?a.mode, window_s = a.window.as_secs(), llm = a.llm.is_some(),
+            llm_timeout_ms = a.llm.as_ref().map(|l| l.timeout.as_millis() as u64), "answering-machine detection on outbound calls");
+    }
     let cancel = CancellationToken::new();
 
     let mut store = dograh::Store::open_with(&cfg.dograh_db_url, cfg.dograh_db_max_conns, cfg.dograh_db_wait).await?;
@@ -63,23 +106,35 @@ async fn main() -> Result<()> {
         Some(storage) => store.use_storage(storage),
         None => tracing::warn!("MINIO_ENDPOINT not set: recordings and transcripts won't be uploaded and recorded clips can't be played"),
     }
-    tracing::info!(workflow_id = cfg.dograh_workflow_id, "connected to dograh's database");
+    store.cache_workflows(cfg.workflow_cache);
+    tracing::info!(workflow_id = cfg.dograh_workflow_id, workflow_cache_s = cfg.workflow_cache.as_secs(), "connected to dograh's database");
 
     metrics::init_series();
     tokio::spawn(metrics::serve(cfg.metrics_addr.clone()));
 
-    let ari = ari::Ari::new(&cfg.ari_url, &cfg.ari_user, &cfg.ari_pass, &cfg.ari_app);
-    let url = ari::events_url(&cfg.ari_url, &cfg.ari_app, &cfg.ari_user, &cfg.ari_pass).context("ari")?;
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let (conn_tx, mut conn_rx) = watch::channel(false);
-    tokio::spawn(ari::run_events(url, ev_tx, conn_tx, cancel.clone()));
-    tokio::spawn(async move {
-        while conn_rx.changed().await.is_ok() {
-            metrics::ARI_CONNECTED.store(*conn_rx.borrow(), std::sync::atomic::Ordering::Relaxed);
+    // TELEPHONY=sip: outbound calls straight to the SIP peers and their INVITEs answered, no Asterisk; otherwise ARI,
+    // as always.
+    let (manager, sip_placer, placer): (_, _, Arc<dyn campaign::runner::CallPlacer>) = match cfg.telephony {
+        config::Telephony::Ari => {
+            let ari = ari::Ari::new(&cfg.ari_url, &cfg.ari_user, &cfg.ari_pass, &cfg.ari_app);
+            let url = ari::events_url(&cfg.ari_url, &cfg.ari_app, &cfg.ari_user, &cfg.ari_pass).context("ari")?;
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let (conn_tx, mut conn_rx) = watch::channel(false);
+            tokio::spawn(ari::run_events(url, ev_tx, conn_tx, cancel.clone()));
+            tokio::spawn(async move {
+                while conn_rx.changed().await.is_ok() {
+                    metrics::ARI_CONNECTED.store(*conn_rx.borrow(), std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            let manager = ari::manager::Manager::new(ari, cfg.clone(), store.clone());
+            (Some((manager.clone(), ev_rx)), None, Arc::new(manager) as _)
         }
-    });
-
-    let manager = ari::manager::Manager::new(ari, cfg.clone(), store.clone());
+        config::Telephony::Sip => {
+            metrics::SIP_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let placer = sip::start(cfg.clone(), store.clone()).await?;
+            (None, Some(placer.clone()), Arc::new(placer) as _)
+        }
+    };
 
     // Over LOAD_SHED_CPU_PERCENT: no new calls, in or out (calls up are kept).
     let guard = load::Guard::new(cfg.load_shed_cpu_percent, cfg.load_resume_percent).map(Arc::new);
@@ -91,8 +146,33 @@ async fn main() -> Result<()> {
             async move { g.run(cancel).await }
         });
     }
-    if let Some(f) = overloaded.clone() {
-        manager.set_overloaded(f);
+    if let (Some(f), Some((m, _))) = (overloaded.clone(), &manager) {
+        m.set_overloaded(f);
+    }
+    // The SIP peers' calls are refused while overloaded, as ARI's inbound callers are.
+    if let (Some(f), Some(p)) = (overloaded.clone(), &sip_placer) {
+        p.set_overloaded(f);
+    }
+    // SIGHUP re-reads SIP_PEERS (`kill -HUP <pid>`); a bad file is logged and the old peers stay.
+    if let Some(p) = sip_placer.clone() {
+        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).context("SIGHUP handler")?;
+        tokio::spawn(async move {
+            while hup.recv().await.is_some() {
+                if let Err(e) = p.reload_peers() {
+                    tracing::error!(event = "sip.peers_reload_failed", error = %format!("{e:#}"), "SIP_PEERS reload failed; the old peers stay");
+                }
+            }
+        });
+    }
+    // One test call needs the store and the placer only (no Redis limiter), so it runs with campaigns off too.
+    if !cfg.outbound_test_call.is_empty() {
+        let tc = campaign::testcall::parse(&cfg.outbound_test_call)?;
+        let (st, ring, placer) = (store.clone(), cfg.outbound_ring_timeout, placer.clone());
+        tokio::spawn(async move {
+            if let Err(e) = campaign::testcall::run(st, placer, tc, ring).await {
+                tracing::error!(error = %format!("{e:#}"), "outbound test call failed");
+            }
+        });
     }
     let runner = if cfg.campaigns_enabled {
         let lim = campaign::limiter::Limiter::connect_with(&cfg.redis_url, cfg.outbound_max_calls, cfg.redis_pool_size).await?;
@@ -102,13 +182,13 @@ async fn main() -> Result<()> {
             ring_timeout: cfg.outbound_ring_timeout,
             workers: cfg.campaign_dial_workers,
             overloaded,
-            setting_up: Some({
-                let m = manager.clone();
+            // SIP calls take no setup turn at Asterisk.
+            setting_up: manager.as_ref().map(|(m, _)| {
+                let m = m.clone();
                 Arc::new(move || m.setting_up()) as campaign::runner::Probe<usize>
             }),
             max_setting_up: cfg.outbound_max_setup,
         };
-        let placer: Arc<dyn campaign::runner::CallPlacer> = Arc::new(manager.clone());
         let runner = campaign::runner::Runner::new(store.clone(), lim, placer.clone(), rcfg, cancel.clone());
         tracing::info!(
             poll_s = cfg.campaign_poll.as_secs(),
@@ -116,27 +196,27 @@ async fn main() -> Result<()> {
             dial_workers = cfg.campaign_dial_workers,
             "outbound campaigns enabled"
         );
-        if !cfg.outbound_test_call.is_empty() {
-            let tc = campaign::testcall::parse(&cfg.outbound_test_call)?;
-            let (st, ring) = (store.clone(), cfg.outbound_ring_timeout);
-            tokio::spawn(async move {
-                if let Err(e) = campaign::testcall::run(st, placer, tc, ring).await {
-                    tracing::error!(error = %format!("{e:#}"), "outbound test call failed");
-                }
-            });
-        }
         Some(tokio::spawn(runner.run()))
     } else {
         None
     };
-    let run = tokio::spawn(manager.run(ev_rx, cancel.clone()));
+    let run = manager.map(|(m, ev_rx)| tokio::spawn(m.run(ev_rx, cancel.clone())));
 
-    tracing::info!(ari = %cfg.ari_url, app = %cfg.ari_app, media_ip = %cfg.media_ip,
-        ports = format!("{}..{}", cfg.media_port_base, cfg.media_port_base + cfg.media_port_count), "vaani ready");
+    match cfg.telephony {
+        config::Telephony::Ari => tracing::info!(ari = %cfg.ari_url, app = %cfg.ari_app, media_ip = %cfg.media_ip,
+            ports = format!("{}..{}", cfg.media_port_base, cfg.media_port_base + cfg.media_port_count), "vaani ready"),
+        config::Telephony::Sip => tracing::info!(telephony = "sip", sip_bind = %cfg.sip_bind, peers = %cfg.sip_peers_path,
+            rtp_ports = format!("{}..{}", cfg.rtp_port_min, cfg.rtp_port_max), "vaani ready"),
+    }
     shutdown_signal().await;
     tracing::info!("shutting down");
     cancel.cancel();
-    run.await.context("manager")?;
+    if let Some(run) = run {
+        run.await.context("manager")?;
+    }
+    if let Some(p) = sip_placer {
+        p.shutdown().await;
+    }
     if let Some(r) = runner {
         r.await.context("campaign runner")?;
     }

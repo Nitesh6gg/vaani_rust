@@ -28,7 +28,7 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Pinned: a new stable release can add lints that fail `-D warnings`; bump it on purpose.
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -39,3 +39,20 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # The VAD lab compiles the engine's own vad.rs, sttgate.rs and talker.rs (#[path]): build it here so a change
+  # to those files that breaks the lab, or what it measures, fails CI instead of the next test session.
+  vadlab:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/vadlab
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/vadlab
+      - run: cargo test --locked

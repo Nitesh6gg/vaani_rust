@@ -10,7 +10,7 @@ use crate::{
     dograh::{
         Store,
         campaign::{Campaign, DialCheck, QueuedRun, RunState},
-        outbound::{DialSettings, STATUS_BUSY, STATUS_FAILED, STATUS_NO_ANSWER, STATUS_REJECTED},
+        outbound::{DialSettings, STATUS_BUSY, STATUS_FAILED, STATUS_NO_ANSWER, STATUS_REJECTED, STATUS_UNAVAILABLE},
         trunks::Route,
     },
     metrics,
@@ -103,6 +103,17 @@ struct State {
     /// Calls placed and not yet over, per campaign.
     inflight: HashMap<i32, i64>,
     live_runs: HashSet<i64>,
+    /// The campaigns the last scan found running: one missing from it has just started (or resumed).
+    running: HashSet<i32>,
+}
+
+/// The workflows of the campaigns in `now` that weren't running at the last scan (`seen`, then replaced by `now`'s).
+fn newly_running(seen: &mut HashSet<i32>, now: &[Campaign]) -> Vec<i32> {
+    let mut workflows: Vec<i32> = now.iter().filter(|c| !seen.contains(&c.id)).map(|c| c.workflow_id).collect();
+    workflows.sort_unstable();
+    workflows.dedup();
+    *seen = now.iter().map(|c| c.id).collect();
+    workflows
 }
 
 pub struct Runner {
@@ -129,7 +140,7 @@ fn phone_of(vars: &serde_json::Map<String, Value>) -> String {
 fn retry_reason(status: &str) -> Option<&'static str> {
     match status {
         STATUS_BUSY => Some("busy"),
-        STATUS_NO_ANSWER => Some("no_answer"),
+        STATUS_NO_ANSWER | STATUS_UNAVAILABLE => Some("no_answer"),
         _ => None,
     }
 }
@@ -195,6 +206,13 @@ impl Runner {
                 return;
             }
         };
+        // A campaign that has just started reads its workflow afresh and loads its recordings beside the first dials
+        // (not before them: a cold clip load takes up to 30 s); the first calls to answer share that load.
+        let started = newly_running(&mut self.state.lock().unwrap().running, &campaigns);
+        for workflow_id in started {
+            let store = self.store.clone();
+            tokio::spawn(async move { store.warm_workflow(workflow_id).await });
+        }
         for c in campaigns {
             self.start_worker(&c, false);
         }
@@ -475,7 +493,7 @@ impl Runner {
             self.track(run_id, false);
             metrics::campaign_outcome(STATUS_FAILED);
             self.record_outcome(c, true).await;
-            self.mark_not_connected(c, run_id, STATUS_FAILED).await;
+            self.mark_not_connected(c, run_id, &Outcome::unanswered(STATUS_FAILED, 0)).await;
             return self.give_back(&q, &slot).await;
         }
 
@@ -544,8 +562,8 @@ impl Runner {
         }
     }
 
-    async fn mark_not_connected(&self, c: &Campaign, run_id: i64, status: &str) {
-        if let Err(e) = self.store.mark_not_connected(run_id, c.organization_id, status).await {
+    async fn mark_not_connected(&self, c: &Campaign, run_id: i64, out: &Outcome) {
+        if let Err(e) = self.store.mark_not_connected(run_id, c.organization_id, out).await {
             tracing::error!(component = "campaign", event = "campaign.run_update_failed", run_id, error = %format!("{e:#}"), "campaign: completing an unconnected call's run failed");
         }
     }
@@ -606,8 +624,23 @@ impl Runner {
     async fn finish_call(&self, c: &Campaign, q: &QueuedRun, run_id: i64, out: Outcome) {
         if out.connected {
             metrics::campaign_outcome("connected");
-            self.log(c, "campaign.finished", "campaign call finished");
+            tracing::info!(
+                component = "campaign",
+                event = "campaign.finished",
+                campaign_id = c.id,
+                org_id = c.organization_id,
+                end_status = out.status,
+                "campaign call finished"
+            );
             self.record_outcome(c, false).await;
+            // Connected but no conversation (kept as the status): a voicemail is retried under retry_on_voicemail; dead air
+            // and a carrier's announcement (`calllog::dead_air`) as Dograh retries an unanswered call. The agent's own
+            // record completes the run.
+            if out.status == crate::agent::calllog::VOICEMAIL {
+                self.retry(c, q, "voicemail").await;
+            } else if !out.status.is_empty() {
+                self.retry(c, q, "no_answer").await;
+            }
             return;
         }
         metrics::campaign_outcome(out.status);
@@ -619,27 +652,38 @@ impl Runner {
             run_id,
             status = out.status,
             cause = out.cause,
+            sip_code = out.sip_code,
+            detail = out.detail,
             "campaign call did not connect"
         );
 
         // As Dograh: only a failed or rejected call counts against the breaker.
         self.record_outcome(c, out.status == STATUS_FAILED || out.status == STATUS_REJECTED).await;
 
-        if let Some(reason) = retry_reason(out.status).filter(|r| c.retry.eligible(r)) {
-            let res = if q.retry_count >= c.retry.max_retries {
-                self.store.add_failed_row(c.id).await // retries used up
-            } else {
-                let r = self.store.schedule_retry(q, reason, c.retry.delay, Timestamp::now()).await;
-                if r.is_ok() {
-                    metrics::CAMPAIGN_RETRIES.fetch_add(1, Relaxed);
-                }
-                r
-            };
-            if let Err(e) = res {
-                tracing::error!(component = "campaign", event = "campaign.retry_failed", campaign_id = c.id, queued_run_id = q.id, error = %format!("{e:#}"), "campaign: retry bookkeeping failed");
-            }
+        if let Some(reason) = retry_reason(out.status) {
+            self.retry(c, q, reason).await;
         }
-        self.mark_not_connected(c, run_id, out.status).await;
+        self.mark_not_connected(c, run_id, &out).await;
+    }
+
+    /// Queues the contact again for `reason` (a retry setting: busy, no_answer), when the campaign retries it and has
+    /// retries left; with none left, the contact counts as failed.
+    async fn retry(&self, c: &Campaign, q: &QueuedRun, reason: &'static str) {
+        if !c.retry.eligible(reason) {
+            return;
+        }
+        let res = if q.retry_count >= c.retry.max_retries {
+            self.store.add_failed_row(c.id).await // retries used up
+        } else {
+            let r = self.store.schedule_retry(q, reason, c.retry.delay, Timestamp::now()).await;
+            if r.is_ok() {
+                metrics::CAMPAIGN_RETRIES.fetch_add(1, Relaxed);
+            }
+            r
+        };
+        if let Err(e) = res {
+            tracing::error!(component = "campaign", event = "campaign.retry_failed", campaign_id = c.id, queued_run_id = q.id, error = %format!("{e:#}"), "campaign: retry bookkeeping failed");
+        }
     }
 
     /// Completes campaign `c` when nothing is left to do: no contact queued (a retry due later counts),
@@ -704,7 +748,7 @@ impl Runner {
             let res = if run.state == "running" {
                 self.store.mark_interrupted(run.id, run.org_id).await
             } else {
-                self.store.mark_not_connected(run.id, run.org_id, STATUS_FAILED).await
+                self.store.mark_not_connected(run.id, run.org_id, &Outcome::unanswered(STATUS_FAILED, 0)).await
             };
             match res {
                 Ok(()) => {
@@ -723,6 +767,17 @@ mod tests {
     use super::*;
     use crate::testkit::CAMPAIGN_SCHEMA;
     use serde_json::json;
+
+    /// A campaign's workflow is read ahead once as it starts (or resumes), not on every scan while it runs.
+    #[test]
+    fn a_campaign_is_warmed_when_it_starts_running() {
+        let c = |id, workflow_id| Campaign { id, workflow_id, ..Default::default() };
+        let mut seen = HashSet::new();
+        assert_eq!(newly_running(&mut seen, &[c(1, 42), c(2, 42), c(3, 7)]), [7, 42], "first scan: each workflow once");
+        assert!(newly_running(&mut seen, &[c(1, 42), c(2, 42), c(3, 7)]).is_empty(), "still running: nothing");
+        assert!(newly_running(&mut seen, &[c(1, 42)]).is_empty(), "paused ones leave");
+        assert_eq!(newly_running(&mut seen, &[c(1, 42), c(3, 7)]), [7], "a resumed campaign is warmed again");
+    }
 
     type Placed = Arc<Mutex<Vec<(String, String, String, i32, i64, serde_json::Map<String, Value>, crate::ari::outbound::Done)>>>;
 
@@ -854,7 +909,7 @@ mod tests {
     }
 
     fn out(connected: bool, status: &'static str, cause: i64) -> Outcome {
-        Outcome { connected, status, cause }
+        Outcome { connected, status, cause, sip_code: 0, detail: "" }
     }
 
     #[tokio::test]
@@ -1113,15 +1168,21 @@ mod tests {
         r.cancel.cancel();
         r.task.await.unwrap();
 
-        // The organization's dial rate is shared by the workers: 5 a second in all, not per worker.
+        // The organization's dial rate is shared by the workers: 5 a second in all, not per worker. The window slides
+        // over one second, so in t seconds from the start at most 5·⌈t⌉ calls go out, however slowly the workers ramp
+        // up (each starts the next after its first dial, so a busy CI machine can take most of a second to reach 5).
         let rate = "UPDATE organization_configurations SET value = '{\"value\": 5}' WHERE key = 'DIAL_RATE_LIMIT_PER_SECOND';";
+        let start = Instant::now();
         let Some(r) =
             rig_with("t_runner_workers_rate", &refs, "{}", "{}", rate, Some(100), Duration::from_millis(5), |c| c.workers = 10).await
         else {
             return;
         };
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(r.placer.count(), 5, "within one rate window");
+        wait_for("5 calls", || r.placer.count() >= 5).await;
+        // Room for a per-worker rate to show itself: ten workers at 5 a second each would be far past 5 by now.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (placed, secs) = (r.placer.count(), start.elapsed().as_secs_f64().ceil() as usize);
+        assert!(placed <= 5 * secs, "{placed} calls in under {secs} s: the rate is per worker, not per organization");
         r.cancel.cancel();
         r.task.await.unwrap();
     }
@@ -1331,5 +1392,60 @@ mod tests {
         assert_eq!(leaked, 0, "the tried list is not written into the Dograh run's context");
         r.cancel.cancel();
         r.task.await.unwrap();
+    }
+
+    /// A connected call that was dead air (no sound from the callee, or a callee who couldn't hear the agent) had no
+    /// conversation: the contact is retried as Dograh retries an unanswered call.
+    #[tokio::test]
+    async fn a_dead_air_call_is_retried_as_no_answer() {
+        let retry = r#"{"max_retries": 1, "retry_delay_seconds": 1}"#;
+        let Some(r) = rig("t_runner_dead_air", &["+911"], retry, "{}", "", Some(5)).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
+        };
+        wait_for("the call", || r.placer.count() == 1).await;
+        r.placer.end(0, out(true, "no_caller_audio", 0));
+        wait_for("the retry to be dialed", || r.placer.count() == 2).await;
+        let placed = r.placer.placed.lock().unwrap();
+        assert_eq!((&placed[1].5["is_retry"], &placed[1].5["retry_reason"]), (&json!(true), &json!("no_answer")));
+    }
+
+    #[test]
+    fn statuses_map_to_retry_settings() {
+        assert_eq!(
+            [STATUS_BUSY, STATUS_NO_ANSWER, STATUS_UNAVAILABLE, STATUS_REJECTED, STATUS_FAILED].map(retry_reason),
+            [Some("busy"), Some("no_answer"), Some("no_answer"), None, None]
+        );
+    }
+
+    /// A 480 from the network (phone switched off, out of coverage, or the callee declined) is retried under
+    /// `retry_on_no_answer`: the callee is often reachable later.
+    #[tokio::test]
+    async fn an_unavailable_phone_is_retried_as_no_answer() {
+        let retry = r#"{"max_retries": 1, "retry_delay_seconds": 1}"#;
+        let Some(r) = rig("t_runner_unavailable", &["+911"], retry, "{}", "", Some(5)).await else {
+            return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
+        };
+        wait_for("the call", || r.placer.count() == 1).await;
+        r.placer.end(0, out(false, "unavailable", 19));
+        wait_for("the retry to be dialed", || r.placer.count() == 2).await;
+        let placed = r.placer.placed.lock().unwrap();
+        assert_eq!((&placed[1].5["is_retry"], &placed[1].5["retry_reason"]), (&json!(true), &json!("no_answer")));
+    }
+
+    /// A connected call that reached a voicemail is retried under `retry_on_voicemail`; one that reached a carrier's
+    /// announcement, as an unanswered call (`retry_on_no_answer`).
+    #[tokio::test]
+    async fn a_machine_call_is_retried_for_its_kind() {
+        for (status, reason) in [("voicemail_detected", "voicemail"), ("carrier_announcement", "no_answer")] {
+            let retry = r#"{"max_retries": 1, "retry_delay_seconds": 1}"#;
+            let Some(r) = rig(&format!("t_runner_{reason}"), &["+911"], retry, "{}", "", Some(5)).await else {
+                return eprintln!("skipped: DOGRAH_TEST_DB_URL / REDIS_TEST_URL not set");
+            };
+            wait_for("the call", || r.placer.count() == 1).await;
+            r.placer.end(0, out(true, status, 0));
+            wait_for("the retry to be dialed", || r.placer.count() == 2).await;
+            let placed = r.placer.placed.lock().unwrap();
+            assert_eq!((&placed[1].5["is_retry"], &placed[1].5["retry_reason"]), (&json!(true), &json!(reason)), "{status}");
+        }
     }
 }

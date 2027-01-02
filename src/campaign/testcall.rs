@@ -74,7 +74,7 @@ pub async fn run(store: Store, placer: Arc<dyn CallPlacer>, tc: TestCall, ring: 
                     cause = out.cause,
                     "outbound test call did not connect"
                 );
-                if let Err(e) = st.mark_not_connected(run, org, out.status).await {
+                if let Err(e) = st.mark_not_connected(run, org, &out).await {
                     tracing::error!(run_id = run, error = %format!("{e:#}"), "outbound test call: completing its run failed");
                 }
             });
@@ -82,7 +82,7 @@ pub async fn run(store: Store, placer: Arc<dyn CallPlacer>, tc: TestCall, ring: 
     };
     if let Err(e) = placer.dial(req).await {
         // Nothing was dialed: complete the run so it doesn't stay 'initialized'.
-        let _ = store.mark_not_connected(run, tc.org_id, STATUS_FAILED).await;
+        let _ = store.mark_not_connected(run, tc.org_id, &crate::ari::outbound::Outcome::unanswered(STATUS_FAILED, 0)).await;
         return Err(e);
     }
     Ok(())

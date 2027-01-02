@@ -2,8 +2,11 @@
 //! any parent is loaded first; real env vars win). Same variable names as the
 //! Go server. Model/provider settings are NOT here: they come from Dograh.
 
+use crate::agent::amd::{Amd, AmdLlm, AmdMode};
+use crate::agent::talker::{GateMode, TalkerGate};
 use crate::agent::vad::{Loudness, VadModel};
 use anyhow::{Context, Result, bail};
+use std::net::{IpAddr, SocketAddr};
 use std::{env, time::Duration};
 
 #[derive(Debug, Clone)]
@@ -60,6 +63,9 @@ pub struct Config {
     /// How often Asterisk's channels are listed and those of this ARI app that Vaani lost track of are
     /// hung up (ORPHAN_SWEEP_SECONDS, default 30; 0 = off). Needs this Vaani to be the only one on its ARI app name.
     pub orphan_sweep: Duration,
+    /// How long a workflow read from Dograh is reused by the next calls (WORKFLOW_CACHE_SECONDS, default 0 = read per
+    /// call, as before). A publish in Dograh applies within this long; a campaign's start always reads it fresh.
+    pub workflow_cache: Duration,
     /// How many ended calls finish their Dograh record at once (POST_CALL_WORKERS, default 32): the
     /// last extraction, the run's completion, the recording and transcript uploads, the cost. The rest wait
     /// (their recordings stay in memory), so a burst of hang-ups can't open hundreds of uploads and LLM calls at once.
@@ -103,10 +109,84 @@ pub struct Config {
     pub tts_ws_url: String,
     pub max_call_duration: Duration,
     pub media_dead_timeout: Duration,
+    /// After the agent's first reply, this long without one audible frame from the caller ends the call as dead air
+    /// (`no_caller_audio`), with no "are you there?" turns. 0 = off.
+    pub no_caller_audio: Duration,
     pub llm_retries: u32,
     pub llm_retry_max_wait: Duration,
     pub llm_max_failed_turns: u32,
     pub llm_fallback_text: String,
+    /// How calls are placed (TELEPHONY): `ari` (Asterisk, the default) or `sip` (Vaani's outbound calls straight to the SIP peers).
+    pub telephony: Telephony,
+    /// The SIP listen address (SIP_BIND, default 0.0.0.0:5060).
+    pub sip_bind: SocketAddr,
+    /// The address put in Via/Contact and in the SDP (SIP_PUBLIC_IP; required with TELEPHONY=sip).
+    pub sip_public_ip: Option<IpAddr>,
+    /// The RTP port range (RTP_PORT_MIN/RTP_PORT_MAX, default 20000-40000).
+    pub rtp_port_min: u16,
+    pub rtp_port_max: u16,
+    /// The peers file (SIP_PEERS, JSON; required with TELEPHONY=sip).
+    pub sip_peers_path: String,
+    /// INVITEs per second to one peer (SIP_PEER_INVITE_RATE, default 20); a peer's `invite_rate` overrides it.
+    pub sip_peer_invite_rate: u32,
+    /// MEDIA_SHARDS: 0 (default) = two media tasks per call; N = each call's audio stepped by one of N shards from one 20 ms
+    /// clock (A4); "auto" = 4 × the tokio workers.
+    pub media_shards: usize,
+    /// SHARD_PROFILE=1: time the parts of every shard call step, for the slow-tick counters (a diagnostic; default 0).
+    pub shard_profile: bool,
+    /// SHARD_RECEIVE=1: with MEDIA_SHARDS, each shard reads its calls' sockets on its tick, so a call has no media task
+    /// (shard receive). Ignored, with a warning at start, when MEDIA_SHARDS=0. Default 0.
+    pub shard_receive: bool,
+    /// RTP_MEASURE=1: measure how each SIP call's RTP arrives (jitter, loss, lateness; `sip::arrival`), with the kernel's
+    /// receive times in shard receive, logged in `rtp.summary`. Default 0: no per-packet measuring.
+    pub rtp_measure: bool,
+    /// ARI_DTMF=1: Asterisk call bridges are `mixing,dtmf_events`, and the caller's key presses are logged (`dtmf.key`).
+    /// Default 0: plain `mixing` bridges, as before.
+    pub ari_dtmf: bool,
+    /// SIP_DTMF=1: direct-SIP calls accept RFC 4733 telephone-event, and the caller's key presses are logged
+    /// (`dtmf.key`). Default 0: the SDP answer and RTP handling as before.
+    pub sip_dtmf: bool,
+    /// NARROWBAND: which network legs carry 8 kHz instead of 16 kHz (empty, the default: none). The engine stays 16 kHz
+    /// inside and resamples at the edge.
+    pub narrowband: Narrowband,
+    /// BARGE_IN_TALKER_GATE: `None` (off, the default) or the talker gate, which judges speech over the agent and its
+    /// transcript against this caller's own level (`agent::talker`).
+    pub talker_gate: Option<TalkerGate>,
+    /// AMD (+ AMD_LLM, AMD_WINDOW_SECONDS, AMD_LLM_TIMEOUT_MS): answering-machine detection on outbound calls; `None` (off,
+    /// the default). Its `act` and classifier prompt are each workflow's, from Dograh (`callagent`).
+    pub amd: Option<Amd>,
+    /// RECORD_CALLER_DIR: also save each call's caller-only audio there as `<call_id>-caller.wav` (for the lab; empty =
+    /// off, the default).
+    pub record_caller_dir: String,
+    /// RECORDING_SAMPLE_RATE: 16000 (the default) or 8000, the call recording uploaded to MinIO. 8000 halves its size;
+    /// the callers are 8 kHz phone audio. The recorder itself and the caller-only lab track stay 16 kHz.
+    pub recording_sample_rate: u32,
+}
+
+/// RECORDING_SAMPLE_RATE: 16000 (unset) or 8000.
+fn parse_recording_rate(v: &str) -> Result<u32> {
+    match v.trim() {
+        "" | "16000" => Ok(16000),
+        "8000" => Ok(8000),
+        other => bail!("config: RECORDING_SAMPLE_RATE must be 16000 or 8000, got {other:?}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Telephony {
+    Ari,
+    Sip,
+}
+
+impl std::str::FromStr for Telephony {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ari" => Ok(Telephony::Ari),
+            "sip" => Ok(Telephony::Sip),
+            _ => bail!("config: TELEPHONY must be ari or sip, got {s:?}"),
+        }
+    }
 }
 
 fn get(key: &str, default: &str) -> String {
@@ -202,6 +282,7 @@ impl Config {
             campaign_dial_workers: get_num("CAMPAIGN_DIAL_WORKERS", 10)?,
             outbound_max_setup: get_num("OUTBOUND_MAX_SETUP", 30)?,
             orphan_sweep: secs("ORPHAN_SWEEP_SECONDS", 30)?,
+            workflow_cache: secs("WORKFLOW_CACHE_SECONDS", 0)?,
             post_call_workers: get_num("POST_CALL_WORKERS", 32)?,
             shutdown_wait: secs("SHUTDOWN_WAIT_SECONDS", 60)?,
             redis_pool_size: get_num("REDIS_POOL_SIZE", 4)?,
@@ -230,13 +311,65 @@ impl Config {
             stt_gate_rms_floor: get_num("STT_GATE_RMS_FLOOR", 400.0)?,
             max_call_duration: secs("MAX_CALL_DURATION_SECONDS", 0)?,
             media_dead_timeout: secs("MEDIA_DEAD_TIMEOUT_SECONDS", 30)?,
+            no_caller_audio: secs("NO_CALLER_AUDIO_SECONDS", 10)?,
             llm_retries: get_num("LLM_RETRIES", 2)?,
             llm_retry_max_wait: ms("LLM_RETRY_MAX_WAIT_MS", 2000)?,
             llm_max_failed_turns: get_num("LLM_MAX_FAILED_TURNS", 3)?,
             llm_fallback_text: get("LLM_FALLBACK_TEXT", ""),
+            telephony: get("TELEPHONY", "ari").parse()?,
+            sip_bind: get("SIP_BIND", "0.0.0.0:5060").parse().context("config: SIP_BIND must be ip:port")?,
+            sip_public_ip: match get("SIP_PUBLIC_IP", "") {
+                v if v.is_empty() => None,
+                v => Some(v.parse().with_context(|| format!("config: SIP_PUBLIC_IP={v:?} is not an IP address"))?),
+            },
+            rtp_port_min: get_num("RTP_PORT_MIN", RTP_PORT_MIN)?,
+            rtp_port_max: get_num("RTP_PORT_MAX", RTP_PORT_MAX)?,
+            sip_peers_path: get("SIP_PEERS", ""),
+            sip_peer_invite_rate: get_num("SIP_PEER_INVITE_RATE", 20)?,
+            media_shards: parse_media_shards(&get("MEDIA_SHARDS", "0"), worker_threads(), cpus())?,
+            shard_profile: get("SHARD_PROFILE", "0") == "1",
+            shard_receive: parse_shard_receive(&get("SHARD_RECEIVE", SHARD_RECEIVE_DEFAULT)),
+            rtp_measure: parse_rtp_measure(&get("RTP_MEASURE", RTP_MEASURE_DEFAULT)),
+            ari_dtmf: parse_on(&get("ARI_DTMF", ARI_DTMF_DEFAULT)),
+            sip_dtmf: parse_on(&get("SIP_DTMF", SIP_DTMF_DEFAULT)),
+            record_caller_dir: get("RECORD_CALLER_DIR", ""),
+            narrowband: parse_narrowband(&get("NARROWBAND", ""))?,
+            recording_sample_rate: parse_recording_rate(&get("RECORDING_SAMPLE_RATE", ""))?,
+            talker_gate: parse_talker_gate(
+                &get("BARGE_IN_TALKER_GATE", "off"),
+                get_num("BARGE_IN_TALKER_DB", 12.0)?,
+                get_num("BARGE_IN_TALKER_FLOOR_DBFS", -38.0)?,
+                get_num("BARGE_IN_TALKER_CEILING_DBFS", -22.0)?,
+            )?,
+            amd: parse_amd(
+                &get("AMD", "off"),
+                &get("AMD_LLM", "off"),
+                get_num("AMD_WINDOW_SECONDS", 12)?,
+                get_num("AMD_LLM_TIMEOUT_MS", 2000)?,
+            )?,
         };
         c.validate()?;
+        c.check_ports(ephemeral_ports())?;
         Ok(c)
+    }
+
+    /// Our media ports must be outside Linux's ephemeral range (`ip_local_port_range`), which outgoing connections and
+    /// DNS lookups take ports from: an audio port taken there fails its call's bind. `None` (not Linux): no check.
+    fn check_ports(&self, ephemeral: Option<(u16, u16)>) -> Result<()> {
+        let Some((lo, hi)) = ephemeral else { return Ok(()) };
+        let (names, first, last) = match self.telephony {
+            Telephony::Ari => {
+                ("MEDIA_PORT_BASE/MEDIA_PORT_COUNT", self.media_port_base, self.media_port_base + (self.media_port_count - 1))
+            }
+            Telephony::Sip => ("RTP_PORT_MIN/RTP_PORT_MAX", self.rtp_port_min, self.rtp_port_max),
+        };
+        if first <= hi && last >= lo {
+            bail!(
+                "config: {names} ({first}-{last}) overlaps Linux's ephemeral ports ({lo}-{hi}, net.ipv4.ip_local_port_range), which \
+                 outgoing connections use: keep the media ports below {lo}, or move Linux's range above them"
+            );
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -301,8 +434,140 @@ impl Config {
         if self.dograh_db_max_conns == 0 {
             bail!("config: DOGRAH_DB_MAX_CONNS must be at least 1");
         }
+        if self.telephony == Telephony::Sip {
+            if self.sip_public_ip.is_none() {
+                bail!("config: TELEPHONY=sip needs SIP_PUBLIC_IP (the address the peers send SIP and RTP to)");
+            }
+            if self.sip_peers_path.is_empty() {
+                bail!("config: TELEPHONY=sip needs SIP_PEERS (the peers file)");
+            }
+            if self.rtp_port_min < 1024 || self.rtp_port_min >= self.rtp_port_max {
+                bail!("config: RTP_PORT_MIN must be >= 1024 and below RTP_PORT_MAX, got {}-{}", self.rtp_port_min, self.rtp_port_max);
+            }
+            if self.sip_peer_invite_rate < 1 {
+                bail!("config: SIP_PEER_INVITE_RATE must be at least 1");
+            }
+        }
         Ok(())
     }
+}
+
+/// The default RTP range: below Linux's default ephemeral range (32768-60999), about 6,380 calls.
+const RTP_PORT_MIN: u16 = 20000;
+const RTP_PORT_MAX: u16 = 32766;
+
+/// Linux's ephemeral port range, from `/proc/sys/net/ipv4/ip_local_port_range`.
+fn ephemeral_ports() -> Option<(u16, u16)> {
+    parse_port_range(&std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?)
+}
+
+fn parse_port_range(s: &str) -> Option<(u16, u16)> {
+    let mut it = s.split_whitespace().map(str::parse);
+    Some((it.next()?.ok()?, it.next()?.ok()?))
+}
+
+const SHARD_RECEIVE_DEFAULT: &str = "0";
+const RTP_MEASURE_DEFAULT: &str = "0";
+const ARI_DTMF_DEFAULT: &str = "0";
+const SIP_DTMF_DEFAULT: &str = "0";
+
+/// An on/off setting: "1" is on, anything else off.
+fn parse_on(v: &str) -> bool {
+    v.trim() == "1"
+}
+
+/// RTP_MEASURE: "1" is on, anything else off.
+fn parse_rtp_measure(v: &str) -> bool {
+    v.trim() == "1"
+}
+
+/// SHARD_RECEIVE: "1" is on, anything else off.
+fn parse_shard_receive(v: &str) -> bool {
+    v.trim() == "1"
+}
+
+/// MEDIA_SHARDS: "0", a number of shards, or "auto" (4 × the tokio workers: `workers`, else the CPUs).
+fn parse_media_shards(v: &str, workers: Option<usize>, cpus: usize) -> Result<usize> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(4 * workers.unwrap_or(cpus).max(1)),
+        n => n.parse().map_err(|_| anyhow::anyhow!("config: MEDIA_SHARDS must be 0, a number or auto, got {v:?}")),
+    }
+}
+
+/// NARROWBAND's legs (`docs/superpowers/specs/2026-12-29-narrowband-design.md`): `asterisk`, AudioSocket `slin` (8 kHz)
+/// instead of `slin16`; `tts`, Sarvam TTS at 8 kHz μ-law instead of 16 kHz linear16.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Narrowband {
+    pub asterisk: bool,
+    pub tts: bool,
+}
+
+impl std::fmt::Display for Narrowband {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let legs: Vec<&str> = [(self.asterisk, "asterisk"), (self.tts, "tts")].into_iter().filter(|l| l.0).map(|l| l.1).collect();
+        f.write_str(&legs.join(","))
+    }
+}
+
+/// NARROWBAND: empty or a comma list of `asterisk`, `tts`. `stt` (and `all`, which would include it) is Stage 2, not built.
+fn parse_narrowband(v: &str) -> Result<Narrowband> {
+    let mut n = Narrowband::default();
+    for leg in v.split(',').map(|l| l.trim().to_ascii_lowercase()).filter(|l| !l.is_empty()) {
+        match leg.as_str() {
+            "asterisk" => n.asterisk = true,
+            "tts" => n.tts = true,
+            "stt" | "all" => bail!("config: NARROWBAND={v:?}: the stt leg is Stage 2 and not built yet; use asterisk and/or tts"),
+            _ => bail!("config: NARROWBAND must list asterisk and/or tts, got {v:?}"),
+        }
+    }
+    Ok(n)
+}
+
+/// BARGE_IN_TALKER_GATE ("off", "shadow" or "on") with its offset and clamp (dB, dBFS).
+fn parse_talker_gate(mode: &str, offset_db: f32, floor_db: f32, ceiling_db: f32) -> Result<Option<TalkerGate>> {
+    let mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => return Ok(None),
+        "shadow" => GateMode::Shadow,
+        "on" => GateMode::On,
+        _ => bail!("config: BARGE_IN_TALKER_GATE must be off, shadow or on, got {mode:?}"),
+    };
+    if floor_db > ceiling_db {
+        bail!("config: BARGE_IN_TALKER_FLOOR_DBFS ({floor_db}) must not be above BARGE_IN_TALKER_CEILING_DBFS ({ceiling_db})");
+    }
+    Ok(Some(TalkerGate { mode, offset_db, floor_db, ceiling_db }))
+}
+
+/// AMD ("off", "shadow" or "on"), AMD_LLM ("off" or "on": the classifier), AMD_WINDOW_SECONDS (4-30) and
+/// AMD_LLM_TIMEOUT_MS (500-5000).
+fn parse_amd(mode: &str, llm: &str, window_secs: u64, timeout_ms: u64) -> Result<Option<Amd>> {
+    let mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => return Ok(None),
+        "shadow" => AmdMode::Shadow,
+        "on" => AmdMode::On,
+        _ => bail!("config: AMD must be off, shadow or on, got {mode:?}"),
+    };
+    let llm = match llm.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => false,
+        "on" => true,
+        _ => bail!("config: AMD_LLM must be off or on, got {llm:?}"),
+    };
+    if !(4..=30).contains(&window_secs) {
+        bail!("config: AMD_WINDOW_SECONDS must be 4 to 30, got {window_secs}");
+    }
+    if !(500..=5000).contains(&timeout_ms) {
+        bail!("config: AMD_LLM_TIMEOUT_MS must be 500 to 5000, got {timeout_ms}");
+    }
+    let llm = llm.then_some(AmdLlm { timeout: Duration::from_millis(timeout_ms), prompt: None });
+    Ok(Some(Amd { mode, window: Duration::from_secs(window_secs), act: false, llm }))
+}
+
+/// TOKIO_WORKER_THREADS as tokio reads it (unset or not a number: tokio's default).
+fn worker_threads() -> Option<usize> {
+    env::var("TOKIO_WORKER_THREADS").ok().and_then(|v| v.trim().parse().ok())
+}
+
+fn cpus() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -337,6 +602,7 @@ impl Config {
             campaign_dial_workers: 1,
             outbound_max_setup: 0,
             orphan_sweep: Duration::ZERO,
+            workflow_cache: Duration::ZERO,
             post_call_workers: 32,
             shutdown_wait: Duration::from_secs(10),
             redis_pool_size: 4,
@@ -365,10 +631,29 @@ impl Config {
             stt_gate_rms_floor: 400.0,
             max_call_duration: Duration::ZERO,
             media_dead_timeout: Duration::from_secs(5),
+            no_caller_audio: Duration::ZERO,
             llm_retries: 0,
             llm_retry_max_wait: Duration::from_millis(50),
             llm_max_failed_turns: 3,
             llm_fallback_text: String::new(),
+            telephony: Telephony::Ari,
+            sip_bind: "127.0.0.1:0".parse().unwrap(),
+            sip_public_ip: None,
+            rtp_port_min: RTP_PORT_MIN,
+            rtp_port_max: RTP_PORT_MAX,
+            sip_peers_path: String::new(),
+            sip_peer_invite_rate: 20,
+            media_shards: 0,
+            shard_profile: false,
+            shard_receive: false,
+            rtp_measure: false,
+            ari_dtmf: false,
+            sip_dtmf: false,
+            narrowband: Narrowband::default(),
+            talker_gate: None,
+            amd: None,
+            record_caller_dir: String::new(),
+            recording_sample_rate: 16000,
         }
     }
 }
@@ -379,6 +664,81 @@ mod tests {
 
     fn valid() -> Config {
         Config::for_test("postgres://x")
+    }
+
+    #[test]
+    fn dtmf_settings_parse_and_default_off() {
+        assert!(!parse_on(ARI_DTMF_DEFAULT) && !parse_on(SIP_DTMF_DEFAULT), "unset: off");
+        assert!(parse_on("1") && parse_on(" 1 "));
+        assert!(!parse_on("0") && !parse_on("yes"));
+    }
+
+    #[test]
+    fn recording_sample_rate_takes_16000_or_8000() {
+        assert_eq!(parse_recording_rate("").unwrap(), 16000, "unset: today's 16 kHz");
+        assert_eq!(parse_recording_rate("16000").unwrap(), 16000);
+        assert_eq!(parse_recording_rate(" 8000 ").unwrap(), 8000);
+        assert!(parse_recording_rate("44100").is_err());
+        assert!(parse_recording_rate("abc").is_err());
+    }
+
+    #[test]
+    fn rtp_measure_parses_and_defaults_off() {
+        assert!(!parse_rtp_measure(RTP_MEASURE_DEFAULT), "unset: off");
+        assert!(parse_rtp_measure("1"));
+        assert!(!parse_rtp_measure("0"));
+    }
+
+    #[test]
+    fn shard_receive_parses_and_defaults_off() {
+        assert!(!parse_shard_receive(SHARD_RECEIVE_DEFAULT), "unset: off");
+        assert!(parse_shard_receive("1"));
+        assert!(!parse_shard_receive("0"));
+        assert!(parse_shard_receive(" 1 "));
+    }
+
+    #[test]
+    fn amd_parses_its_four_settings() {
+        assert_eq!(parse_amd("off", "on", 12, 2000).unwrap(), None);
+        assert_eq!(parse_amd("", "", 12, 2000).unwrap(), None);
+        let a = parse_amd(" Shadow ", "off", 12, 2000).unwrap().unwrap();
+        assert_eq!((a.mode, a.window, a.act, a.llm), (AmdMode::Shadow, Duration::from_secs(12), false, None));
+        let a = parse_amd("on", "ON", 20, 1500).unwrap().unwrap();
+        assert_eq!((a.mode, a.llm.map(|l| l.timeout)), (AmdMode::On, Some(Duration::from_millis(1500))));
+        for (m, l, w, t) in [
+            ("x", "off", 12, 2000),
+            ("on", "yes", 12, 2000),
+            ("on", "off", 3, 2000),
+            ("on", "off", 31, 2000),
+            ("on", "on", 12, 499),
+            ("on", "on", 12, 5001),
+        ] {
+            assert!(parse_amd(m, l, w, t).is_err(), "{m} {l} {w} {t}");
+        }
+    }
+
+    #[test]
+    fn talker_gate_parses_off_shadow_on() {
+        use crate::agent::talker::{GateMode, TalkerGate};
+        assert_eq!(parse_talker_gate("", 12.0, -38.0, -22.0).unwrap(), None);
+        assert_eq!(parse_talker_gate("off", 12.0, -38.0, -22.0).unwrap(), None);
+        let shadow = TalkerGate { mode: GateMode::Shadow, offset_db: 12.0, floor_db: -38.0, ceiling_db: -22.0 };
+        assert_eq!(parse_talker_gate("shadow", 12.0, -38.0, -22.0).unwrap(), Some(shadow));
+        assert_eq!(parse_talker_gate(" ON ", 9.0, -40.0, -20.0).unwrap().map(|g| (g.mode, g.offset_db)), Some((GateMode::On, 9.0)));
+        assert!(parse_talker_gate("x", 12.0, -38.0, -22.0).is_err());
+        assert!(parse_talker_gate("on", 12.0, -20.0, -30.0).is_err(), "a floor above the ceiling");
+    }
+
+    #[test]
+    fn media_shards_parses_0_auto_and_numbers() {
+        assert_eq!(parse_media_shards("0", Some(4), 8).unwrap(), 0);
+        assert_eq!(parse_media_shards("8", Some(4), 8).unwrap(), 8);
+        assert_eq!(parse_media_shards("auto", Some(4), 8).unwrap(), 16, "4 × TOKIO_WORKER_THREADS");
+        assert_eq!(parse_media_shards("auto", None, 8).unwrap(), 32, "4 × the CPUs when TOKIO_WORKER_THREADS is unset");
+        assert_eq!(parse_media_shards(" AUTO ", Some(2), 8).unwrap(), 8);
+        for bad in ["x", "-1", "1.5"] {
+            assert!(parse_media_shards(bad, Some(4), 8).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -409,5 +769,71 @@ mod tests {
         }
         (c.post_call_workers, c.shutdown_wait, c.redis_pool_size) = (8, Duration::from_secs(120), 64);
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn linuxs_port_range_is_read_from_proc() {
+        assert_eq!(parse_port_range("32768\t60999\n"), Some((32768, 60999)));
+        assert_eq!(parse_port_range("1024 65535"), Some((1024, 65535)));
+        assert_eq!(parse_port_range("junk"), None);
+    }
+
+    #[test]
+    fn media_ports_must_be_below_linuxs_ephemeral_range() {
+        let linux = Some((32768, 60999));
+        let mut c = valid();
+        (c.media_port_base, c.media_port_count) = (20000, 256);
+        assert!(c.check_ports(linux).is_ok());
+        (c.media_port_base, c.media_port_count) = (32700, 100);
+        let err = c.check_ports(linux).unwrap_err().to_string();
+        assert!(err.contains("MEDIA_PORT_BASE") && err.contains("32768-60999"), "{err}");
+        assert!(c.check_ports(Some((40000, 60999))).is_ok(), "Linux's range moved up");
+        assert!(c.check_ports(None).is_ok(), "no /proc: no check");
+
+        c.telephony = Telephony::Sip;
+        (c.rtp_port_min, c.rtp_port_max) = (RTP_PORT_MIN, RTP_PORT_MAX);
+        assert!(c.check_ports(linux).is_ok(), "the defaults fit, whatever the ARI range says");
+        c.rtp_port_max = 40000;
+        let err = c.check_ports(linux).unwrap_err().to_string();
+        assert!(err.contains("RTP_PORT_MAX") && err.contains("32768-60999"), "{err}");
+        c.rtp_port_max = 32768;
+        assert!(c.check_ports(linux).is_err(), "32768 itself is Linux's");
+    }
+
+    #[test]
+    fn sip_needs_a_public_ip_and_peers() {
+        let mut c = valid();
+        assert_eq!(c.telephony, Telephony::Ari);
+        assert_eq!("sip".parse::<Telephony>().unwrap(), Telephony::Sip);
+        assert_eq!("ari".parse::<Telephony>().unwrap(), Telephony::Ari);
+        assert!("pjsip".parse::<Telephony>().is_err());
+        c.telephony = Telephony::Sip;
+        c.sip_peers_path = "/etc/vaani/peers.json".into();
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("SIP_PUBLIC_IP"), "{err}");
+        c.sip_public_ip = Some("192.168.26.88".parse().unwrap());
+        assert!(c.validate().is_ok());
+        c.sip_peers_path.clear();
+        assert!(c.validate().unwrap_err().to_string().contains("SIP_PEERS"));
+        c.sip_peers_path = "p.json".into();
+        (c.rtp_port_min, c.rtp_port_max) = (40000, 20000);
+        assert!(c.validate().is_err());
+        (c.rtp_port_min, c.rtp_port_max) = (20000, 40000);
+        c.sip_peer_invite_rate = 0;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn narrowband_parses_the_stage_1_legs() {
+        assert_eq!(parse_narrowband("").unwrap(), Narrowband::default());
+        assert_eq!(parse_narrowband("asterisk").unwrap(), Narrowband { asterisk: true, tts: false });
+        assert_eq!(parse_narrowband(" tts , ASTERISK ").unwrap(), Narrowband { asterisk: true, tts: true });
+        assert_eq!(Narrowband { asterisk: true, tts: true }.to_string(), "asterisk,tts");
+        assert_eq!(Narrowband { asterisk: false, tts: true }.to_string(), "tts");
+        assert_eq!(Narrowband::default().to_string(), "");
+        for refused in ["stt", "all", "asterisk,stt"] {
+            assert!(parse_narrowband(refused).unwrap_err().to_string().contains("Stage 2"), "{refused}");
+        }
+        assert!(parse_narrowband("asterix").is_err());
     }
 }

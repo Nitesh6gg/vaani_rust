@@ -23,6 +23,177 @@ same audio. A stop with no Space held counts as false.
 - **Dec 23:** add the floor `VAD_MIN_DBFS=-45` on phone lines (see "Real calls · Dec 23"). In production since 18:29
   IST Dec 23 (systemd drop-in `vad-floor.conf`; `.env` doesn't set it).
 
+## TinyASR (Telegram) · Jan 1: offline STT in place of Sarvam? (lab; real calls in the next section)
+
+**Status: parked until Telegram ships a new Hindi pack.** It's fast enough, but it misses too many short answers
+(see "Why the real calls went wrong"). Keep Sarvam. To re-test a new pack, swap `TINYASR_MODEL` and run the offline
+mode and the page again; it takes about 10 minutes.
+
+**What it is:** Telegram's on-device speech-to-text (huggingface.co/TelegramMessenger/TinyASR). The Hindi pack is
+`hi-mr-ur.tzf`: 30 MiB download, ~120 MiB RAM, one copy shared by every call. **Licence:** the models are Apache-2.0,
+but the `tinyasr` crate 0.1.0 is GPL-3.0. That is fine in this lab (never shipped), but the engine can't link it until
+there's an Apache release or the author confirms.
+
+**How to run it**
+1. Download the model pack and `silero_vad.onnx` from the model page and unpack the `.gz`.
+2. Set `TINYASR_MODEL=…/hi-mr-ur.tzf TINYASR_VAD=…/silero_vad.onnx`, optionally `TINYASR_LANG` (default `hi`) and
+   `TINYASR_BEAM` (default 4).
+3. Live: `cargo run --release`. The TinyASR card transcribes each stretch the engine's STT gate would send Sarvam
+   (Earshot 2.0 @ 0.65, floor −45 dBFS, 1 s pre-roll, 0.7 s hangover) once it ends. This works for the mic and for Replay.
+4. Offline, on the server: `vadlab offline --log engine.log <RECORD_CALLER_DIR folder>`. It cuts each `-caller.wav` the
+   same way and prints a speed/CPU table. With `--log` (the engine's log for those calls, text or `LOG_FORMAT=json`) it
+   also sets TinyASR's words beside Sarvam's `stt.transcript` lines for the same call (`tinyasr_vs_sarvam.md`).
+   "Disagreement" is not an error rate: Sarvam isn't ground truth, so read both. It writes no audio anywhere; the
+   recordings stay where they are.
+5. Docker (Windows via Docker Desktop, or Linux), models included and checksum-checked at build time:
+   `docker compose -f tools/vadlab/compose.yaml up -d --build`, then http://localhost:8790. The mic is the browser's.
+   Offline mode on recordings put in `tools/vadlab/data` (git-ignored): `docker compose -f tools/vadlab/compose.yaml run
+   --rm vadlab offline .`. `VADLAB_ADDR` sets the listening address (the container uses `0.0.0.0:8790`).
+
+**Transcript per lane (Jan 1):** the transcript panel's "Cut speech with" picks which VAD cuts the speech TinyASR
+hears: production's settings (the default, as above) or any lane's, so a lane's threshold or floor shows up as words
+cut off or noise sent as speech.
+
+**Talker gate in the lab (Jan 1):** any lane can run the engine's own talker gate (`crates/agent/src/talker.rs`,
+compiled in unchanged; Tune → Talker gate dB, production default 12). The lab learns your voice from your Space presses
+(the engine learns it from answers given while the agent is silent, which the always-"talking" lab has none of), judges
+each would-be stop on its last 400 ms as the engine does, and blocks nothing before the first press. The scoreboard's
+"Gate ignored" counts runs it kept from stopping the agent, in red any said with Space held (your voice). A laptop mic
+far from the mouth narrows the gap between you and the room that the gate relies on: hold it close, like a handset.
+
+**Bench, Dec 31:** 30 FLEURS Hindi dev clips, 355 s of read speech. Phone = an 8 kHz μ-law round trip. One thread on a
+4-vCPU Xeon (2.3 GHz, AVX-512). WER is word error against FLEURS's normalised text.
+
+| Mode | WER | Speed, one core | Slowest step |
+|---|---:|---:|---:|
+| Live streaming (partial text as you speak), clean, beam 4 | 8.0% | 2.3x real time | 520 ms |
+| Live streaming, phone, beam 4 | 7.9% | 2.3x | 606 ms |
+| Live streaming, phone, beam 1 + low-CPU | 10.2% | 4.3x | 368 ms |
+| **Finished utterance, phone, beam 4** (what the lab uses) | **7.9%** | **23x** | – |
+| Finished utterance, phone, beam 1 | 8.5% | 26x | – |
+
+- Telegram's own card says 10.4% on FLEURS Hindi. **Correction:** the first scoring said 5.9–7.8%, but that Python
+  scorer split Hindi words into letters (`\w` doesn't match vowel signs). The table above is rescored.
+- Live streaming re-decodes the open sentence, so it costs ~10x more than decoding each utterance once when it ends.
+  The engine acts only on final transcripts, so the lab uses the finished-utterance mode.
+- Any step can block for up to 0.6 s, so it must never run on the 20 ms tick (in the lab it runs on its own thread).
+- English words come out in English letters ("Armed waters ने कहा…", "whole chair"); Sarvam writes them in Devanagari.
+- The Hindi pack has no end-of-turn detector (the English pack does); our own VAD ends the utterance anyway.
+- A demo "call" stitched from 6 clips ran at 21–25x through the page. One clip that peaks at −50 dBFS never reached
+  TinyASR: the production gate (floor −45) wouldn't send it to Sarvam either.
+- **Still to learn, from real calls on .88:** noisy 8 kHz Hinglish speech, numbers and amounts, short answers ("हाँ",
+  "नहीं"), and CPU per call-minute on .88's own CPU.
+
+## TinyASR, real calls on .88 · Jan 1
+
+`vadlab offline` (neon `7bd5586`, built on .88), `hi-mr-ur.tzf`, language `hi`, one thread. Input: the 4 caller-only
+recordings on .88. These are the tester's own test calls (workflow 27, direct SIP via voice_agent_230, the talker gate
+calls in the next section): Dec 26 ×1 and Dec 30 ×3, **3.9 call-minutes**, all 16 kHz mono. Sarvam's side: the same
+calls' 33 `stt.transcript` lines. CPU: Intel Xeon Gold 6240R @ 2.40 GHz, 32 vCPUs. Production ran beside it with 0
+calls. The per-call comparison (`tinyasr_vs_sarvam.md`, `tinyasr_utterances.tsv`) holds what was said, so it stays on
+.88 (`~/tinyasr/run/beam4`, `beam1`).
+
+Beam 4 (the default):
+
+| Recordings | Call audio | Sent to the STT | Utterances (empty) | Decode time | Speed, one core | Decode p50 / p95 / max | Calls a core (est.) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 3.9 min | 2.5 min (63%) | 47 (31) | 6.6 s | 22.6x real time | 131 / 251 / 483 ms | 36 |
+
+Against Sarvam (4 calls with transcripts): disagreement 56.3% of 158 words.
+
+Beam 1 (the fastest):
+
+| Recordings | Call audio | Sent to the STT | Utterances (empty) | Decode time | Speed, one core | Decode p50 / p95 / max | Calls a core (est.) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 3.9 min | 2.5 min (63%) | 47 (21) | 5.6 s | 26.3x real time | 109 / 269 / 421 ms | 42 |
+
+Against Sarvam (4 calls with transcripts): disagreement 55.7% of 158 words.
+
+**Speed matches the Dec 31 bench** (23x and 26x on the 4-vCPU Xeon). **The words don't.** Read per call, the
+disagreement is mostly text TinyASR never wrote:
+- **Beam 4 wrote 86 words against Sarvam's 158.** 31 of 47 utterances came back empty. 6 of those took 3–6 ms:
+  TinyASR's own Silero VAD found no speech in them (in both runs). The others were decoded to nothing.
+- **Beam 1 wrote 145 words**, finding most of what beam 4 dropped. But 6 utterances came out as one of two stock
+  phrases that match nothing Sarvam wrote at that point, and one more real sentence ended with one of them. From the text
+  alone, those can't be told apart as silence, a background voice, or a garbled line.
+
+| Pattern | Beam 4 | Beam 1 |
+|---|---|---|
+| Numbers and amounts | none spoken in these calls (0 digit tokens on either side): **not tested** | same |
+| Short answers Sarvam wrote (9: हाँ, जी, अच्छा, हलो…) | 7 missed, 2 right. 2 of the 7 were background voices (tester's labels), which a miss doesn't hurt | same 7 missed |
+| Hinglish | 5 words in English letters (one call), 1 of them a non-word for "ma'am". Elsewhere "मैम" and "हेलो" stayed in Devanagari. Sarvam writes them all in Devanagari | same |
+| Extra text where Sarvam had none | 0 | 6 utterances (+1 tail), the stock phrases above |
+
+**The 3 calls with the most disagreement** (beam 4):
+1. Dec 26, office with colleagues nearby, **73%**: text for 4 of 19 utterances. Missed most of the short answers, 3
+   full sentences at the tester's level (−15 to −16 dBFS), and 2 lines at background level (−29, −33).
+2. Dec 30, speakerphone, **70%**: text for 3 of 10 utterances. 3 had no speech for TinyASR's VAD, and the caller's name
+   came out as a different name.
+3. Dec 30, soft voice, **47%**: 2 of the tester's 5 sentences (both questions) came back empty. Beam 1 got both.
+
+**Which side looks right, where the text makes it clear:** Sarvam in 5 cases: the caller's name, a verb that changed the
+meaning, the word for "satisfied" in two calls, and "ma'am". TinyASR in 1 (a word in the speakerphone call that fits
+the survey question where Sarvam's doesn't).
+
+**Reading:** 4 calls and one tester's voice on one phone, so this is a first look, not a verdict. On this audio, TinyASR
+at beam 4 returns about half the words Sarvam does, and beam 1 fills the gaps partly with invented text. Still untested:
+numbers, other callers, other phones, and longer calls.
+
+- **Done differently from the instructions:** `RECORD_CALLER_DIR` is the test engine's (`~/tgrec`), because production
+  records no caller audio. Sarvam's lines came from the test engine's own log files, because these calls didn't run
+  under the `vaani` service. Those logs are colour-coded (ANSI) text, and the offline parser needs `call_id=` in plain
+  text, so the colour codes were stripped first (`sed 's/\x1b\[[0-9;]*m//g'`). Nothing was skipped: all 4 WAVs were
+  16 kHz, and all 4 calls were in the log.
+
+### Why the real calls went wrong: short answers (Jan 1)
+
+The same clean FLEURS phone clips that scored 7.9% whole, cut to their first 2 or 4 words (timed by a full decode) and
+padded like vadlab (1 s of silence before, 0.7 s after). Throwaway bench in the session scratchpad, 30 clips:
+
+| Piece | Empty, beam 4 | Empty, beam 1 |
+|---|---:|---:|
+| 2 words (~0.8 s of speech) | 9 of 30 | 1 of 30 |
+| 4 words | 4 of 30 | 1 of 30 |
+
+- **More silence after the words doesn't help:** 7, 9 and 8 of 30 empty with 0.2 s, 0.7 s and 2 s after (beam 4).
+- **Beam 1 rarely comes back empty, but it finishes the sentence with a guess:** "वैज्ञानिकों का" comes out as
+  "वैज्ञानिकों का मेहनत करता है", and "यदि आप" as "यदि आपको बता दूँगा". That's the "stock phrases" on the real calls.
+- **It does catch some short words:** 21 of 30 two-word pieces at beam 4, 2 of the 9 short answers on the real calls,
+  and "hello" came through in the tester's own mic test. It just isn't reliable, and a missed "हाँ" is the agent not
+  hearing a yes.
+- **So the cause is the model, not the phone line or vadlab's cutting.** TinyASR was trained mostly on YouTube
+  (YODAS), which is full of long sentences. Phone calls are mostly short answers.
+
+## Talker gate, real calls · Dec 26–30 (shadow; direct SIP via voice_agent_230)
+
+`BARGE_IN_TALKER_GATE=shadow` (offset 12 dB, the defaults): the gate learns the caller's own speech level from their
+answers and judges each pause and each transcript said over the agent (`talker_gate` = `pass` / `block` on
+`agent.barge_in.detected` and `stt.transcript`). Shadow only logs; nothing was blocked. Test engine on .88 (neon,
+`~/realcall.sh`, logs `~/real-*.log`), workflow 27, the tester's mobile handset; who spoke each line is the tester's own
+label. Earshot 1.2 @ 0.65, 200 ms, floor −45 as production.
+
+| Call | Run | Setting | Tester's lines over the agent | Background lines | Learned level |
+|---|---|---|---|---|---|
+| 1 · Dec 26 | 37926 | office, colleagues nearby | 6, at −9 to −24: **0 blocked** | 6, at −28 to −41: 3 blocked (4 at offset 9) | −23, then **−28** |
+| 2 · Dec 30 18:19 IST | 37936 | speakerphone on the desk | 3, at −15 to −17: **0 blocked** | "हाँ हाँ" −33: **blocked** | −19.2 |
+| 3 · Dec 30 22:19 IST | 37937 | soft voice, handset | 5, at −17 to −25: **0 blocked**, 0 false pauses | none | −24.6 → −20.6 |
+| N3 · Dec 30 22:43 IST | 37941 | another person talking nearby | 7, at −18 to −24: **0 blocked** | "यह तेरा भूत बना बना के बहुत मारेंगे" −36.5 and "हाँ" −44: **both blocked** | −19.0 → −21.5 |
+
+- **The gate never blocked the tester's voice** (21 lines over 4 calls) and would have stopped 6 of the 9 background
+  lines it judged. In N3 the background line really did cut the agent and became the caller's answer (shadow: not
+  blocked).
+- **Gap 1: nothing to compare against before the first answer.** Call 2's first caller turn, "वह अभी" (−29, not the
+  tester), came before any level was learned (`talker_gate="no_ref"`) and was taken as the answer; the agent asked the
+  name again.
+- **Gap 2: learning a background line.** Call 1 learned a colleague's line said while the agent listened: the level
+  moved from −23 to −28, letting quieter background through. Proposed (not built): don't learn a line the gate would
+  block; weight the level toward louder turns.
+- N2 (run 37940, gate off, a person nearby): 4 of the 5 pauses that started an interruption were at −29 to −42, the
+  tester's own at −15; the gate's verdicts weren't logged.
+- Also seen: a confirmed interruption keeps the agent silent until the STT's final transcript: 2.8–3.9 s on all 5 in N3,
+  7.3 s once in N2 (a long sentence). Not the gate.
+- Before `on`: fix both gaps, then a call with the gate `on`.
+
 ## Real calls · Dec 23 (direct SIP via voice_agent_230; Earshot 1.2 @ 0.65, 200 ms wait)
 
 Test engine on .88 (`TELEPHONY=sip`), same barge-in settings as production, tester on a mobile handset.
@@ -321,3 +492,4 @@ A fixed floor can miss a soft voice. That's what the 20-press test with soft spe
    pauses, and set `VAD_MIN_SNR_DB` / `VAD_MIN_DBFS` from them.
 2. Lab: save every session, so the sweep can replay it. A session with a video playing *and* Space presses is still
    missing.
+3. Talker gate: fix the two learning gaps ("Talker gate, real calls"), then real calls with `BARGE_IN_TALKER_GATE=on`.
