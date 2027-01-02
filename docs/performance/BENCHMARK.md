@@ -1325,6 +1325,42 @@ completed Dograh run with its recording in MinIO. LLM: Gemini 3.5 Flash Lite to 
   `not_connected`, `telephony_failed` (no `sip_code`), so the failed attempt is recorded, not left open.
 - Every connected run logged `run.usage_cycle_missing` (org 7 has no Dograh usage cycle).
 
+## Workflow cache (`WORKFLOW_CACHE_SECONDS`), Stages A and B (Jan 2, 12:20–12:45 IST, .88 + .82)
+
+`neon` `d1633c5`, Rust 1.100.1, release build in `~/vaani_lab` on .88, as a second process beside production (idle:
+`vaani_calls_active` 0 before every run). Postgres: the throwaway `vaani-loadtest-pg` on .88, never Dograh's. Stage C
+(a real campaign: clip warm-up, per-call variables, edits within 30 s) is not run yet.
+
+**Stage A, the Postgres tests** (`DOGRAH_TEST_DB_URL` = the load-test database, `REQUIRE_TEST_SERVICES=1`): **5 of 5
+pass**: `a_campaign_is_warmed_when_it_starts_running`, `a_failed_or_partial_read_is_not_cached`,
+`calls_arriving_together_share_one_read`, `loads_a_workflow_from_postgres`,
+`the_workflow_cache_reuses_the_rows_and_renders_each_calls_variables`.
+
+**Stage B, cache off against on under load.** The last gate's setup (8 workers, `MEDIA_SHARDS=auto`, `SHARD_RECEIVE=1`,
+`TOKIO_ALT_TIMER=1`, `LOG_LEVEL=warn`, `NO_CALLER_AUDIO_SECONDS=0`, `LOAD_SHED_CPU_PERCENT=0`, `STT_SPEECH_ONLY` off),
+`loadgen` from the same commit on .82: 1,000 calls of 60 s ± 20%, ramp 50/s, held 180 s, runs alternated. The window is
+25 s to 178 s after the engine connected (after the ramp); calls = `vaani_calls_started_total` in the window; Postgres
+work = `xact_commit + xact_rollback` of `pg_stat_database` (transactions, not statements).
+
+| Run | `WORKFLOW_CACHE_SECONDS` | `source="cache"` in window | `source="db"` in window (run) | Calls | Transactions per call | `vaani_db_pool_timeouts_total` | Engine CPU in window | Setup p50 / p95 | Setup failed | Agent audio | Gaps > 60 ms, run (window) |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| B1 | 0 | 0 | 2,236 (3,236) | 2,236 | 9.11 | 0 | 450.5 s | 5 / 7 ms | 0 | 1.00 | 0 (0) |
+| B2 | 30 | 2,211 | **5 (6)** | 2,216 | **8.17** | 0 | 456.3 s | 4 / 7 ms | 0 | 1.00 | 82 (0) |
+| B3 | 0 | 0 | 2,250 (3,250) | 2,250 | 9.15 | 0 | 455.9 s | 5 / 7 ms | 0 | 1.00 | 76 (0) |
+| B4 | 30 | 2,231 | **5 (6)** | 2,236 | **8.16** | 0 | 457.5 s | 4 / 7 ms | 0 | 1.00 | 51 (0) |
+
+- **Reads:** with the cache on, one read at the start (the first 1,000 calls shared it) and one per 30 s after (5 in the
+  153 s window); off, every call reads.
+- **Postgres work falls by ~1 transaction per call** (9.11 / 9.15 → 8.17 / 8.16: 0.94–0.99), just under the 1–3 the
+  commit expected. loadgen's workflow is the smallest case (one node, no tools, no clips); a workflow with tools and
+  recordings should save more per call, not measured.
+- **Calls unaffected:** 0 setup failures, agent audio 1.00 and 0 pool timeouts in all four; setup p50 4 against 5 ms,
+  p95 7 either way; engine CPU equal within noise (456–458 against 451–456 CPU-s).
+- **Gaps:** 0 in every window. Three runs had one burst while the ramp started (5–15 s) or at the final teardown
+  (B2 82, B3 76 with the cache off, B4 51): not the cache.
+- The first B3 was discarded: a stale copy of the run script started its own loadgen at 12:32, which drove B3's engine.
+  B3 and B4 were rerun clean (12:36–12:45); B1 and B2 ran before it and were unaffected (0 failures, 0 media lost).
+
 ## Allocator comparison (Nov 14, development sandbox, not production)
 
 glibc malloc (default) vs `mimalloc` 0.1 vs `tikv-jemallocator` 0.6, the same source built with a Cargo feature, 3 interleaved runs each.
